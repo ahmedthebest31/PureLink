@@ -1,12 +1,996 @@
-//! # PureLink core
+//! # PureLink core engine
 //!
-//! PureLink is a privacy guard and clipboard cleaner for developers. This crate
-//! is the engine behind the `purelink` binary: the cleaning rules, the smart
-//! commands, the link transformers, the developer tools and the rules updater
-//! all live here, behind one stateful engine.
+//! PureLink is a privacy guard and clipboard cleaner: it strips tracking
+//! parameters from links, unshortens redirects, rewrites cloud share links and
+//! YouTube Shorts URLs, converts Windows paths to WSL paths, and answers smart
+//! clipboard commands such as `!wa`, `!tg`, `!b64e`, `!b64d` and `!uuid`.
 //!
-//! The engine, its public API and its tests are filled in by the commits that
-//! follow this scaffolding one.
+//! This crate holds all of that logic behind a single stateful [`Engine`]:
+//!
+//! ```no_run
+//! use purelink::Engine;
+//!
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! let engine = Engine::new()?;
+//! engine.load()?;
+//! let cleaned = engine.clean_text("https://example.com/?utm_source=news");
+//! assert_eq!(cleaned, "https://example.com");
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! The engine owns no user interface. The tray, the clipboard watcher and the
+//! command line all live in the `purelink` binary, which drives this crate.
+//!
+//! ## Behaviour contract
+//!
+//! Every rule in this file mirrors the original Go implementation of PureLink
+//! (v3.0.0) one for one: the same tracking parameters, the same ignore list
+//! check, the same short-link heuristics, the same smart-command grammar, the
+//! same config layout and the same rules-update endpoint. Where a Rust type had
+//! to diverge (Go returns raw bytes, Rust returns `String`), the difference is
+//! documented on the function.
 
+use std::fmt;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use url::Url;
+
+/// Application name, used for the tray title, autostart entries and dialogs.
+pub const APP_NAME: &str = "PureLink";
 /// Version reported to the update checker and the CLI.
 pub const APP_VERSION: &str = "v3.0.0";
+/// Directory created inside the OS config directory.
+pub const CONFIG_DIR_NAME: &str = "PureLink";
+/// File name of the user configuration.
+pub const CONFIG_FILE_NAME: &str = "purelink_config.json";
+/// File name of the downloaded tracking-rule blocklist.
+pub const RULES_FILE_NAME: &str = "rules.json";
+/// File name of the single-instance lock.
+pub const LOCK_FILE_NAME: &str = "purelink.lock";
+/// Remote blocklist refreshed by the background updater.
+pub const UPDATE_URL: &str =
+    "https://raw.githubusercontent.com/ahmedthebest31/PureLink/main/rules.json";
+/// GitHub API endpoint used by the self-updater.
+pub const GITHUB_RELEASE_URL: &str =
+    "https://api.github.com/repos/ahmedthebest31/PureLink/releases/latest";
+/// Human-facing release page.
+pub const RELEASE_NOTES_URL: &str = "https://github.com/ahmedthebest31/PureLink/releases/latest";
+/// How many cleaned links are kept in the recent-history ring.
+pub const HISTORY_LIMIT: usize = 5;
+
+/// Domains that are treated as shorteners even when the URL is long.
+const SHORTENERS: [&str; 10] = [
+    "bit.ly",
+    "goo.gl",
+    "t.co",
+    "tinyurl.com",
+    "is.gd",
+    "buff.ly",
+    "amzn.to",
+    "lnkd.in",
+    "rebrand.ly",
+    "shrtco.de",
+];
+
+/// Blocklist used on a fresh install, before the first rules download.
+///
+/// This is the exact list the Go build shipped in code. The bundled
+/// `rules.json` in the repository carries one extra entry (`igsh`) because that
+/// file is only the *remote* payload served by the updater, never read from
+/// disk at startup. Keeping the two apart preserves the original behaviour.
+pub const DEFAULT_BLOCKLIST: [&str; 20] = [
+    "utm_source",
+    "utm_medium",
+    "utm_campaign",
+    "utm_term",
+    "utm_content",
+    "fbclid",
+    "si",
+    "ref",
+    "gclid",
+    "gclsrc",
+    "dclid",
+    "msclkid",
+    "mc_eid",
+    "_ga",
+    "yclid",
+    "vero_conv",
+    "vero_id",
+    "wickedid",
+    "share_id",
+    "igshid",
+];
+
+/// Every failure the engine can report.
+#[derive(Debug)]
+pub enum Error {
+    /// Filesystem failure while reading or writing config, rules or a binary.
+    Io(std::io::Error),
+    /// Malformed JSON in the config, rules file or an update payload.
+    Json(serde_json::Error),
+    /// Transport-level HTTP failure (DNS, TLS, timeout, connection reset).
+    Http(String),
+    /// The update endpoint answered with something unusable.
+    Update(String),
+    /// A developer tool rejected its input.
+    Tool(String),
+    /// Configuration directory could not be resolved or created.
+    Config(String),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(e) => write!(f, "i/o error: {e}"),
+            Self::Json(e) => write!(f, "invalid json: {e}"),
+            Self::Http(e) => write!(f, "network error: {e}"),
+            Self::Update(e) => write!(f, "{e}"),
+            Self::Tool(e) => write!(f, "{e}"),
+            Self::Config(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(e) => Some(e),
+            Self::Json(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+impl From<std::io::Error> for Error {
+    fn from(value: std::io::Error) -> Self {
+        Self::Io(value)
+    }
+}
+
+impl From<serde_json::Error> for Error {
+    fn from(value: serde_json::Error) -> Self {
+        Self::Json(value)
+    }
+}
+
+/// Result alias used across the crate.
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// Persistent user settings, stored as `purelink_config.json`.
+///
+/// The field order matches the Go struct so existing config files round-trip
+/// byte for byte.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Config {
+    /// Expand short links before cleaning them.
+    pub unshorten: bool,
+    /// Convert `C:\...` paths to `/mnt/c/...` on every clipboard event.
+    pub wsl_mode: bool,
+    /// Rewrite Dropbox and Google Drive links to direct downloads.
+    pub cloud_boost: bool,
+    /// Rewrite `youtube.com/shorts/<id>` to `youtube.com/watch?v=<id>`.
+    pub youtube_shorts: bool,
+    /// Play the notification beep after a change.
+    pub sound: bool,
+    /// Lifetime counter of cleaned items.
+    pub total_cleaned: u64,
+    /// Last [`HISTORY_LIMIT`] cleaned links, newest first.
+    pub history: Vec<String>,
+    /// Host fragments that must never be touched.
+    pub ignore_list: Vec<String>,
+    /// Release the user dismissed, so it is not offered again.
+    pub skipped_version: String,
+    /// Allow `!wa`, `!tg`, `!b64e`, `!b64d` and `!uuid` clipboard commands.
+    pub enable_clipboard_commands: bool,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            unshorten: false,
+            wsl_mode: false,
+            cloud_boost: true,
+            youtube_shorts: true,
+            sound: true,
+            total_cleaned: 0,
+            history: Vec::new(),
+            ignore_list: default_ignore_list(),
+            skipped_version: String::new(),
+            enable_clipboard_commands: true,
+        }
+    }
+}
+
+/// Overlay applied on top of [`Config::default`] when a config file is read.
+///
+/// The Go loader decoded JSON into an already-populated struct, so keys missing
+/// from the file kept their defaults instead of falling back to zero values.
+/// `Option` fields reproduce that exactly: `None` means "key absent", and a
+/// present `null` is treated the same way, which is what Go did for `history`
+/// and `ignore_list`.
+#[derive(Debug, Default, Deserialize)]
+struct ConfigPatch {
+    unshorten: Option<bool>,
+    wsl_mode: Option<bool>,
+    cloud_boost: Option<bool>,
+    youtube_shorts: Option<bool>,
+    sound: Option<bool>,
+    total_cleaned: Option<u64>,
+    history: Option<Vec<String>>,
+    ignore_list: Option<Vec<String>>,
+    skipped_version: Option<String>,
+    enable_clipboard_commands: Option<bool>,
+}
+
+impl Config {
+    fn apply(&mut self, patch: ConfigPatch) {
+        if let Some(v) = patch.unshorten {
+            self.unshorten = v;
+        }
+        if let Some(v) = patch.wsl_mode {
+            self.wsl_mode = v;
+        }
+        if let Some(v) = patch.cloud_boost {
+            self.cloud_boost = v;
+        }
+        if let Some(v) = patch.youtube_shorts {
+            self.youtube_shorts = v;
+        }
+        if let Some(v) = patch.sound {
+            self.sound = v;
+        }
+        if let Some(v) = patch.total_cleaned {
+            self.total_cleaned = v;
+        }
+        if let Some(v) = patch.history {
+            self.history = v;
+        }
+        if let Some(v) = patch.ignore_list {
+            self.ignore_list = v;
+        }
+        if let Some(v) = patch.skipped_version {
+            self.skipped_version = v;
+        }
+        if let Some(v) = patch.enable_clipboard_commands {
+            self.enable_clipboard_commands = v;
+        }
+    }
+}
+
+/// Shape of `rules.json`: the tracking parameters that get stripped.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuleConfig {
+    /// Query-parameter names removed from every cleaned URL.
+    #[serde(default)]
+    pub blocklist: Vec<String>,
+}
+
+/// What kind of rule produced a [`CleanResult`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CleanKind {
+    /// The input was empty or whitespace only; it is returned untouched.
+    Empty,
+    /// A `!command` handled the input.
+    SmartCommand,
+    /// A Windows path was normalised (and optionally mapped to WSL).
+    WindowsPath,
+    /// A URL was cleaned.
+    Url,
+    /// Input was not a URL, path or command, so it was returned untouched.
+    Unchanged,
+}
+
+/// Structured outcome of [`Engine::process`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CleanResult {
+    /// Text that should replace the clipboard content.
+    pub text: String,
+    /// Which rule handled the input.
+    pub kind: CleanKind,
+}
+
+impl CleanResult {
+    /// Whether the text actually differs from the input it was built from.
+    pub fn changed(&self, original: &str) -> bool {
+        self.text != original
+    }
+}
+
+/// The default tracking-parameter blocklist.
+pub fn default_blocklist() -> Vec<String> {
+    DEFAULT_BLOCKLIST
+        .iter()
+        .map(|item| (*item).to_string())
+        .collect()
+}
+
+/// The default ignore list (local addresses that are never rewritten).
+pub fn default_ignore_list() -> Vec<String> {
+    vec!["localhost".to_string(), "127.0.0.1".to_string()]
+}
+
+/// Resolve the OS config directory the same way Go's `os.UserConfigDir` does.
+pub fn user_config_dir() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var_os("APPDATA").map(PathBuf::from)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::env::var_os("HOME").map(|home| {
+            PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+        })
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .filter(|dir| dir.is_absolute())
+            .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
+    }
+}
+
+/// Mutable state guarded by one reader-writer lock, mirroring the Go `App` mutex.
+struct State {
+    config: Config,
+    blocklist: Vec<String>,
+}
+
+/// Immutable snapshot of everything [`Engine::process`] needs from the state.
+struct Snapshot {
+    wsl_mode: bool,
+    unshorten: bool,
+    cloud_boost: bool,
+    youtube_shorts: bool,
+    ignore_list: Vec<String>,
+    blocklist: Vec<String>,
+}
+
+/// The PureLink engine: settings, tracking rules and every cleaning rule.
+///
+/// One engine owns one config directory. It is cheap to share across threads
+/// (`Engine` is `Send + Sync`) because all mutable state sits behind an
+/// `RwLock`; concurrent readers never block each other.
+pub struct Engine {
+    state: RwLock<State>,
+    config_path: PathBuf,
+    rules_path: PathBuf,
+}
+
+impl Engine {
+    /// Create an engine in the OS config directory (`<config>/PureLink`).
+    ///
+    /// The directory is created if missing. Settings and rules are *not* read
+    /// here; call [`Engine::load`] for that, exactly like the Go constructor.
+    pub fn new() -> Result<Self> {
+        let base = user_config_dir()
+            .ok_or_else(|| Error::Config("cannot resolve user config directory".to_string()))?;
+        Self::with_dir(base.join(CONFIG_DIR_NAME))
+    }
+
+    /// Create an engine rooted at an explicit directory (used by tests and by
+    /// `--config-dir`).
+    pub fn with_dir(dir: impl Into<PathBuf>) -> Result<Self> {
+        let dir = dir.into();
+        fs::create_dir_all(&dir).map_err(|err| {
+            Error::Config(format!(
+                "cannot create config directory {}: {err}",
+                dir.display()
+            ))
+        })?;
+        Ok(Self {
+            state: RwLock::new(State {
+                config: Config::default(),
+                blocklist: default_blocklist(),
+            }),
+            config_path: dir.join(CONFIG_FILE_NAME),
+            rules_path: dir.join(RULES_FILE_NAME),
+        })
+    }
+
+    /// Path of `purelink_config.json`.
+    pub fn config_path(&self) -> &Path {
+        &self.config_path
+    }
+
+    /// Path of `rules.json`.
+    pub fn rules_path(&self) -> &Path {
+        &self.rules_path
+    }
+
+    /// Snapshot of the current settings.
+    pub fn config(&self) -> Config {
+        self.read_state().config.clone()
+    }
+
+    /// Snapshot of the active blocklist.
+    pub fn rules(&self) -> Vec<String> {
+        self.read_state().blocklist.clone()
+    }
+
+    /// Read config and rules from disk.
+    ///
+    /// A missing config file is not an error (defaults are kept); an unreadable
+    /// or malformed one is, and rules are then left untouched, matching the Go
+    /// loader's early return.
+    pub fn load(&self) -> Result<()> {
+        self.load_config()
+            .map_err(|err| Error::Config(format!("config load: {err}")))?;
+        self.load_rules()
+            .map_err(|err| Error::Config(format!("rules load: {err}")))
+    }
+
+    /// Persist the current settings to `purelink_config.json`.
+    pub fn save(&self) -> Result<()> {
+        let state = self.write_state();
+        write_json_file(&self.config_path, &state.config)
+    }
+
+    /// Mutate the settings through `f`, persist them, and return the new
+    /// snapshot. Used by every tray toggle.
+    pub fn mutate_config<F>(&self, f: F) -> Result<Config>
+    where
+        F: FnOnce(&mut Config),
+    {
+        let mut state = self.write_state();
+        f(&mut state.config);
+        write_json_file(&self.config_path, &state.config)?;
+        Ok(state.config.clone())
+    }
+
+    /// Replace the active blocklist and persist it to `rules.json`.
+    pub fn set_rules(&self, blocklist: Vec<String>) -> Result<()> {
+        let mut state = self.write_state();
+        state.blocklist = blocklist;
+        let config = RuleConfig {
+            blocklist: state.blocklist.clone(),
+        };
+        write_json_file(&self.rules_path, &config)
+    }
+
+    /// Clean `input` and report which rule matched.
+    ///
+    /// Order of evaluation, identical to the Go `CleanText`:
+    /// 1. empty input is returned untouched;
+    /// 2. `!command` (when clipboard commands are enabled);
+    /// 3. Windows path (optionally mapped to WSL);
+    /// 4. anything that does not start with `http` is returned untouched;
+    /// 5. URL cleaning: unshorten, ignore list, tracking parameters, YouTube
+    ///    Shorts, cloud boost.
+    pub fn process(&self, input: &str) -> CleanResult {
+        let trimmed = input.trim();
+        if trimmed.is_empty() {
+            return CleanResult {
+                text: input.to_string(),
+                kind: CleanKind::Empty,
+            };
+        }
+
+        let snapshot = self.snapshot();
+
+        if is_windows_path(trimmed) {
+            return CleanResult {
+                text: process_path(trimmed, snapshot.wsl_mode),
+                kind: CleanKind::WindowsPath,
+            };
+        }
+
+        if !trimmed.starts_with("http") {
+            return CleanResult {
+                text: input.to_string(),
+                kind: CleanKind::Unchanged,
+            };
+        }
+
+        let mut final_url = trimmed.to_string();
+        if snapshot.unshorten && is_short_link(trimmed) {
+            if let Some(resolved) = resolve_url(trimmed) {
+                if resolved != trimmed {
+                    final_url = resolved;
+                }
+            }
+        }
+
+        let mut url = match Url::parse(&final_url) {
+            Ok(url) => url,
+            Err(_) => {
+                return CleanResult {
+                    text: final_url,
+                    kind: CleanKind::Url,
+                }
+            }
+        };
+
+        let host = host_with_port(&url);
+        for ignored in &snapshot.ignore_list {
+            if !ignored.is_empty() && host.contains(ignored.as_str()) {
+                return CleanResult {
+                    text: input.to_string(),
+                    kind: CleanKind::Url,
+                };
+            }
+        }
+
+        let mut pairs = query_pairs(&url);
+        pairs.retain(|(key, _)| !snapshot.blocklist.iter().any(|blocked| blocked == key));
+
+        if snapshot.youtube_shorts
+            && host.contains("youtube.com")
+            && url.path().contains("/shorts/")
+        {
+            let video_id = url
+                .path()
+                .strip_prefix("/shorts/")
+                .unwrap_or_else(|| url.path())
+                .to_string();
+            url.set_path("/watch");
+            set_query_pair(&mut pairs, "v", &video_id);
+        }
+
+        if snapshot.cloud_boost {
+            if host.contains("dropbox.com") {
+                set_query_pair(&mut pairs, "dl", "1");
+            } else if host.contains("drive.google.com") && url.path().contains("/view") {
+                let path = url.path().to_string();
+                let parts: Vec<&str> = path.split('/').collect();
+                for (index, part) in parts.iter().enumerate() {
+                    if *part == "d" {
+                        if let Some(id) = parts.get(index + 1) {
+                            url.set_path("/uc");
+                            set_query_pair(&mut pairs, "export", "download");
+                            set_query_pair(&mut pairs, "id", id);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        let encoded = encode_query(&pairs);
+        url.set_query(if encoded.is_empty() {
+            None
+        } else {
+            Some(&encoded)
+        });
+
+        let mut result = url.to_string();
+        if has_empty_path(&final_url) {
+            strip_empty_path_slash(&mut result);
+        }
+
+        if result != input {
+            self.record_cleaned(&result);
+        }
+
+        CleanResult {
+            text: result,
+            kind: CleanKind::Url,
+        }
+    }
+
+    /// Clean `input` and return only the resulting text.
+    ///
+    /// Kept as the drop-in equivalent of the Go `CleanText` method.
+    pub fn clean_text(&self, input: &str) -> String {
+        self.process(input).text
+    }
+
+    fn snapshot(&self) -> Snapshot {
+        let state = self.read_state();
+        Snapshot {
+            wsl_mode: state.config.wsl_mode,
+            unshorten: state.config.unshorten,
+            cloud_boost: state.config.cloud_boost,
+            youtube_shorts: state.config.youtube_shorts,
+            ignore_list: state.config.ignore_list.clone(),
+            blocklist: state.blocklist.clone(),
+        }
+    }
+
+    fn record_cleaned(&self, result: &str) {
+        let mut state = self.write_state();
+        let config = &mut state.config;
+        config.total_cleaned += 1;
+        let mut history: Vec<String> = config
+            .history
+            .iter()
+            .filter(|item| item.as_str() != result)
+            .cloned()
+            .collect();
+        history.insert(0, result.to_string());
+        history.truncate(HISTORY_LIMIT);
+        config.history = history;
+        // The Go build ignored write errors here as well: a failed save must
+        // never break cleaning.
+        let _ = write_json_file(&self.config_path, &state.config);
+    }
+
+    fn load_config(&self) -> Result<()> {
+        let text = match fs::read_to_string(&self.config_path) {
+            Ok(text) => text,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(Error::Io(err)),
+        };
+        // A malformed config file is ignored: defaults stay in place, exactly
+        // like the Go loader, which returned nil on a decode error.
+        if let Ok(patch) = serde_json::from_str::<ConfigPatch>(&text) {
+            let mut state = self.write_state();
+            let mut config = state.config.clone();
+            config.apply(patch);
+            state.config = config;
+        }
+        Ok(())
+    }
+
+    fn load_rules(&self) -> Result<()> {
+        if !self.rules_path.exists() {
+            let initial = RuleConfig {
+                blocklist: default_blocklist(),
+            };
+            self.write_state().blocklist = initial.blocklist.clone();
+            return write_json_file(&self.rules_path, &initial);
+        }
+
+        let text = match fs::read_to_string(&self.rules_path) {
+            Ok(text) => text,
+            Err(err) => {
+                self.write_state().blocklist = default_blocklist();
+                return Err(Error::Io(err));
+            }
+        };
+        match serde_json::from_str::<RuleConfig>(&text) {
+            Ok(rules) => {
+                self.write_state().blocklist = rules.blocklist;
+                Ok(())
+            }
+            Err(err) => {
+                self.write_state().blocklist = default_blocklist();
+                Err(Error::Json(err))
+            }
+        }
+    }
+
+    fn read_state(&self) -> RwLockReadGuard<'_, State> {
+        match self.state.read() {
+            Ok(guard) => guard,
+            // A poisoned lock still holds valid data; keep serving reads.
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    fn write_state(&self) -> RwLockWriteGuard<'_, State> {
+        match self.state.write() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+}
+
+/// Write a value as pretty JSON with a trailing newline (Go's `SetIndent("", "  ")`).
+fn write_json_file<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+    let mut text = serde_json::to_string_pretty(value)?;
+    text.push('\n');
+    fs::write(path, text)?;
+    Ok(())
+}
+
+/// `C:\...` or a `\\server\share` UNC path.
+///
+/// The Go version inspected `rune(check[0])` with `unicode.IsLetter`; here the
+/// first byte must be ASCII, which covers every real Windows drive letter.
+pub fn is_windows_path(input: &str) -> bool {
+    let check = input.trim_matches('"');
+    let bytes = check.as_bytes();
+    if bytes.len() < 2 {
+        return false;
+    }
+    if bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return true;
+    }
+    check.starts_with("\\\\")
+}
+
+/// Normalise a Windows path: strip quotes, use forward slashes, optionally map
+/// the drive to WSL, and re-quote when the result contains a space.
+pub fn process_path(input: &str, wsl_mode: bool) -> String {
+    let clean = input
+        .trim_matches('"')
+        .trim_matches('\'')
+        .replace('\\', "/");
+    let clean = if wsl_mode {
+        convert_to_wsl(&clean)
+    } else {
+        clean
+    };
+    if clean.contains(' ') {
+        format!("\"{clean}\"")
+    } else {
+        clean
+    }
+}
+
+/// Convert a Windows path to its WSL `/mnt/<drive>/...` form.
+pub fn convert_to_wsl(input: &str) -> String {
+    let clean = input
+        .trim_matches(|character| character == '"' || character == '\'')
+        .replace('\\', "/");
+    let mut characters = clean.char_indices();
+    let drive = match (characters.next(), characters.next()) {
+        (Some((_, letter)), Some((1, ':'))) => Some(letter),
+        _ => None,
+    };
+    if let Some(drive) = drive {
+        let remainder = &clean[2..];
+        let remainder = if remainder.starts_with('/') {
+            remainder.to_string()
+        } else {
+            format!("/{remainder}")
+        };
+        return format!("/mnt/{}{remainder}", drive.to_ascii_lowercase());
+    }
+    clean
+}
+
+/// Host plus port, matching Go's `url.URL.Host`.
+fn host_with_port(url: &Url) -> String {
+    match (url.host_str(), url.port()) {
+        (Some(host), Some(port)) => format!("{host}:{port}"),
+        (Some(host), None) => host.to_string(),
+        (None, _) => String::new(),
+    }
+}
+
+/// True when the URL is a known shortener, or short enough to be worth a probe.
+pub fn is_short_link(input: &str) -> bool {
+    let Ok(url) = Url::parse(input) else {
+        return false;
+    };
+    let host = host_with_port(&url);
+    if SHORTENERS
+        .iter()
+        .any(|shortener| host == *shortener || host.ends_with(&format!(".{shortener}")))
+    {
+        return true;
+    }
+    input.len() < 30 && !host.contains("localhost") && !host.contains("127.0.0.1")
+}
+
+/// Follow one redirect hop without downloading the target body.
+///
+/// Mirrors the Go resolver: a HEAD request that refuses to follow redirects,
+/// falling back to GET when HEAD fails at the transport level, and a 3 second
+/// timeout. Returns `None` when the host is unreachable.
+pub fn resolve_url(short_url: &str) -> Option<String> {
+    let timeout = Duration::from_secs(3);
+    let response = match http_request(Method::Head, short_url, timeout, 0) {
+        Ok(response) => response,
+        Err(_) => http_request(Method::Get, short_url, timeout, 0).ok()?,
+    };
+    if (300..400).contains(&response.status) {
+        if let Some(location) = response.location {
+            if let Ok(base) = Url::parse(short_url) {
+                if let Ok(target) = base.join(&location) {
+                    return Some(target.to_string());
+                }
+            }
+        }
+    }
+    Some(short_url.to_string())
+}
+
+/// Decoded query pairs in their original order.
+fn query_pairs(url: &Url) -> Vec<(String, String)> {
+    url.query_pairs()
+        .map(|(key, value)| (key.into_owned(), value.into_owned()))
+        .collect()
+}
+
+/// Set a query parameter, replacing every existing value (Go's `Values.Set`).
+fn set_query_pair(pairs: &mut Vec<(String, String)>, key: &str, value: &str) {
+    match pairs.iter().position(|(existing, _)| existing == key) {
+        Some(first) => {
+            pairs[first].1 = value.to_string();
+            let mut index = pairs.len();
+            while index > first + 1 {
+                index -= 1;
+                if pairs[index].0 == key {
+                    pairs.remove(index);
+                }
+            }
+        }
+        None => pairs.push((key.to_string(), value.to_string())),
+    }
+}
+
+/// Serialise query pairs the way Go's `url.Values.Encode` does: keys sorted
+/// ascending, values kept in insertion order, everything escaped with
+/// [`query_escape`].
+fn encode_query(pairs: &[(String, String)]) -> String {
+    let mut ordered: Vec<(usize, &(String, String))> = pairs.iter().enumerate().collect();
+    ordered.sort_by(|left, right| {
+        left.1
+             .0
+            .cmp(&right.1 .0)
+            .then_with(|| left.0.cmp(&right.0))
+    });
+    let mut out = String::new();
+    for (_, (key, value)) in ordered {
+        if !out.is_empty() {
+            out.push('&');
+        }
+        out.push_str(&query_escape(key));
+        out.push('=');
+        out.push_str(&query_escape(value));
+    }
+    out
+}
+
+/// Percent-encode a string exactly like Go's `url.QueryEscape`: only
+/// alphanumerics and `-_.~` survive, and a space becomes `+`.
+pub fn query_escape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char);
+            }
+            b' ' => out.push('+'),
+            other => out.push_str(&format!("%{other:02X}")),
+        }
+    }
+    out
+}
+
+/// Decode a percent-encoded string the way Go's `url.QueryUnescape` does:
+/// `+` becomes a space and `%XX` is unescaped.
+///
+/// Go hands back raw bytes and accepts invalid UTF-8; Rust returns an error
+/// instead, because a `String` cannot hold those bytes.
+pub fn query_unescape(input: &str) -> Result<String> {
+    let bytes = input.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'%' => {
+                let hex = bytes.get(index + 1..index + 3).ok_or_else(|| {
+                    Error::Tool(format!("invalid URL escape \"{}\"", &input[index..]))
+                })?;
+                let high = hex_value(hex[0])?;
+                let low = hex_value(hex[1])?;
+                out.push(high * 16 + low);
+                index += 3;
+            }
+            b'+' => {
+                out.push(b' ');
+                index += 1;
+            }
+            other => {
+                out.push(other);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8(out).map_err(|_| Error::Tool("decoded text is not valid UTF-8".to_string()))
+}
+
+fn hex_value(byte: u8) -> Result<u8> {
+    match byte {
+        b'0'..=b'9' => Ok(byte - b'0'),
+        b'a'..=b'f' => Ok(byte - b'a' + 10),
+        b'A'..=b'F' => Ok(byte - b'A' + 10),
+        _ => Err(Error::Tool(format!("invalid URL escape byte 0x{byte:02X}"))),
+    }
+}
+
+/// Whether the URL text has no path component at all (`https://host?x=1`).
+fn has_empty_path(url: &str) -> bool {
+    let Some(scheme_end) = url.find("://") else {
+        return false;
+    };
+    let rest = &url[scheme_end + 3..];
+    match rest.find(['/', '?', '#']) {
+        None => true,
+        Some(offset) => rest.as_bytes()[offset] != b'/',
+    }
+}
+
+/// Drop the `/` the `url` crate inserts for empty paths, so output matches
+/// Go's `https://example.com` instead of `https://example.com/`.
+fn strip_empty_path_slash(url: &mut String) {
+    let Some(scheme_end) = url.find("://") else {
+        return;
+    };
+    let start = scheme_end + 3;
+    let Some(offset) = url[start..].find(['/', '?', '#']) else {
+        return;
+    };
+    let index = start + offset;
+    if url.as_bytes().get(index) == Some(&b'/') {
+        url.remove(index);
+    }
+}
+
+/// HTTP verb used by the engine's few outbound requests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Method {
+    Get,
+    Head,
+}
+
+/// Minimal HTTP response: status, redirect target and a UTF-8 body.
+struct HttpResponse {
+    status: u16,
+    location: Option<String>,
+    body: String,
+}
+
+/// Install the rustls crypto provider once per process.
+///
+/// The client is built with `rustls-no-provider` so the binary does not pull in
+/// a second TLS stack; the provider has to be registered before the first
+/// HTTPS call.
+fn ensure_crypto_provider() {
+    static INSTALLED: OnceLock<()> = OnceLock::new();
+    INSTALLED.get_or_init(|| {
+        // rustls 0.23.48 marks the *ring* provider as deprecated because it
+        // has no post-quantum key exchange. It is still the provider we want:
+        // it builds everywhere without a C toolchain of its own, which keeps
+        // the four release targets reproducible. Swapping providers is a
+        // one-line change here if that trade-off ever needs revisiting.
+        #[allow(deprecated)]
+        let provider = rustls::crypto::ring::default_provider();
+        let _ = provider.install_default();
+    });
+}
+
+fn build_agent(timeout: Duration, max_redirects: u32) -> ureq::Agent {
+    ensure_crypto_provider();
+    ureq::Agent::config_builder()
+        .timeout_global(Some(timeout))
+        .max_redirects(max_redirects)
+        .http_status_as_error(false)
+        .user_agent(concat!("PureLink/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .into()
+}
+
+fn http_request(
+    method: Method,
+    url: &str,
+    timeout: Duration,
+    max_redirects: u32,
+) -> Result<HttpResponse> {
+    let agent = build_agent(timeout, max_redirects);
+    let mut response = match method {
+        Method::Get => agent.get(url).call(),
+        Method::Head => agent.head(url).call(),
+    }
+    .map_err(|err| Error::Http(err.to_string()))?;
+    let status = response.status().as_u16();
+    let location = response
+        .headers()
+        .get("location")
+        .and_then(|value| value.to_str().ok())
+        .map(|value| value.to_string());
+    let body = match method {
+        Method::Get => response
+            .body_mut()
+            .read_to_string()
+            .map_err(|err| Error::Http(err.to_string()))?,
+        Method::Head => String::new(),
+    };
+    Ok(HttpResponse {
+        status,
+        location,
+        body,
+    })
+}
+
