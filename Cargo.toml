@@ -63,6 +63,11 @@ png = "0.18"
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 uuid = { version = "1", features = ["v4", "js"] }
 
+# `winres` runs only on Windows hosts (see build.rs) and embeds icon.ico plus
+# the version resource into the .exe.
+[target.'cfg(target_os = "windows")'.build-dependencies]
+winres = "0.1"
+
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
