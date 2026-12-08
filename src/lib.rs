@@ -126,6 +126,8 @@ pub enum Error {
     Tool(String),
     /// Configuration directory could not be resolved or created.
     Config(String),
+    /// The capability is not available on this target (HTTP on wasm32, for example).
+    Unsupported,
 }
 
 impl fmt::Display for Error {
@@ -137,6 +139,7 @@ impl fmt::Display for Error {
             Self::Update(e) => write!(f, "{e}"),
             Self::Tool(e) => write!(f, "{e}"),
             Self::Config(e) => write!(f, "{e}"),
+            Self::Unsupported => f.write_str("this operation is not available on this target"),
         }
     }
 }
@@ -635,6 +638,7 @@ impl Engine {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     /// Download the remote blocklist and store it as `rules.json`.
     pub fn update_rules(&self, timeout: Duration) -> Result<()> {
         let response = http_request(Method::Get, UPDATE_URL, timeout, 10)?;
@@ -653,6 +657,7 @@ impl Engine {
             .map_err(|err| Error::Update(format!("failed to persist rules: {err}")))
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     /// Ask GitHub for the latest release.
     ///
     /// The engine only reports what it found; showing dialogs is the caller's
@@ -697,6 +702,7 @@ impl Engine {
         Ok(())
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     /// Download `download_url` over the running executable and swap it in.
     ///
     /// The previous binary is moved aside to `<exe>.old` (deleted on next
@@ -730,6 +736,24 @@ impl Engine {
             return Err(Error::Update(format!("cannot place new executable: {err}")));
         }
         Ok(exe)
+    }
+
+    /// Not available on wasm32: the browser target has no HTTP client.
+    #[cfg(target_arch = "wasm32")]
+    pub fn update_rules(&self, _timeout: Duration) -> Result<()> {
+        Err(Error::Unsupported)
+    }
+
+    /// Not available on wasm32: the browser target has no HTTP client.
+    #[cfg(target_arch = "wasm32")]
+    pub fn check_for_updates(&self, _force: bool) -> Result<UpdateCheck> {
+        Err(Error::Unsupported)
+    }
+
+    /// Not available on wasm32: replacing a running binary makes no sense there.
+    #[cfg(target_arch = "wasm32")]
+    pub fn download_and_install(&self, _download_url: &str) -> Result<PathBuf> {
+        Err(Error::Unsupported)
     }
 
     fn snapshot(&self) -> Snapshot {
@@ -824,6 +848,7 @@ impl Engine {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// Append a suffix to a path's final component (`exe` -> `exe.old`).
 fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.as_os_str().to_os_string();
@@ -831,6 +856,7 @@ fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// Mark a file as executable on Unix; a no-op elsewhere.
 fn set_executable(path: &Path) -> Result<()> {
     #[cfg(unix)]
@@ -941,6 +967,7 @@ pub fn is_short_link(input: &str) -> bool {
 /// Mirrors the Go resolver: a HEAD request that refuses to follow redirects,
 /// falling back to GET when HEAD fails at the transport level, and a 3 second
 /// timeout. Returns `None` when the host is unreachable.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn resolve_url(short_url: &str) -> Option<String> {
     let timeout = Duration::from_secs(3);
     let response = match http_request(Method::Head, short_url, timeout, 0) {
@@ -957,6 +984,13 @@ pub fn resolve_url(short_url: &str) -> Option<String> {
         }
     }
     Some(short_url.to_string())
+}
+
+/// Link unshortening needs an HTTP client, which the wasm32 target does not
+/// have; the URL is returned unchanged.
+#[cfg(target_arch = "wasm32")]
+pub fn resolve_url(_short_url: &str) -> Option<String> {
+    None
 }
 
 /// Decoded query pairs in their original order.
@@ -1218,6 +1252,7 @@ fn telegram_regex() -> Result<&'static Regex> {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// HTTP verb used by the engine's few outbound requests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Method {
@@ -1225,6 +1260,7 @@ enum Method {
     Head,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// Minimal HTTP response: status, redirect target and a UTF-8 body.
 struct HttpResponse {
     status: u16,
@@ -1232,6 +1268,7 @@ struct HttpResponse {
     body: String,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// Install the rustls crypto provider once per process.
 ///
 /// The client is built with `rustls-no-provider` so the binary does not pull in
@@ -1251,6 +1288,7 @@ fn ensure_crypto_provider() {
     });
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn build_agent(timeout: Duration, max_redirects: u32) -> ureq::Agent {
     ensure_crypto_provider();
     ureq::Agent::config_builder()
@@ -1262,6 +1300,7 @@ fn build_agent(timeout: Duration, max_redirects: u32) -> ureq::Agent {
         .into()
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn http_request(
     method: Method,
     url: &str,
