@@ -888,6 +888,11 @@ fn run_daemon(options: &Options) -> Result<u8, String> {
     let engine = Arc::new(open_engine(options)?);
     let _lock = acquire_lock(&engine)?;
 
+    // macOS needs AppKit initialised before the tray icon exists, so the run
+    // loop gets one slice first. Other platforms have nothing to pump yet.
+    #[cfg(target_os = "macos")]
+    tray::pump();
+
     let tray = Tray::build(&engine).map_err(|err| err.to_string())?;
     let autostart = Autostart::new();
     tray.set_startup_checked(autostart.is_enabled());

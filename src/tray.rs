@@ -7,6 +7,11 @@
 //! pumps platform events, drains [`MenuEvent`]s, and applies menu changes. That
 //! is a hard requirement on macOS, where AppKit menus may only be touched from
 //! the main thread.
+//!
+//! On macOS the process deliberately keeps the default `Regular` activation
+//! policy, so PureLink shows up in the Dock while it runs. Neither this crate
+//! nor muda/tray-icon changes the policy; nothing here should switch it to
+//! `Accessory`.
 
 use std::cell::RefCell;
 use std::fmt;
@@ -611,22 +616,25 @@ fn pump_windows() {
 
 #[cfg(target_os = "macos")]
 fn pump_macos() {
-    use std::os::raw::{c_double, c_int, c_void};
+    use std::os::raw::{c_double, c_void};
     use std::sync::OnceLock;
 
+    // Signatures follow the Apple headers: `CFRunLoopRunInMode` returns a
+    // `CFRunLoopRunResult`, which is a C enum and therefore an `int`, and
+    // `NSApplicationLoad` returns a `BOOL`, which is a signed char.
     #[link(name = "CoreFoundation", kind = "framework")]
     extern "C" {
         fn CFRunLoopRunInMode(
             mode: *const c_void,
             seconds: c_double,
             return_after_source_handled: u8,
-        ) -> *const c_void;
+        ) -> i32;
         static kCFRunLoopDefaultMode: *const c_void;
     }
 
     #[link(name = "AppKit", kind = "framework")]
     extern "C" {
-        fn NSApplicationLoad() -> c_int;
+        fn NSApplicationLoad() -> i8;
     }
 
     static INITIALISED: OnceLock<()> = OnceLock::new();
