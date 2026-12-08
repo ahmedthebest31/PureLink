@@ -1,0 +1,65 @@
+[package]
+name = "purelink"
+version = "3.0.0"
+edition = "2021"
+rust-version = "1.92"
+authors = ["Ahmed <ahmedthebest31@users.noreply.github.com>"]
+description = "PureLink - the native privacy guard and clipboard cleaner for developers"
+license = "MIT"
+repository = "https://github.com/ahmedthebest31/PureLink"
+readme = "README.md"
+keywords = ["clipboard", "privacy", "tray", "url-cleaner"]
+categories = ["command-line-utilities"]
+
+# Reusable library target: the whole engine is embeddable (rlib) and can also be
+# linked from C (staticlib) or loaded at runtime (cdylib).
+[lib]
+name = "purelink"
+path = "src/lib.rs"
+crate-type = ["rlib", "cdylib", "staticlib"]
+
+# Standalone desktop binary.
+[[bin]]
+name = "purelink"
+path = "src/main.rs"
+
+[dependencies]
+base64 = "0.23"
+regex = "1.13"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+url = "2.5"
+uuid = { version = "1", features = ["v4"] }
+fs2 = "0.4"
+# HTTP client for link unshortening, the rules updater and the release check.
+# rustls is wired with the `ring` provider so the build needs no C toolchain.
+ureq = { version = "3.6", default-features = false, features = [
+    "rustls-no-provider",
+    "rustls-webpki-roots",
+] }
+rustls = { version = "0.23", default-features = false, features = [
+    "ring",
+    "std",
+    "tls12",
+    "logging",
+] }
+# Clipboard access (text only, no image support needed).
+arboard = { version = "3.7", default-features = false }
+# Tray icon + menu. The `ksni` backend keeps Linux free of GTK/appindicator
+# system libraries while Windows and macOS use their native backends.
+tray-icon = { version = "0.28", default-features = false, features = ["ksni"] }
+# PNG decoding for the embedded tray icon.
+png = "0.18"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
