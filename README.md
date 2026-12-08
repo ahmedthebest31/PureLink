@@ -64,6 +64,12 @@ The port keeps the original split between engine and platform glue, expressed as
 
 `Cargo.toml` builds both targets: the library (`rlib`, `cdylib`, `staticlib`) so the engine can be embedded anywhere, and the `purelink` binary.
 
+Running `purelink` with no arguments starts the tray daemon, exactly like the original Go binary; the CLI subcommands are opt-in additions. Desktop-only crates (tray, clipboard, HTTP client, file locking) sit behind `[target.'cfg(not(target_arch = "wasm32"))'.dependencies]`, so the library also builds for `wasm32-unknown-unknown`:
+
+```sh
+cargo check --lib --target wasm32-unknown-unknown
+```
+
 State lives in one `Engine` behind an `RwLock`, so the tray, the clipboard watcher and the command line share exactly one configuration. Configuration is JSON in the OS config directory (`%APPDATA%\PureLink`, `~/Library/Application Support/PureLink`, `~/.config/PureLink`):
 
 - `purelink_config.json` for settings
@@ -149,7 +155,7 @@ cargo test
 cargo build --release
 ```
 
-CI runs the three checks first, then builds release binaries for `x86_64-pc-windows-msvc`, `x86_64-unknown-linux-gnu`, `x86_64-apple-darwin` and `aarch64-apple-darwin`, writes a `.sha256` next to each binary, uploads them as workflow artifacts on manual runs and attaches them to the GitHub Release on tags.
+CI runs the formatting, lint, test and wasm32 library checks first, then builds release binaries for `x86_64-pc-windows-msvc`, `x86_64-unknown-linux-gnu`, `x86_64-apple-darwin` and `aarch64-apple-darwin`, writes a `.sha256` next to each binary, uploads them as workflow artifacts on manual runs and attaches them to the GitHub Release on tags.
 
 ---
 
