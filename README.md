@@ -1,6 +1,6 @@
 # PureLink 🚀
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
+[![License: GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-blue.svg)](LICENSE)
 ![GitHub release (latest SemVer)](https://img.shields.io/github/v/release/ahmedthebest31/PureLink?label=Version&color=blue)
 ![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-blue)
 ![Rust](https://img.shields.io/badge/rust-2021%20edition-orange)
@@ -236,6 +236,6 @@ For on-the-go privacy protection, see the Android version:
 
 ## License
 
-MIT License, see [LICENSE](LICENSE).
+Released under the GNU General Public License v3.0. The full text is in [LICENSE](LICENSE).
 
 Copyright (c) 2025 Ahmed Samy El-khouly
