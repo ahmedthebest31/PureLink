@@ -1,0 +1,1314 @@
+//! Command line surface, one-shot modes and the tray daemon.
+//!
+//! The Go build had no command line at all: it only ran as a tray daemon. The
+//! migration spec asks for "interactive/one-shot modes" alongside the daemon, so
+//! this module adds a small, dependency-free argument parser on top of the same
+//! engine. Every cleaning rule, smart command and developer tool exposed here is
+//! the one the tray uses, so a one-shot run and a clipboard run cannot drift
+//! apart.
+//!
+//! ```text
+//! purelink                       # tray daemon (the Go behaviour)
+//! purelink clean "https://x/?utm_source=a"
+//! purelink command "!wa +201098245058"
+//! purelink config set unshorten true
+//! ```
+
+use std::ffi::OsString;
+use std::io::{self, Read, Write};
+use std::path::PathBuf;
+use std::process::{Command as ProcessCommand, ExitCode};
+use std::sync::mpsc::{self, Sender};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use fs2::FileExt;
+use purelink::{
+    convert_to_wsl, decode_base64, decode_jwt_payload, encode_base64, format_json, generate_uuid,
+    telegram_link, unix_timestamp, url_decode, url_encode, whatsapp_link, CleanKind, Config,
+    Engine, UpdateCheck, APP_NAME, APP_VERSION, LOCK_FILE_NAME, RELEASE_NOTES_URL,
+};
+
+use crate::tray::{self, Action, Tray};
+
+const EXIT_FAILURE: u8 = 1;
+const EXIT_USAGE: u8 = 2;
+
+const USAGE: &str = "\
+PureLink - privacy guard and clipboard cleaner
+
+USAGE:
+    purelink                          Start the tray daemon (default)
+    purelink tray                     Start the tray daemon explicitly
+    purelink clean [TEXT...]          Clean text, stdin, or the clipboard
+    purelink command <TEXT...>        Run a smart command (!wa, !tg, !b64e, !b64d, !uuid)
+    purelink wa <NUMBER>              Build a WhatsApp link
+    purelink tg <USERNAME>            Build a Telegram link
+    purelink b64e <TEXT...>           Base64-encode text
+    purelink b64d <TEXT...>           Base64-decode text
+    purelink urlencode <TEXT...>      Percent-encode text
+    purelink urldecode <TEXT...>      Decode percent-encoded text
+    purelink json [TEXT...]           Pretty-print JSON
+    purelink timestamp                Print the current Unix timestamp
+    purelink jwt <TOKEN>              Decode a JWT payload
+    purelink wsl <PATH>               Convert a Windows path to WSL form
+    purelink config <show|path|get KEY|set KEY VALUE|reset>
+    purelink rules <show|path|update>
+    purelink update <check|install>
+    purelink version                  Print the version
+    purelink help                     Print this help
+
+OPTIONS:
+    --config-dir <DIR>   Use a different config directory
+    --clipboard          Read the input from the clipboard
+    --copy               Copy the result back to the clipboard
+    --json               Machine-readable output where it applies
+";
+
+/// Global options accepted before or after the command name.
+#[derive(Debug, Default, Clone)]
+struct Options {
+    config_dir: Option<PathBuf>,
+    clipboard: bool,
+    copy: bool,
+    json: bool,
+}
+
+/// Everything the user can ask the binary to do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Command {
+    Tray,
+    Clean(Vec<String>),
+    Smart(Vec<String>),
+    Whatsapp(Vec<String>),
+    Telegram(Vec<String>),
+    Base64Encode(Vec<String>),
+    Base64Decode(Vec<String>),
+    UrlEncode(Vec<String>),
+    UrlDecode(Vec<String>),
+    Json(Vec<String>),
+    Timestamp,
+    Jwt(String),
+    Wsl(String),
+    Config(ConfigCommand),
+    Rules(RulesCommand),
+    Update(UpdateCommand),
+    Version,
+    Help,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ConfigCommand {
+    Show,
+    Path,
+    Get(String),
+    Set(String, String),
+    Reset,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RulesCommand {
+    Show,
+    Path,
+    Update,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum UpdateCommand {
+    Check,
+    Install,
+}
+
+/// Parse the argument vector, rejecting anything the usage text does not cover.
+fn parse(args: &[OsString]) -> Result<(Options, Command), String> {
+    let mut options = Options::default();
+    let mut positional: Vec<String> = Vec::new();
+    let mut index = 0;
+    while index < args.len() {
+        let arg = args[index].to_string_lossy().to_string();
+        match arg.as_str() {
+            "--config-dir" => {
+                index += 1;
+                let value = args
+                    .get(index)
+                    .ok_or_else(|| "--config-dir needs a directory".to_string())?;
+                options.config_dir = Some(PathBuf::from(value));
+            }
+            "--clipboard" => options.clipboard = true,
+            "--copy" => options.copy = true,
+            "--json" => options.json = true,
+            "-h" | "--help" => positional.insert(0, "help".to_string()),
+            "-V" | "--version" => positional.insert(0, "version".to_string()),
+            other if other.starts_with("--") => {
+                return Err(format!("unknown option: {other}"));
+            }
+            other => positional.push(other.to_string()),
+        }
+        index += 1;
+    }
+
+    let (name, rest) = match positional.split_first() {
+        Some((name, rest)) => (name.as_str(), rest.to_vec()),
+        None => return Ok((options, Command::Tray)),
+    };
+
+    let command = match name {
+        "tray" | "daemon" => Command::Tray,
+        "clean" => Command::Clean(rest),
+        "command" => Command::Smart(rest),
+        "wa" | "whatsapp" => Command::Whatsapp(rest),
+        "tg" | "telegram" => Command::Telegram(rest),
+        "b64e" | "base64encode" => Command::Base64Encode(rest),
+        "b64d" | "base64decode" => Command::Base64Decode(rest),
+        "urlencode" => Command::UrlEncode(rest),
+        "urldecode" => Command::UrlDecode(rest),
+        "json" => Command::Json(rest),
+        "timestamp" => Command::Timestamp,
+        "jwt" => Command::Jwt(rest.first().cloned().unwrap_or_default()),
+        "wsl" => Command::Wsl(rest.join(" ")),
+        "config" => Command::Config(parse_config(&rest)?),
+        "rules" => Command::Rules(parse_rules(&rest)?),
+        "update" => Command::Update(parse_update(&rest)?),
+        "version" => Command::Version,
+        "help" => Command::Help,
+        other => return Err(format!("unknown command: {other}")),
+    };
+    Ok((options, command))
+}
+
+fn parse_config(rest: &[String]) -> Result<ConfigCommand, String> {
+    match rest.first().map(String::as_str) {
+        Some("show") | None => Ok(ConfigCommand::Show),
+        Some("path") => Ok(ConfigCommand::Path),
+        Some("reset") => Ok(ConfigCommand::Reset),
+        Some("get") => rest
+            .get(1)
+            .map(|key| ConfigCommand::Get(key.clone()))
+            .ok_or_else(|| "config get needs a key".to_string()),
+        Some("set") => match (rest.get(1), rest.get(2)) {
+            (Some(key), Some(value)) => Ok(ConfigCommand::Set(key.clone(), value.clone())),
+            _ => Err("config set needs a key and a value".to_string()),
+        },
+        Some(other) => Err(format!("unknown config subcommand: {other}")),
+    }
+}
+
+fn parse_rules(rest: &[String]) -> Result<RulesCommand, String> {
+    match rest.first().map(String::as_str) {
+        Some("show") | None => Ok(RulesCommand::Show),
+        Some("path") => Ok(RulesCommand::Path),
+        Some("update") => Ok(RulesCommand::Update),
+        Some(other) => Err(format!("unknown rules subcommand: {other}")),
+    }
+}
+
+fn parse_update(rest: &[String]) -> Result<UpdateCommand, String> {
+    match rest.first().map(String::as_str) {
+        Some("check") | None => Ok(UpdateCommand::Check),
+        Some("install") => Ok(UpdateCommand::Install),
+        Some(other) => Err(format!("unknown update subcommand: {other}")),
+    }
+}
+
+/// Entry point used by `main`.
+pub fn run(args: Vec<OsString>) -> ExitCode {
+    let (options, command) = match parse(&args) {
+        Ok(parsed) => parsed,
+        Err(message) => {
+            eprintln!("error: {message}");
+            eprintln!();
+            eprint!("{USAGE}");
+            return ExitCode::from(EXIT_USAGE);
+        }
+    };
+
+    match dispatch(&options, &command) {
+        Ok(code) => ExitCode::from(code),
+        Err(message) => {
+            eprintln!("error: {message}");
+            ExitCode::from(EXIT_FAILURE)
+        }
+    }
+}
+
+fn dispatch(options: &Options, command: &Command) -> Result<u8, String> {
+    match command {
+        Command::Help => {
+            print!("{USAGE}");
+            Ok(0)
+        }
+        Command::Version => {
+            println!("{APP_NAME} {APP_VERSION}");
+            Ok(0)
+        }
+        Command::Tray => run_daemon(options),
+        _ => {
+            let engine = open_engine(options)?;
+            run_once(&engine, options, command)
+        }
+    }
+}
+
+fn open_engine(options: &Options) -> Result<Engine, String> {
+    let engine = match &options.config_dir {
+        Some(dir) => Engine::with_dir(dir.clone()),
+        None => Engine::new(),
+    }
+    .map_err(|err| err.to_string())?;
+    // A malformed config is worth a warning but never a hard failure: the
+    // engine already fell back to defaults, exactly like the Go build.
+    if let Err(err) = engine.load() {
+        eprintln!("warning: {err}");
+    }
+    Ok(engine)
+}
+
+/// Read the text a one-shot command should work on.
+fn input_text(options: &Options, words: &[String]) -> Result<String, String> {
+    if !words.is_empty() {
+        return Ok(words.join(" "));
+    }
+    if options.clipboard {
+        return read_clipboard().ok_or_else(|| "cannot read the clipboard".to_string());
+    }
+    let mut text = String::new();
+    io::stdin()
+        .lock()
+        .read_to_string(&mut text)
+        .map_err(|err| format!("cannot read stdin: {err}"))?;
+    Ok(text.trim_end_matches('\n').to_string())
+}
+
+/// Emit a result, optionally copying it back to the clipboard.
+fn emit(options: &Options, value: &str, kind: CleanKind) -> Result<u8, String> {
+    if options.json {
+        let payload = serde_json::json!({
+            "output": value,
+            "kind": format!("{kind:?}"),
+        });
+        println!("{payload}");
+    } else {
+        println!("{value}");
+    }
+    if options.copy && !write_clipboard(value) {
+        return Err("cannot write to the clipboard".to_string());
+    }
+    Ok(0)
+}
+
+fn run_once(engine: &Engine, options: &Options, command: &Command) -> Result<u8, String> {
+    match command {
+        Command::Clean(words) => {
+            let input = input_text(options, words)?;
+            let result = engine.process(&input);
+            emit(options, &result.text, result.kind)
+        }
+        Command::Smart(words) => {
+            let input = input_text(options, words)?;
+            match engine.handle_command(input.trim()) {
+                Some(result) => emit(options, &result, CleanKind::SmartCommand),
+                None => Err(format!("not a recognised command: {}", input.trim())),
+            }
+        }
+        Command::Whatsapp(words) => {
+            let input = input_text(options, words)?;
+            let link = whatsapp_link(&input).map_err(|err| err.to_string())?;
+            emit(options, &link, CleanKind::SmartCommand)
+        }
+        Command::Telegram(words) => {
+            let input = input_text(options, words)?;
+            let link = telegram_link(&input).map_err(|err| err.to_string())?;
+            emit(options, &link, CleanKind::SmartCommand)
+        }
+        Command::Base64Encode(words) => {
+            let input = input_text(options, words)?;
+            emit(options, &encode_base64(&input), CleanKind::SmartCommand)
+        }
+        Command::Base64Decode(words) => {
+            let input = input_text(options, words)?;
+            let decoded = decode_base64(&input).map_err(|err| err.to_string())?;
+            emit(options, &decoded, CleanKind::SmartCommand)
+        }
+        Command::UrlEncode(words) => {
+            let input = input_text(options, words)?;
+            emit(options, &url_encode(&input), CleanKind::SmartCommand)
+        }
+        Command::UrlDecode(words) => {
+            let input = input_text(options, words)?;
+            let decoded = url_decode(&input).map_err(|err| err.to_string())?;
+            emit(options, &decoded, CleanKind::SmartCommand)
+        }
+        Command::Json(words) => {
+            let input = input_text(options, words)?;
+            let formatted = format_json(&input).map_err(|err| err.to_string())?;
+            emit(options, &formatted, CleanKind::SmartCommand)
+        }
+        Command::Timestamp => emit(options, &unix_timestamp(), CleanKind::SmartCommand),
+        Command::Jwt(token) => {
+            let payload = decode_jwt_payload(token).map_err(|err| err.to_string())?;
+            emit(options, &payload, CleanKind::SmartCommand)
+        }
+        Command::Wsl(path) => {
+            let converted = convert_to_wsl(path);
+            emit(options, &converted, CleanKind::WindowsPath)
+        }
+        Command::Config(action) => run_config(engine, options, action),
+        Command::Rules(action) => run_rules(engine, options, action),
+        Command::Update(action) => run_update(engine, options, action),
+        Command::Tray | Command::Help | Command::Version => Ok(0),
+    }
+}
+
+fn run_config(engine: &Engine, options: &Options, action: &ConfigCommand) -> Result<u8, String> {
+    match action {
+        ConfigCommand::Show => {
+            let text =
+                serde_json::to_string_pretty(&engine.config()).map_err(|err| err.to_string())?;
+            println!("{text}");
+            Ok(0)
+        }
+        ConfigCommand::Path => {
+            println!("{}", engine.config_path().display());
+            Ok(0)
+        }
+        ConfigCommand::Get(key) => {
+            let config = engine.config();
+            let value = config_value(&config, key)?;
+            println!("{value}");
+            Ok(0)
+        }
+        ConfigCommand::Set(key, value) => {
+            let key = key.clone();
+            let closure_key = key.clone();
+            let closure_value = value.clone();
+            engine
+                .mutate_config(move |config| {
+                    apply_config_value(config, &closure_key, &closure_value)
+                })
+                .map_err(|err| err.to_string())?;
+            if !options.json {
+                println!("{key} updated");
+            }
+            Ok(0)
+        }
+        ConfigCommand::Reset => {
+            let defaults = Config::default();
+            engine
+                .mutate_config(|config| *config = defaults.clone())
+                .map_err(|err| err.to_string())?;
+            println!("configuration reset to defaults");
+            Ok(0)
+        }
+    }
+}
+
+fn run_rules(engine: &Engine, options: &Options, action: &RulesCommand) -> Result<u8, String> {
+    match action {
+        RulesCommand::Show => {
+            if options.json {
+                let rules = serde_json::json!({ "blocklist": engine.rules() });
+                println!("{rules}");
+            } else {
+                for rule in engine.rules() {
+                    println!("{rule}");
+                }
+            }
+            Ok(0)
+        }
+        RulesCommand::Path => {
+            println!("{}", engine.rules_path().display());
+            Ok(0)
+        }
+        RulesCommand::Update => {
+            engine
+                .update_rules(Duration::from_secs(10))
+                .map_err(|err| err.to_string())?;
+            println!("rules updated ({} entries)", engine.rules().len());
+            Ok(0)
+        }
+    }
+}
+
+fn run_update(engine: &Engine, _options: &Options, action: &UpdateCommand) -> Result<u8, String> {
+    let check = engine
+        .check_for_updates(true)
+        .map_err(|err| err.to_string())?;
+    match check {
+        UpdateCheck::UpToDate { current } => {
+            println!("up to date ({current})");
+            Ok(0)
+        }
+        UpdateCheck::Skipped { latest } => {
+            println!("release {latest} was skipped");
+            Ok(0)
+        }
+        UpdateCheck::Available {
+            current,
+            latest,
+            asset,
+        } => {
+            let asset = match asset {
+                Some(asset) => asset,
+                None => {
+                    return Err(format!(
+                        "no compatible binary for {} in release {latest}",
+                        purelink::host_target()
+                    ))
+                }
+            };
+            if matches!(action, UpdateCommand::Check) {
+                println!("update available: {current} -> {latest}");
+                println!("{}", asset.browser_download_url);
+                return Ok(0);
+            }
+            let path = engine
+                .download_and_install(&asset.browser_download_url)
+                .map_err(|err| err.to_string())?;
+            println!("installed {latest} at {}", path.display());
+            println!("restart PureLink to run the new version");
+            Ok(0)
+        }
+    }
+}
+
+fn config_value(config: &Config, key: &str) -> Result<String, String> {
+    let value = match key {
+        "unshorten" => config.unshorten.to_string(),
+        "wsl_mode" => config.wsl_mode.to_string(),
+        "cloud_boost" => config.cloud_boost.to_string(),
+        "youtube_shorts" => config.youtube_shorts.to_string(),
+        "sound" => config.sound.to_string(),
+        "total_cleaned" => config.total_cleaned.to_string(),
+        "history" => config.history.join(","),
+        "ignore_list" => config.ignore_list.join(","),
+        "skipped_version" => config.skipped_version.clone(),
+        "enable_clipboard_commands" => config.enable_clipboard_commands.to_string(),
+        other => return Err(format!("unknown config key: {other}")),
+    };
+    Ok(value)
+}
+
+fn apply_config_value(config: &mut Config, key: &str, value: &str) {
+    let flag = matches!(value, "true" | "1" | "yes" | "on");
+    match key {
+        "unshorten" => config.unshorten = flag,
+        "wsl_mode" => config.wsl_mode = flag,
+        "cloud_boost" => config.cloud_boost = flag,
+        "youtube_shorts" => config.youtube_shorts = flag,
+        "sound" => config.sound = flag,
+        "enable_clipboard_commands" => config.enable_clipboard_commands = flag,
+        "skipped_version" => config.skipped_version = value.to_string(),
+        "ignore_list" => {
+            config.ignore_list = value
+                .split(',')
+                .map(|item| item.trim().to_string())
+                .filter(|item| !item.is_empty())
+                .collect()
+        }
+        _ => {}
+    }
+}
+
+// ------------------------------------------------------------- system glue
+
+/// Read the clipboard, if the platform lets us.
+fn read_clipboard() -> Option<String> {
+    arboard::Clipboard::new().ok()?.get_text().ok()
+}
+
+/// Write the clipboard, reporting whether it worked.
+fn write_clipboard(text: &str) -> bool {
+    match arboard::Clipboard::new() {
+        Ok(mut clipboard) => clipboard.set_text(text.to_string()).is_ok(),
+        Err(_) => false,
+    }
+}
+
+/// Short audible confirmation.
+fn beep() {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::MessageBeep;
+        // SAFETY: MessageBeep only needs the predefined system sound id.
+        unsafe {
+            MessageBeep(0xFFFF_FFFF);
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = io::stderr().write_all(&[0x07]);
+        let _ = io::stderr().flush();
+    }
+}
+
+/// Spawn a helper process without flashing a console window on Windows.
+fn quiet_command(program: &str) -> ProcessCommand {
+    #[allow(unused_mut)]
+    let mut command = ProcessCommand::new(program);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+}
+
+/// Open a file or URL with the platform handler.
+fn open_target(target: &str) {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = quiet_command("cmd")
+            .args(["/c", "start", "", target])
+            .spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = quiet_command("open").arg(target).spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = quiet_command("xdg-open").arg(target).spawn();
+    }
+}
+
+/// Modal information dialog.
+fn message(title: &str, body: &str) {
+    #[cfg(target_os = "windows")]
+    {
+        show_windows_message(title, body, false);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let script = format!(
+            "display dialog {} with title {} buttons {{\"OK\"}} default button \"OK\"",
+            applescript_string(body),
+            applescript_string(title)
+        );
+        let _ = quiet_command("osascript").args(["-e", &script]).status();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let status = quiet_command("zenity")
+            .args(["--info", "--title", title, "--text", body])
+            .status();
+        if status.is_err() {
+            eprintln!("{title}: {body}");
+        }
+    }
+}
+
+/// Modal yes/no dialog, defaulting to "no" when no dialog tool exists.
+fn confirm(title: &str, body: &str) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        return show_windows_message(title, body, true);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let script = format!(
+            "display dialog {} with title {} buttons {{\"No\", \"Yes\"}} default button \"Yes\"",
+            applescript_string(body),
+            applescript_string(title)
+        );
+        return match quiet_command("osascript").args(["-e", &script]).output() {
+            Ok(output) => String::from_utf8_lossy(&output.stdout).contains("Yes"),
+            Err(_) => false,
+        };
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        match quiet_command("zenity")
+            .args(["--question", "--title", title, "--text", body])
+            .status()
+        {
+            Ok(status) => status.success(),
+            Err(_) => {
+                eprintln!("{title}: {body} (no dialog tool available, assuming no)");
+                false
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn applescript_string(value: &str) -> String {
+    let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
+    format!("\"{escaped}\"")
+}
+
+#[cfg(target_os = "windows")]
+fn show_windows_message(title: &str, body: &str, question: bool) -> bool {
+    use std::ptr;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        MessageBoxW, IDYES, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MB_YESNO,
+    };
+
+    let wide_title = wide(title);
+    let wide_body = wide(body);
+    let style = if question {
+        MB_YESNO | MB_ICONINFORMATION
+    } else {
+        MB_OK | MB_ICONERROR
+    };
+    // SAFETY: both strings are NUL-terminated UTF-16 buffers that outlive the call.
+    let answer = unsafe {
+        MessageBoxW(
+            ptr::null_mut(),
+            wide_body.as_ptr(),
+            wide_title.as_ptr(),
+            style,
+        )
+    };
+    question && answer == IDYES
+}
+
+#[cfg(target_os = "windows")]
+fn wide(value: &str) -> Vec<u16> {
+    value.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+// -------------------------------------------------------------- autostart
+
+/// Startup registration: an XDG desktop entry on Unix, a Run key on Windows.
+struct Autostart {
+    name: String,
+    exec: PathBuf,
+}
+
+impl Autostart {
+    fn new() -> Self {
+        let exec = std::env::current_exe().unwrap_or_else(|_| PathBuf::from(APP_NAME));
+        Self {
+            name: APP_NAME.to_string(),
+            exec,
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    fn key_path(&self) -> String {
+        r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run".to_string()
+    }
+
+    fn enable(&self) -> Result<(), String> {
+        #[cfg(target_os = "windows")]
+        {
+            let status = quiet_command("reg")
+                .args([
+                    "add",
+                    &self.key_path(),
+                    "/v",
+                    &self.name,
+                    "/t",
+                    "REG_SZ",
+                    "/d",
+                    &self.exec.display().to_string(),
+                    "/f",
+                ])
+                .status()
+                .map_err(|err| err.to_string())?;
+            if status.success() {
+                Ok(())
+            } else {
+                Err("reg add failed".to_string())
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let path = self.desktop_path()?;
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).map_err(|err| err.to_string())?;
+            }
+            let entry = format!(
+                "[Desktop Entry]\nType=Application\nName={}\nExec={}\nHidden=false\nNoDisplay=false\nX-GNOME-Autostart-enabled=true\n",
+                self.name,
+                self.exec.display()
+            );
+            std::fs::write(path, entry).map_err(|err| err.to_string())
+        }
+    }
+
+    fn disable(&self) -> Result<(), String> {
+        #[cfg(target_os = "windows")]
+        {
+            let status = quiet_command("reg")
+                .args(["delete", &self.key_path(), "/v", &self.name, "/f"])
+                .status()
+                .map_err(|err| err.to_string())?;
+            if status.success() {
+                Ok(())
+            } else {
+                Err("reg delete failed".to_string())
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let path = self.desktop_path()?;
+            match std::fs::remove_file(path) {
+                Ok(()) => Ok(()),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(err) => Err(err.to_string()),
+            }
+        }
+    }
+
+    fn is_enabled(&self) -> bool {
+        #[cfg(target_os = "windows")]
+        {
+            match quiet_command("reg")
+                .args(["query", &self.key_path(), "/v", &self.name])
+                .output()
+            {
+                Ok(output) => output.status.success(),
+                Err(_) => false,
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            match self.desktop_path() {
+                Ok(path) => path.exists(),
+                Err(_) => false,
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    fn desktop_path(&self) -> Result<PathBuf, String> {
+        let config_dir = purelink::user_config_dir()
+            .ok_or_else(|| "cannot resolve the user config directory".to_string())?;
+        Ok(config_dir
+            .join("autostart")
+            .join(format!("{}.desktop", self.name)))
+    }
+}
+
+// ---------------------------------------------------------------- locking
+
+/// Single-instance lock held for the lifetime of the daemon.
+struct InstanceLock {
+    #[allow(dead_code)]
+    file: std::fs::File,
+}
+
+fn acquire_lock(engine: &Engine) -> Result<InstanceLock, String> {
+    let path = engine
+        .config_path()
+        .parent()
+        .map(|dir| dir.join(LOCK_FILE_NAME))
+        .ok_or_else(|| "cannot resolve the lock file path".to_string())?;
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(&path)
+        .map_err(|err| format!("cannot open the lock file: {err}"))?;
+    file.try_lock_exclusive()
+        .map_err(|_| format!("{APP_NAME} is already running!"))?;
+    Ok(InstanceLock { file })
+}
+
+/// Remove `<exe>.old` leftovers from a previous self-update.
+fn cleanup_old_binaries() {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let Some(dir) = exe.parent() else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().map(|ext| ext == "old").unwrap_or(false) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Notices the daemon main loop shows on behalf of worker threads.
+enum Notice {
+    Info {
+        title: String,
+        body: String,
+    },
+    Error {
+        title: String,
+        body: String,
+    },
+    UpdateCheck {
+        result: Result<UpdateCheck, String>,
+        silent: bool,
+    },
+    Installed(Result<PathBuf, String>),
+}
+
+/// Spawn a worker that refreshes the tracking rules.
+fn spawn_rules_update(engine: Arc<Engine>, sender: Sender<Notice>) {
+    thread::spawn(move || {
+        let notice = match engine.update_rules(Duration::from_secs(10)) {
+            Ok(()) => Notice::Info {
+                title: "Success".to_string(),
+                body: "Filters updated successfully!".to_string(),
+            },
+            Err(err) => Notice::Error {
+                title: "Error".to_string(),
+                body: format!("Update failed: {err}"),
+            },
+        };
+        let _ = sender.send(notice);
+    });
+}
+
+/// Spawn a worker that asks GitHub for a new release.
+fn spawn_update_check(engine: Arc<Engine>, sender: Sender<Notice>, silent: bool) {
+    thread::spawn(move || {
+        let result = engine
+            .check_for_updates(true)
+            .map_err(|err| err.to_string());
+        let _ = sender.send(Notice::UpdateCheck { result, silent });
+    });
+}
+
+/// Spawn a worker that downloads and swaps in a release binary.
+fn spawn_install(engine: Arc<Engine>, sender: Sender<Notice>, url: String) {
+    thread::spawn(move || {
+        let result = engine
+            .download_and_install(&url)
+            .map_err(|err| err.to_string());
+        let _ = sender.send(Notice::Installed(result));
+    });
+}
+
+/// The tray daemon: tray icon, clipboard watcher, menu dispatch, updater.
+fn run_daemon(options: &Options) -> Result<u8, String> {
+    cleanup_old_binaries();
+    let engine = Arc::new(open_engine(options)?);
+    let _lock = acquire_lock(&engine)?;
+
+    let tray = Tray::build(&engine).map_err(|err| err.to_string())?;
+    let autostart = Autostart::new();
+    tray.set_startup_checked(autostart.is_enabled());
+
+    let (sender, receiver) = mpsc::channel::<Notice>();
+    spawn_update_check(Arc::clone(&engine), sender.clone(), true);
+
+    let ticker_engine = Arc::clone(&engine);
+    thread::spawn(move || loop {
+        thread::sleep(Duration::from_secs(7 * 24 * 60 * 60));
+        if let Err(err) = ticker_engine.update_rules(Duration::from_secs(10)) {
+            eprintln!("rules update failed: {err}");
+        }
+    });
+
+    let mut paused = false;
+    let mut last_text = read_clipboard().unwrap_or_default();
+    let mut last_seen = Instant::now();
+    let mut next_clipboard = Instant::now();
+    let mut next_sync = Instant::now() + Duration::from_millis(250);
+
+    loop {
+        tray::pump();
+
+        while let Some(action) = Tray::next_action() {
+            if let Some(code) = handle_action(
+                action,
+                &engine,
+                &tray,
+                &autostart,
+                &sender,
+                &mut paused,
+                &mut last_text,
+            ) {
+                return Ok(code);
+            }
+        }
+
+        while let Ok(notice) = receiver.try_recv() {
+            if let Some(code) = show_notice(notice, &engine, &sender) {
+                return Ok(code);
+            }
+        }
+
+        let now = Instant::now();
+        if !paused && now >= next_clipboard {
+            next_clipboard = now + Duration::from_millis(500);
+            if let Some(text) = read_clipboard() {
+                let now = Instant::now();
+                if !text.is_empty()
+                    && (text != last_text || now - last_seen >= Duration::from_secs(1))
+                {
+                    last_seen = now;
+                    let result = engine.process(&text);
+                    if result.text != text {
+                        write_clipboard(&result.text);
+                        last_text = result.text.clone();
+                        tray.sync_history(&engine.config().history);
+                        if engine.config().sound {
+                            beep();
+                        }
+                    } else {
+                        last_text = text;
+                    }
+                }
+            }
+        }
+
+        if Instant::now() >= next_sync {
+            next_sync = Instant::now() + Duration::from_millis(250);
+            tray.sync(&engine.config());
+        }
+
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
+/// Show a worker notice, returning an exit code when the daemon must stop.
+fn show_notice(notice: Notice, engine: &Arc<Engine>, sender: &Sender<Notice>) -> Option<u8> {
+    match notice {
+        Notice::Info { title, body } => {
+            message(&title, &body);
+            beep();
+        }
+        Notice::Error { title, body } => message(&title, &body),
+        Notice::UpdateCheck { result, silent } => {
+            match result {
+                Err(err) => {
+                    if !silent {
+                        message(
+                            "Update Error",
+                            &format!("Failed to check for updates: {err}"),
+                        );
+                    }
+                }
+                Ok(UpdateCheck::UpToDate { current }) => {
+                    if !silent {
+                        message(
+                            "Up to Date",
+                            &format!("You are on the latest version ({current})."),
+                        );
+                    }
+                }
+                Ok(UpdateCheck::Skipped { latest }) => {
+                    if !silent {
+                        message("Update Error", &format!("Release {latest} was skipped."));
+                    }
+                }
+                Ok(UpdateCheck::Available { latest, asset, .. }) => {
+                    let body = format!("Update {latest} is available.\nDo you want to download and install it now?");
+                    if !confirm("Update Available", &body) {
+                        let _ = engine.skip_version(&latest);
+                        return None;
+                    }
+                    match asset {
+                        Some(asset) => spawn_install(
+                            Arc::clone(engine),
+                            sender.clone(),
+                            asset.browser_download_url,
+                        ),
+                        None => message(
+                            "Update Error",
+                            &format!(
+                                "No compatible binary found for {} in this release.",
+                                purelink::host_target()
+                            ),
+                        ),
+                    }
+                }
+            }
+        }
+        Notice::Installed(result) => match result {
+            Ok(exe) => {
+                let _ = ProcessCommand::new(&exe)
+                    .args(std::env::args_os().skip(1))
+                    .spawn();
+                return Some(0);
+            }
+            Err(err) => message("Update Error", &format!("Failed to install update: {err}")),
+        },
+    }
+    None
+}
+
+/// Apply one menu action.
+fn handle_action(
+    action: Action,
+    engine: &Arc<Engine>,
+    tray: &Tray,
+    autostart: &Autostart,
+    sender: &Sender<Notice>,
+    paused: &mut bool,
+    last_text: &mut String,
+) -> Option<u8> {
+    match action {
+        Action::TogglePause => {
+            *paused = !*paused;
+            tray.set_paused(*paused);
+            tray.set_status_text(if *paused {
+                "Status: Paused"
+            } else {
+                "Status: Active"
+            });
+        }
+        Action::HistoryItem(index) => {
+            let config = engine.config();
+            if let Some(entry) = config.history.get(index) {
+                write_clipboard(entry);
+                if config.sound {
+                    beep();
+                }
+            }
+        }
+        Action::WhatsApp => {
+            if let Some(text) = read_clipboard() {
+                if let Ok(link) = whatsapp_link(&text) {
+                    write_clipboard(&link);
+                    beep();
+                }
+            }
+        }
+        Action::Telegram => {
+            if let Some(text) = read_clipboard() {
+                if let Ok(link) = telegram_link(&text) {
+                    write_clipboard(&link);
+                    beep();
+                }
+            }
+        }
+        Action::UpdateFilters => spawn_rules_update(Arc::clone(engine), sender.clone()),
+        Action::CheckUpdates => spawn_update_check(Arc::clone(engine), sender.clone(), false),
+        Action::ReleaseNotes => open_target(RELEASE_NOTES_URL),
+        Action::ToggleYoutubeShorts => {
+            toggle_flag(engine, |config| &mut config.youtube_shorts, false);
+            tray.sync(&engine.config());
+        }
+        Action::ToggleCloudBoost => {
+            toggle_flag(engine, |config| &mut config.cloud_boost, true);
+            tray.sync(&engine.config());
+        }
+        Action::ToggleCommands => {
+            toggle_flag(
+                engine,
+                |config| &mut config.enable_clipboard_commands,
+                false,
+            );
+            tray.sync(&engine.config());
+        }
+        Action::ClearData => {
+            let _ = engine.mutate_config(|config| {
+                config.total_cleaned = 0;
+                config.history.clear();
+            });
+            tray.sync(&engine.config());
+            message("Data Cleared", "Cleaned count and history have been reset.");
+        }
+        Action::ToggleWslMode => {
+            toggle_flag(engine, |config| &mut config.wsl_mode, true);
+            tray.sync(&engine.config());
+        }
+        Action::ConvertWsl => {
+            if let Some(text) = read_clipboard() {
+                if !text.is_empty() {
+                    let converted = convert_to_wsl(&text);
+                    if converted != text {
+                        write_clipboard(&converted);
+                        beep();
+                    }
+                }
+            }
+        }
+        Action::Base64Encode => {
+            if let Some(text) = read_clipboard() {
+                if !text.is_empty() {
+                    write_clipboard(&encode_base64(&text));
+                    beep();
+                }
+            }
+        }
+        Action::Base64Decode => {
+            let decoded = read_clipboard().and_then(|text| decode_base64(&text).ok());
+            if let Some(decoded) = decoded {
+                if !decoded.is_empty() {
+                    write_clipboard(&decoded);
+                }
+            }
+            beep();
+        }
+        Action::GenerateUuid => {
+            write_clipboard(&generate_uuid());
+            beep();
+        }
+        Action::UrlEncode => {
+            if let Some(text) = read_clipboard() {
+                if !text.is_empty() {
+                    write_clipboard(&url_encode(&text));
+                    beep();
+                }
+            }
+        }
+        Action::UrlDecode => {
+            if let Some(decoded) = read_clipboard().and_then(|text| url_decode(&text).ok()) {
+                write_clipboard(&decoded);
+            }
+            beep();
+        }
+        Action::FormatJson => {
+            if let Some(formatted) = read_clipboard().and_then(|text| format_json(&text).ok()) {
+                write_clipboard(&formatted);
+            }
+            beep();
+        }
+        Action::UnixTimestamp => {
+            write_clipboard(&unix_timestamp());
+            beep();
+        }
+        Action::DecodeJwt => {
+            if let Some(payload) = read_clipboard().and_then(|text| decode_jwt_payload(&text).ok())
+            {
+                write_clipboard(&payload);
+            }
+            beep();
+        }
+        Action::ToggleSound => {
+            toggle_flag(engine, |config| &mut config.sound, true);
+            tray.sync(&engine.config());
+        }
+        Action::ToggleUnshorten => {
+            toggle_flag(engine, |config| &mut config.unshorten, true);
+            tray.sync(&engine.config());
+        }
+        Action::ToggleStartup => {
+            if autostart.is_enabled() {
+                match autostart.disable() {
+                    Ok(()) => {
+                        tray.set_startup_checked(false);
+                        message(
+                            "Startup Disabled",
+                            "PureLink will no longer run on startup.",
+                        );
+                        beep();
+                    }
+                    Err(err) => message("Error", &format!("Failed to disable startup: {err}")),
+                }
+            } else {
+                match autostart.enable() {
+                    Ok(()) => {
+                        tray.set_startup_checked(true);
+                        message(
+                            "Startup Enabled",
+                            "PureLink will now run automatically when you log in.",
+                        );
+                        beep();
+                    }
+                    Err(err) => message("Error", &format!("Failed to enable startup: {err}")),
+                }
+            }
+        }
+        Action::OpenConfig => open_target(&engine.config_path().display().to_string()),
+        Action::Quit => {
+            let _ = engine.save();
+            return Some(0);
+        }
+    }
+    // Keep the watcher from re-cleaning what the tray just wrote.
+    if let Some(text) = read_clipboard() {
+        *last_text = text;
+    }
+    None
+}
+
+/// Flip a boolean setting, beeping when it is switched on.
+fn toggle_flag<F>(engine: &Engine, field: F, beep_on_enable: bool)
+where
+    F: Fn(&mut Config) -> &mut bool,
+{
+    let mut enabled = false;
+    let _ = engine.mutate_config(|config| {
+        let slot = field(config);
+        *slot = !*slot;
+        enabled = *slot;
+    });
+    if enabled && beep_on_enable {
+        beep();
+    }
+}
+
+/// Human-readable description of the current platform, for diagnostics.
+#[allow(dead_code)]
+fn platform_label() -> String {
+    format!("{}/{}", std::env::consts::OS, purelink::host_target())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(items: &[&str]) -> Vec<OsString> {
+        items.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn no_arguments_starts_the_daemon() {
+        let (options, command) = parse(&args(&[])).expect("parsed");
+        assert_eq!(command, Command::Tray);
+        assert!(!options.clipboard);
+    }
+
+    #[test]
+    fn flags_can_come_before_or_after_the_command() {
+        let (options, command) = parse(&args(&["--json", "clean", "hello"])).expect("parsed");
+        assert!(options.json);
+        assert_eq!(command, Command::Clean(vec!["hello".to_string()]));
+
+        let (options, command) = parse(&args(&["clean", "hello", "--clipboard"])).expect("parsed");
+        assert!(options.clipboard);
+        assert_eq!(command, Command::Clean(vec!["hello".to_string()]));
+    }
+
+    #[test]
+    fn config_dir_is_captured() {
+        let (options, _) = parse(&args(&["--config-dir", "/tmp/x", "tray"])).expect("parsed");
+        assert_eq!(options.config_dir, Some(PathBuf::from("/tmp/x")));
+    }
+
+    #[test]
+    fn unknown_flags_and_commands_are_rejected() {
+        assert!(parse(&args(&["--nope"])).is_err());
+        assert!(parse(&args(&["frobnicate"])).is_err());
+        assert!(parse(&args(&["--config-dir"])).is_err());
+    }
+
+    #[test]
+    fn subcommands_are_parsed() {
+        assert_eq!(
+            parse(&args(&["config", "set", "sound", "false"]))
+                .expect("parsed")
+                .1,
+            Command::Config(ConfigCommand::Set("sound".to_string(), "false".to_string()))
+        );
+        assert_eq!(
+            parse(&args(&["rules", "update"])).expect("parsed").1,
+            Command::Rules(RulesCommand::Update)
+        );
+        assert_eq!(
+            parse(&args(&["update", "install"])).expect("parsed").1,
+            Command::Update(UpdateCommand::Install)
+        );
+        assert_eq!(
+            parse(&args(&["jwt", "a.b.c"])).expect("parsed").1,
+            Command::Jwt("a.b.c".to_string())
+        );
+    }
+
+    #[test]
+    fn config_values_can_be_read_and_written() {
+        let mut config = Config::default();
+        assert_eq!(config_value(&config, "cloud_boost").unwrap(), "true");
+        apply_config_value(&mut config, "cloud_boost", "false");
+        assert!(!config.cloud_boost);
+        apply_config_value(&mut config, "ignore_list", "a, b");
+        assert_eq!(config.ignore_list, vec!["a".to_string(), "b".to_string()]);
+        assert!(config_value(&config, "nope").is_err());
+    }
+}
