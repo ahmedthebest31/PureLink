@@ -31,13 +31,18 @@
 //! to diverge (Go returns raw bytes, Rust returns `String`), the difference is
 //! documented on the function.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use base64::engine::general_purpose::{STANDARD as BASE64_STANDARD, URL_SAFE_NO_PAD};
+use base64::Engine as _;
+use regex::Regex;
 use serde::{Deserialize, Serialize};
+use serde_json::Value as JsonValue;
 use url::Url;
 
 /// Application name, used for the tray title, autostart entries and dialogs.
@@ -345,6 +350,7 @@ struct State {
 
 /// Immutable snapshot of everything [`Engine::process`] needs from the state.
 struct Snapshot {
+    enable_clipboard_commands: bool,
     wsl_mode: bool,
     unshorten: bool,
     cloud_boost: bool,
@@ -475,6 +481,15 @@ impl Engine {
 
         let snapshot = self.snapshot();
 
+        if snapshot.enable_clipboard_commands && trimmed.starts_with('!') {
+            if let Some(result) = self.handle_command(trimmed) {
+                return CleanResult {
+                    text: result,
+                    kind: CleanKind::SmartCommand,
+                };
+            }
+        }
+
         if is_windows_path(trimmed) {
             return CleanResult {
                 text: process_path(trimmed, snapshot.wsl_mode),
@@ -582,9 +597,145 @@ impl Engine {
         self.process(input).text
     }
 
+    /// Run the smart-command dispatcher.
+    ///
+    /// Returns `None` when the text is not a command or when the command's
+    /// arguments were rejected, so the caller falls through to normal cleaning.
+    pub fn handle_command(&self, input: &str) -> Option<String> {
+        let parts: Vec<&str> = input.split_whitespace().collect();
+        let command = parts.first()?.to_lowercase();
+        match command.as_str() {
+            "!wa" | "!whatsapp" => {
+                if parts.len() < 2 {
+                    return None;
+                }
+                let number: String = parts[1..].concat();
+                whatsapp_link(&number).ok()
+            }
+            "!tg" | "!telegram" => {
+                if parts.len() < 2 {
+                    return None;
+                }
+                telegram_link(parts[1]).ok()
+            }
+            "!b64e" | "!base64encode" => {
+                if parts.len() < 2 {
+                    return None;
+                }
+                Some(encode_base64(&parts[1..].join(" ")))
+            }
+            "!b64d" | "!base64decode" => {
+                if parts.len() < 2 {
+                    return None;
+                }
+                decode_base64(&parts[1..].concat()).ok()
+            }
+            "!uuid" => Some(generate_uuid()),
+            _ => None,
+        }
+    }
+
+    /// Download the remote blocklist and store it as `rules.json`.
+    pub fn update_rules(&self, timeout: Duration) -> Result<()> {
+        let response = http_request(Method::Get, UPDATE_URL, timeout, 10)?;
+        if response.status != 200 {
+            return Err(Error::Update(format!(
+                "server returned status: {}",
+                response.status
+            )));
+        }
+        let new_rules: RuleConfig = serde_json::from_str(&response.body)
+            .map_err(|err| Error::Update(format!("invalid rule format: {err}")))?;
+        if new_rules.blocklist.is_empty() {
+            return Err(Error::Update("downloaded rules are empty".to_string()));
+        }
+        self.set_rules(new_rules.blocklist)
+            .map_err(|err| Error::Update(format!("failed to persist rules: {err}")))
+    }
+
+    /// Ask GitHub for the latest release.
+    ///
+    /// The engine only reports what it found; showing dialogs is the caller's
+    /// job. `force` mirrors the Go flag: when false, a release the user already
+    /// skipped comes back as [`UpdateCheck::Skipped`].
+    pub fn check_for_updates(&self, force: bool) -> Result<UpdateCheck> {
+        let response = http_request(Method::Get, GITHUB_RELEASE_URL, Duration::from_secs(15), 10)?;
+        if response.status != 200 {
+            return Err(Error::Update(format!(
+                "update server returned status {}",
+                response.status
+            )));
+        }
+        let release: GithubRelease = serde_json::from_str(&response.body)
+            .map_err(|err| Error::Update(format!("failed to parse update response: {err}")))?;
+        if release.tag_name.is_empty() {
+            return Err(Error::Update("no version information found".to_string()));
+        }
+        if !force {
+            let skipped = self.read_state().config.skipped_version.clone();
+            if release.tag_name == skipped {
+                return Ok(UpdateCheck::Skipped {
+                    latest: release.tag_name,
+                });
+            }
+        }
+        if !is_newer_version(APP_VERSION, &release.tag_name) {
+            return Ok(UpdateCheck::UpToDate {
+                current: APP_VERSION.to_string(),
+            });
+        }
+        Ok(UpdateCheck::Available {
+            current: APP_VERSION.to_string(),
+            latest: release.tag_name,
+            asset: asset_for_platform(&release.assets),
+        })
+    }
+
+    /// Remember a release the user declined, so it is not offered again.
+    pub fn skip_version(&self, version: &str) -> Result<()> {
+        self.mutate_config(|config| config.skipped_version = version.to_string())?;
+        Ok(())
+    }
+
+    /// Download `download_url` over the running executable and swap it in.
+    ///
+    /// The previous binary is moved aside to `<exe>.old` (deleted on next
+    /// start), so a failed swap can be rolled back. Returns the path of the new
+    /// executable; the caller restarts the process.
+    pub fn download_and_install(&self, download_url: &str) -> Result<PathBuf> {
+        let exe = std::env::current_exe()
+            .map_err(|err| Error::Update(format!("cannot determine executable path: {err}")))?;
+        let tmp_path = append_suffix(&exe, ".new.tmp");
+        let old_path = append_suffix(&exe, ".old");
+
+        let response = http_request(Method::Get, download_url, Duration::from_secs(600), 10)?;
+        if response.status != 200 {
+            return Err(Error::Update(format!(
+                "download failed with status {}",
+                response.status
+            )));
+        }
+        fs::write(&tmp_path, response.body.as_bytes())
+            .map_err(|err| Error::Update(format!("cannot write downloaded binary: {err}")))?;
+        set_executable(&tmp_path)?;
+
+        if let Err(err) = fs::rename(&exe, &old_path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(Error::Update(format!(
+                "cannot rename current executable: {err}"
+            )));
+        }
+        if let Err(err) = fs::rename(&tmp_path, &exe) {
+            let _ = fs::rename(&old_path, &exe);
+            return Err(Error::Update(format!("cannot place new executable: {err}")));
+        }
+        Ok(exe)
+    }
+
     fn snapshot(&self) -> Snapshot {
         let state = self.read_state();
         Snapshot {
+            enable_clipboard_commands: state.config.enable_clipboard_commands,
             wsl_mode: state.config.wsl_mode,
             unshorten: state.config.unshorten,
             cloud_boost: state.config.cloud_boost,
@@ -671,6 +822,29 @@ impl Engine {
             Err(poisoned) => poisoned.into_inner(),
         }
     }
+}
+
+/// Append a suffix to a path's final component (`exe` -> `exe.old`).
+fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+/// Mark a file as executable on Unix; a no-op elsewhere.
+fn set_executable(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let permissions = fs::Permissions::from_mode(0o755);
+        fs::set_permissions(path, permissions)
+            .map_err(|err| Error::Update(format!("cannot set executable permission: {err}")))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
 }
 
 /// Write a value as pretty JSON with a trailing newline (Go's `SetIndent("", "  ")`).
@@ -918,6 +1092,132 @@ fn strip_empty_path_slash(url: &mut String) {
     }
 }
 
+/// Build the WhatsApp click-to-chat link from any phone-like string.
+pub fn whatsapp_link(input: &str) -> Result<String> {
+    let number = non_digit_regex()?.replace_all(input, "").to_string();
+    if number.len() < 7 || number.len() > 18 {
+        return Err(Error::Tool("invalid phone number length".to_string()));
+    }
+    Ok(format!("https://wa.me/{number}"))
+}
+
+/// Build the Telegram profile link from a username (leading `@` optional).
+pub fn telegram_link(input: &str) -> Result<String> {
+    let trimmed = input.trim();
+    let trimmed = trimmed.strip_prefix('@').unwrap_or(trimmed);
+    if trimmed.len() < 4 || trimmed.len() > 40 || trimmed.contains(' ') {
+        return Err(Error::Tool("invalid username".to_string()));
+    }
+    if !telegram_regex()?.is_match(trimmed) {
+        return Err(Error::Tool("invalid characters in username".to_string()));
+    }
+    Ok(format!("https://t.me/{trimmed}"))
+}
+
+/// Standard Base64 encoding.
+pub fn encode_base64(input: &str) -> String {
+    BASE64_STANDARD.encode(input.as_bytes())
+}
+
+/// Standard Base64 decoding.
+pub fn decode_base64(input: &str) -> Result<String> {
+    let bytes = BASE64_STANDARD
+        .decode(input)
+        .map_err(|err| Error::Tool(err.to_string()))?;
+    String::from_utf8(bytes).map_err(|_| Error::Tool("decoded text is not valid UTF-8".to_string()))
+}
+
+/// A random version 4 UUID in canonical lowercase form.
+pub fn generate_uuid() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
+/// Percent-encode text for use in a query string.
+pub fn url_encode(input: &str) -> String {
+    query_escape(input)
+}
+
+/// Decode percent-encoded text.
+pub fn url_decode(input: &str) -> Result<String> {
+    query_unescape(input)
+}
+
+/// Pretty-print JSON with two-space indentation and sorted object keys.
+///
+/// Go's `json.MarshalIndent` sorts map keys, so the Rust version sorts them too
+/// to keep the output identical. Go also HTML-escapes `<`, `>` and `&`; that
+/// escaping is not reproduced.
+pub fn format_json(input: &str) -> Result<String> {
+    let mut value: JsonValue = serde_json::from_str(input)?;
+    sort_json_keys(&mut value);
+    serde_json::to_string_pretty(&value).map_err(Error::Json)
+}
+
+/// Current Unix time in whole seconds, as a string.
+pub fn unix_timestamp() -> String {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0)
+        .to_string()
+}
+
+/// Decode the payload segment of a JWT and pretty-print it.
+pub fn decode_jwt_payload(input: &str) -> Result<String> {
+    let parts: Vec<&str> = input.split('.').collect();
+    if parts.len() < 2 {
+        return Err(Error::Tool("invalid JWT format".to_string()));
+    }
+    let payload = parts[1];
+    let bytes = URL_SAFE_NO_PAD
+        .decode(payload)
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(payload))
+        .map_err(|err| Error::Tool(format!("cannot decode JWT payload: {err}")))?;
+    let text = String::from_utf8(bytes)
+        .map_err(|_| Error::Tool("JWT payload is not valid UTF-8".to_string()))?;
+    let mut value: JsonValue = serde_json::from_str(&text)
+        .map_err(|err| Error::Tool(format!("JWT payload is not valid JSON: {err}")))?;
+    sort_json_keys(&mut value);
+    serde_json::to_string_pretty(&value).map_err(Error::Json)
+}
+
+fn sort_json_keys(value: &mut JsonValue) {
+    match value {
+        JsonValue::Object(map) => {
+            let mut sorted: BTreeMap<String, JsonValue> = BTreeMap::new();
+            for (key, mut item) in std::mem::take(map) {
+                sort_json_keys(&mut item);
+                sorted.insert(key, item);
+            }
+            for (key, item) in sorted {
+                map.insert(key, item);
+            }
+        }
+        JsonValue::Array(items) => {
+            for item in items {
+                sort_json_keys(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn non_digit_regex() -> Result<&'static Regex> {
+    static CACHE: OnceLock<std::result::Result<Regex, String>> = OnceLock::new();
+    match CACHE.get_or_init(|| Regex::new(r"[^0-9]").map_err(|err| err.to_string())) {
+        Ok(regex) => Ok(regex),
+        Err(message) => Err(Error::Tool(format!("regex compilation failed: {message}"))),
+    }
+}
+
+fn telegram_regex() -> Result<&'static Regex> {
+    static CACHE: OnceLock<std::result::Result<Regex, String>> = OnceLock::new();
+    match CACHE.get_or_init(|| Regex::new(r"^[a-zA-Z0-9_]+$").map_err(|err| err.to_string())) {
+        Ok(regex) => Ok(regex),
+        Err(message) => Err(Error::Tool(format!("regex compilation failed: {message}"))),
+    }
+}
+
 /// HTTP verb used by the engine's few outbound requests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Method {
@@ -992,5 +1292,143 @@ fn http_request(
         location,
         body,
     })
+}
+
+/// One downloadable file attached to a GitHub release.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct ReleaseAsset {
+    /// File name, e.g. `PureLink-v3.0.0-x86_64-unknown-linux-gnu`.
+    #[serde(default)]
+    pub name: String,
+    /// Direct download URL.
+    #[serde(default)]
+    pub browser_download_url: String,
+}
+
+/// Subset of the GitHub "latest release" payload the updater needs.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct GithubRelease {
+    /// Release tag, e.g. `v3.0.1`.
+    #[serde(default)]
+    pub tag_name: String,
+    /// Attached binaries.
+    #[serde(default)]
+    pub assets: Vec<ReleaseAsset>,
+}
+
+/// Outcome of an update check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateCheck {
+    /// The running version is current.
+    UpToDate {
+        /// Version reported by the binary.
+        current: String,
+    },
+    /// The user dismissed this release earlier and it was not forced.
+    Skipped {
+        /// Release tag that was skipped.
+        latest: String,
+    },
+    /// A newer release exists.
+    Available {
+        /// Version reported by the binary.
+        current: String,
+        /// Newer tag found on GitHub.
+        latest: String,
+        /// Binary matching this platform, when the release ships one.
+        asset: Option<ReleaseAsset>,
+    },
+}
+
+/// The target triple this binary was built for, matching the release asset
+/// names produced by CI.
+pub fn host_target() -> &'static str {
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    {
+        "x86_64-pc-windows-msvc"
+    }
+    #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
+    {
+        "aarch64-pc-windows-msvc"
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        "x86_64-unknown-linux-gnu"
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        "aarch64-unknown-linux-gnu"
+    }
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    {
+        "x86_64-apple-darwin"
+    }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        "aarch64-apple-darwin"
+    }
+    #[cfg(not(any(
+        all(target_os = "windows", target_arch = "x86_64"),
+        all(target_os = "windows", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "linux", target_arch = "aarch64"),
+        all(target_os = "macos", target_arch = "x86_64"),
+        all(target_os = "macos", target_arch = "aarch64")
+    )))]
+    {
+        "unknown"
+    }
+}
+
+/// Pick the release asset for this platform.
+///
+/// The Rust releases name their files after the target triple, so the triple is
+/// tried first. The Go-era `os`/`arch` naming (`linux-amd64`, `darwin-arm64`) is
+/// still accepted as a fallback so older releases stay installable.
+pub fn asset_for_platform(assets: &[ReleaseAsset]) -> Option<ReleaseAsset> {
+    let triple = host_target();
+    if let Some(asset) = assets.iter().find(|asset| asset.name.contains(triple)) {
+        return Some(asset.clone());
+    }
+    let os = std::env::consts::OS;
+    let goos = if os == "macos" { "darwin" } else { os };
+    let goarch = match std::env::consts::ARCH {
+        "x86_64" => "amd64",
+        "aarch64" => "arm64",
+        other => other,
+    };
+    assets
+        .iter()
+        .find(|asset| asset.name.contains(goos) && asset.name.contains(goarch))
+        .cloned()
+}
+
+/// Compare two `v`-prefixed dotted versions the way the Go updater did.
+///
+/// Non-numeric segments count as zero, which keeps tags such as `v3.1.0-beta`
+/// comparable with `v3.0.0`.
+pub fn is_newer_version(current: &str, latest: &str) -> bool {
+    let current = current.strip_prefix('v').unwrap_or(current);
+    let latest = latest.strip_prefix('v').unwrap_or(latest);
+    let current_parts: Vec<&str> = current.split('.').collect();
+    let latest_parts: Vec<&str> = latest.split('.').collect();
+    let max_len = current_parts.len().max(latest_parts.len());
+    for index in 0..max_len {
+        let left = current_parts
+            .get(index)
+            .and_then(|part| part.parse::<i64>().ok())
+            .unwrap_or(0);
+        let right = latest_parts
+            .get(index)
+            .and_then(|part| part.parse::<i64>().ok())
+            .unwrap_or(0);
+        if right > left {
+            return true;
+        }
+        if left > right {
+            return false;
+        }
+    }
+    false
 }
 
