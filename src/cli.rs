@@ -15,7 +15,7 @@
 //! ```
 
 use std::ffi::OsString;
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::path::PathBuf;
 use std::process::{Command as ProcessCommand, ExitCode};
 use std::sync::mpsc::{self, Sender};
@@ -529,7 +529,7 @@ fn write_clipboard(text: &str) -> bool {
 fn beep() {
     #[cfg(target_os = "windows")]
     {
-        use windows_sys::Win32::UI::WindowsAndMessaging::MessageBeep;
+        use windows_sys::Win32::System::Diagnostics::Debug::MessageBeep;
         // SAFETY: MessageBeep only needs the predefined system sound id.
         unsafe {
             MessageBeep(0xFFFF_FFFF);
@@ -537,6 +537,7 @@ fn beep() {
     }
     #[cfg(not(target_os = "windows"))]
     {
+        use std::io::Write;
         let _ = io::stderr().write_all(&[0x07]);
         let _ = io::stderr().flush();
     }
