@@ -1432,3 +1432,572 @@ pub fn is_newer_version(current: &str, latest: &str) -> bool {
     false
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD as TEST_URL_SAFE;
+
+    /// Scratch config directory that cleans itself up.
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!("purelink-test-{}", generate_uuid()));
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn test_engine() -> (TempDir, Engine) {
+        let dir = TempDir::new();
+        let engine = Engine::with_dir(dir.path()).expect("engine should be created");
+        (dir, engine)
+    }
+
+    // ---------------------------------------------------------------- config
+
+    #[test]
+    fn default_blocklist_matches_the_go_build() {
+        let blocklist = default_blocklist();
+        assert_eq!(blocklist.len(), 20);
+        assert!(blocklist.contains(&"utm_source".to_string()));
+        assert!(blocklist.contains(&"igshid".to_string()));
+        // `igsh` only exists in the remote rules.json payload, never in code.
+        assert!(!blocklist.contains(&"igsh".to_string()));
+    }
+
+    #[test]
+    fn default_config_enables_the_documented_defaults() {
+        let config = Config::default();
+        assert!(config.cloud_boost);
+        assert!(config.youtube_shorts);
+        assert!(config.sound);
+        assert!(config.enable_clipboard_commands);
+        assert!(!config.unshorten);
+        assert!(!config.wsl_mode);
+        assert_eq!(config.total_cleaned, 0);
+        assert!(config.history.is_empty());
+        assert_eq!(config.ignore_list, vec!["localhost", "127.0.0.1"]);
+        assert!(config.skipped_version.is_empty());
+    }
+
+    #[test]
+    fn missing_config_keys_keep_their_defaults() {
+        let (dir, engine) = test_engine();
+        fs::write(
+            dir.path().join(CONFIG_FILE_NAME),
+            r#"{"unshorten": true, "total_cleaned": 4}"#,
+        )
+        .expect("config written");
+        engine.load().expect("load");
+
+        let config = engine.config();
+        assert!(config.unshorten);
+        assert_eq!(config.total_cleaned, 4);
+        // Keys absent from the file must not be reset to false.
+        assert!(config.cloud_boost);
+        assert!(config.youtube_shorts);
+        assert!(config.sound);
+        assert!(config.enable_clipboard_commands);
+    }
+
+    #[test]
+    fn config_round_trips_through_disk() {
+        let (dir, engine) = test_engine();
+        engine
+            .mutate_config(|config| {
+                config.unshorten = true;
+                config.wsl_mode = true;
+                config.history = vec!["https://a.example".to_string()];
+            })
+            .expect("saved");
+
+        let reloaded = Engine::with_dir(dir.path()).expect("engine");
+        reloaded.load().expect("load");
+        let config = reloaded.config();
+        assert!(config.unshorten);
+        assert!(config.wsl_mode);
+        assert_eq!(config.history, vec!["https://a.example".to_string()]);
+    }
+
+    #[test]
+    fn malformed_config_keeps_defaults() {
+        let (dir, engine) = test_engine();
+        fs::write(dir.path().join(CONFIG_FILE_NAME), "{not json").expect("written");
+        engine.load().expect("load ignores bad json");
+        assert!(engine.config().cloud_boost);
+    }
+
+    #[test]
+    fn first_load_creates_the_rules_file() {
+        let (dir, engine) = test_engine();
+        engine.load().expect("load");
+        assert!(dir.path().join(RULES_FILE_NAME).exists());
+        assert_eq!(engine.rules(), default_blocklist());
+    }
+
+    #[test]
+    fn rules_are_read_from_disk() {
+        let (dir, engine) = test_engine();
+        fs::write(
+            dir.path().join(RULES_FILE_NAME),
+            r#"{"blocklist": ["tracking"]}"#,
+        )
+        .expect("written");
+        engine.load().expect("load");
+        assert_eq!(engine.rules(), vec!["tracking".to_string()]);
+    }
+
+    #[test]
+    fn broken_rules_fall_back_to_defaults() {
+        let (dir, engine) = test_engine();
+        fs::write(dir.path().join(RULES_FILE_NAME), "nonsense").expect("written");
+        assert!(engine.load().is_err());
+        assert_eq!(engine.rules(), default_blocklist());
+    }
+
+    #[test]
+    fn set_rules_persists_and_updates_memory() {
+        let (dir, engine) = test_engine();
+        engine
+            .set_rules(vec!["alpha".to_string()])
+            .expect("rules saved");
+        assert_eq!(engine.rules(), vec!["alpha".to_string()]);
+        let written = fs::read_to_string(dir.path().join(RULES_FILE_NAME)).expect("read");
+        assert!(written.contains("alpha"));
+    }
+
+    // -------------------------------------------------------------- cleaning
+
+    #[test]
+    fn empty_input_is_returned_untouched() {
+        let (_dir, engine) = test_engine();
+        let result = engine.process("   ");
+        assert_eq!(result.text, "   ");
+        assert_eq!(result.kind, CleanKind::Empty);
+        assert!(!result.changed("   "));
+    }
+
+    #[test]
+    fn plain_text_is_returned_untouched() {
+        let (_dir, engine) = test_engine();
+        let result = engine.process("just some words");
+        assert_eq!(result.text, "just some words");
+        assert_eq!(result.kind, CleanKind::Unchanged);
+    }
+
+    #[test]
+    fn strips_tracking_parameters() {
+        let (_dir, engine) = test_engine();
+        assert_eq!(
+            engine.clean_text("https://example.com/article?utm_source=news&utm_medium=email&id=7"),
+            "https://example.com/article?id=7"
+        );
+    }
+
+    #[test]
+    fn strips_every_parameter_when_none_remain() {
+        let (_dir, engine) = test_engine();
+        // The input has a "/" path, so the slash survives, exactly like Go.
+        assert_eq!(
+            engine.clean_text("https://example.com/?fbclid=abc&gclid=def"),
+            "https://example.com/"
+        );
+    }
+
+    #[test]
+    fn keeps_fragments() {
+        let (_dir, engine) = test_engine();
+        assert_eq!(
+            engine.clean_text("https://example.com/page?si=123#section-2"),
+            "https://example.com/page#section-2"
+        );
+    }
+
+    #[test]
+    fn sorts_query_parameters_like_go() {
+        let (_dir, engine) = test_engine();
+        assert_eq!(
+            engine.clean_text("https://example.com/?z=1&a=2&m=3"),
+            "https://example.com/?a=2&m=3&z=1"
+        );
+    }
+
+    #[test]
+    fn keeps_duplicate_keys_in_order() {
+        let (_dir, engine) = test_engine();
+        assert_eq!(
+            engine.clean_text("https://example.com/?tag=b&tag=a"),
+            "https://example.com/?tag=b&tag=a"
+        );
+    }
+
+    #[test]
+    fn ignore_list_returns_the_original_input() {
+        let (_dir, engine) = test_engine();
+        let input = "http://localhost:8080/path?utm_source=x";
+        let result = engine.process(input);
+        assert_eq!(result.text, input);
+        assert!(!result.changed(input));
+    }
+
+    #[test]
+    fn ignore_list_matches_custom_entries() {
+        let (_dir, engine) = test_engine();
+        engine
+            .mutate_config(|config| config.ignore_list.push("corp.internal".to_string()))
+            .expect("saved");
+        let input = "https://corp.internal/wiki?utm_campaign=q4";
+        assert_eq!(engine.clean_text(input), input);
+    }
+
+    #[test]
+    fn empty_ignore_entries_never_match() {
+        let (_dir, engine) = test_engine();
+        engine
+            .mutate_config(|config| config.ignore_list = vec![String::new()])
+            .expect("saved");
+        assert_eq!(
+            engine.clean_text("https://example.com/?utm_source=x"),
+            "https://example.com/"
+        );
+    }
+
+    #[test]
+    fn bare_host_keeps_go_style_output() {
+        let (_dir, engine) = test_engine();
+        assert_eq!(
+            engine.clean_text("https://example.com?utm_source=x"),
+            "https://example.com"
+        );
+    }
+
+    #[test]
+    fn youtube_shorts_become_watch_links() {
+        let (_dir, engine) = test_engine();
+        assert_eq!(
+            engine.clean_text("https://www.youtube.com/shorts/dQw4w9WgXcQ?si=track"),
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+        );
+    }
+
+    #[test]
+    fn youtube_shorts_can_be_disabled() {
+        let (_dir, engine) = test_engine();
+        engine
+            .mutate_config(|config| config.youtube_shorts = false)
+            .expect("saved");
+        assert_eq!(
+            engine.clean_text("https://www.youtube.com/shorts/dQw4w9WgXcQ?si=track"),
+            "https://www.youtube.com/shorts/dQw4w9WgXcQ"
+        );
+    }
+
+    #[test]
+    fn dropbox_links_get_direct_download_flag() {
+        let (_dir, engine) = test_engine();
+        assert_eq!(
+            engine.clean_text("https://www.dropbox.com/s/abc/report.pdf?dl=0"),
+            "https://www.dropbox.com/s/abc/report.pdf?dl=1"
+        );
+    }
+
+    #[test]
+    fn google_drive_view_links_become_direct_downloads() {
+        let (_dir, engine) = test_engine();
+        assert_eq!(
+            engine.clean_text("https://drive.google.com/file/d/FILEID/view?usp=sharing"),
+            "https://drive.google.com/uc?export=download&id=FILEID&usp=sharing"
+        );
+    }
+
+    #[test]
+    fn cloud_boost_can_be_disabled() {
+        let (_dir, engine) = test_engine();
+        engine
+            .mutate_config(|config| config.cloud_boost = false)
+            .expect("saved");
+        assert_eq!(
+            engine.clean_text("https://www.dropbox.com/s/abc/report.pdf"),
+            "https://www.dropbox.com/s/abc/report.pdf"
+        );
+    }
+
+    #[test]
+    fn cleaning_updates_history_and_the_counter() {
+        let (_dir, engine) = test_engine();
+        engine.clean_text("https://example.com/one?utm_source=x");
+        let config = engine.config();
+        assert_eq!(config.total_cleaned, 1);
+        assert_eq!(config.history, vec!["https://example.com/one".to_string()]);
+    }
+
+    #[test]
+    fn unchanged_input_does_not_touch_the_history() {
+        let (_dir, engine) = test_engine();
+        engine.clean_text("https://example.com/clean");
+        let config = engine.config();
+        assert_eq!(config.total_cleaned, 0);
+        assert!(config.history.is_empty());
+    }
+
+    #[test]
+    fn history_is_deduplicated_and_capped() {
+        let (_dir, engine) = test_engine();
+        for index in 0..7 {
+            engine.clean_text(&format!("https://example.com/p{index}?utm_source=x"));
+        }
+        engine.clean_text("https://example.com/p3?utm_source=x");
+
+        let history = engine.config().history;
+        assert_eq!(history.len(), HISTORY_LIMIT);
+        assert_eq!(history[0], "https://example.com/p3");
+        assert_eq!(
+            history.iter().filter(|item| **item == history[0]).count(),
+            1
+        );
+    }
+
+    // ----------------------------------------------------------------- paths
+
+    #[test]
+    fn windows_paths_are_detected() {
+        assert!(is_windows_path(r"C:\Users\ahmed"));
+        assert!(is_windows_path(r"\\server\share\file"));
+        assert!(!is_windows_path("https://example.com"));
+        assert!(!is_windows_path("a"));
+    }
+
+    #[test]
+    fn windows_paths_are_normalised() {
+        let (_dir, engine) = test_engine();
+        let result = engine.process(r#"C:\Users\ahmed\file.txt"#);
+        assert_eq!(result.text, "C:/Users/ahmed/file.txt");
+        assert_eq!(result.kind, CleanKind::WindowsPath);
+    }
+
+    #[test]
+    fn wsl_mode_maps_the_drive() {
+        let (_dir, engine) = test_engine();
+        engine
+            .mutate_config(|config| config.wsl_mode = true)
+            .expect("saved");
+        assert_eq!(engine.clean_text(r"C:\Projects\app"), "/mnt/c/Projects/app");
+    }
+
+    #[test]
+    fn paths_with_spaces_are_quoted() {
+        assert_eq!(
+            process_path(r#""C:\My Files\a.txt""#, false),
+            "\"C:/My Files/a.txt\""
+        );
+    }
+
+    #[test]
+    fn convert_to_wsl_handles_edge_cases() {
+        assert_eq!(convert_to_wsl(r"D:\data"), "/mnt/d/data");
+        assert_eq!(convert_to_wsl("D:data"), "/mnt/d/data");
+        assert_eq!(convert_to_wsl(r"relative\path"), "relative/path");
+        assert_eq!(convert_to_wsl(""), "");
+    }
+
+    // -------------------------------------------------------- smart commands
+
+    #[test]
+    fn whatsapp_command_builds_a_link() {
+        let (_dir, engine) = test_engine();
+        assert_eq!(
+            engine.clean_text("!wa +20 109 824 5058"),
+            "https://wa.me/201098245058"
+        );
+        assert_eq!(
+            engine.clean_text("!whatsapp 201098245058"),
+            "https://wa.me/201098245058"
+        );
+    }
+
+    #[test]
+    fn whatsapp_command_rejects_bad_numbers() {
+        let (_dir, engine) = test_engine();
+        assert_eq!(engine.clean_text("!wa 123"), "!wa 123");
+        assert!(whatsapp_link("123").is_err());
+        assert!(whatsapp_link("1234567890123456789").is_err());
+        assert_eq!(
+            whatsapp_link("+1 (555) 010-9999").unwrap(),
+            "https://wa.me/15550109999"
+        );
+    }
+
+    #[test]
+    fn telegram_command_builds_a_link() {
+        let (_dir, engine) = test_engine();
+        assert_eq!(
+            engine.clean_text("!tg ahmed_the_best"),
+            "https://t.me/ahmed_the_best"
+        );
+        assert_eq!(engine.clean_text("!telegram @ahmed"), "https://t.me/ahmed");
+    }
+
+    #[test]
+    fn telegram_command_rejects_bad_usernames() {
+        let (_dir, engine) = test_engine();
+        assert_eq!(engine.clean_text("!tg abc"), "!tg abc");
+        assert!(telegram_link("abc").is_err());
+        assert!(telegram_link("bad name").is_err());
+        assert!(telegram_link("bad-name").is_err());
+        assert!(telegram_link("a").is_err());
+    }
+
+    #[test]
+    fn base64_commands_round_trip() {
+        let (_dir, engine) = test_engine();
+        assert_eq!(engine.clean_text("!b64e hello world"), "aGVsbG8gd29ybGQ=");
+        assert_eq!(engine.clean_text("!b64d aGVsbG8gd29ybGQ="), "hello world");
+        assert_eq!(engine.clean_text("!base64encode hi"), encode_base64("hi"));
+        assert_eq!(engine.clean_text("!b64d not-base64!"), "!b64d not-base64!");
+    }
+
+    #[test]
+    fn uuid_command_returns_a_v4_uuid() {
+        let (_dir, engine) = test_engine();
+        let uuid = engine.clean_text("!uuid");
+        assert_eq!(uuid.len(), 36);
+        assert_eq!(uuid.as_bytes()[14], b'4');
+        assert_eq!(uuid.as_bytes()[8], b'-');
+        assert_eq!(engine.process("!uuid").kind, CleanKind::SmartCommand);
+    }
+
+    #[test]
+    fn commands_can_be_switched_off() {
+        let (_dir, engine) = test_engine();
+        engine
+            .mutate_config(|config| config.enable_clipboard_commands = false)
+            .expect("saved");
+        assert_eq!(engine.clean_text("!uuid"), "!uuid");
+    }
+
+    #[test]
+    fn unknown_commands_fall_through() {
+        let (_dir, engine) = test_engine();
+        assert_eq!(engine.clean_text("!nope value"), "!nope value");
+        assert!(engine.handle_command("!nope").is_none());
+        assert!(engine.handle_command("plain").is_none());
+        assert!(engine.handle_command("").is_none());
+    }
+
+    #[test]
+    fn commands_without_arguments_are_ignored() {
+        let (_dir, engine) = test_engine();
+        assert_eq!(engine.clean_text("!wa"), "!wa");
+        assert_eq!(engine.clean_text("!b64e"), "!b64e");
+    }
+
+    // ------------------------------------------------------- developer tools
+
+    #[test]
+    fn base64_helpers_handle_unicode() {
+        let encoded = encode_base64("مرحبا");
+        assert_eq!(decode_base64(&encoded).unwrap(), "مرحبا");
+        assert!(decode_base64("@@@").is_err());
+    }
+
+    #[test]
+    fn url_encoding_matches_go() {
+        assert_eq!(url_encode("a b~c*d"), "a+b~c%2Ad");
+        assert_eq!(url_decode("a+b%2Ac").unwrap(), "a b*c");
+        assert!(url_decode("%zz").is_err());
+        assert!(url_decode("%4").is_err());
+    }
+
+    #[test]
+    fn json_is_pretty_printed_with_sorted_keys() {
+        let formatted = format_json(r#"{"b":1,"a":{"d":2,"c":[3,{"z":0,"y":1}]}}"#).unwrap();
+        assert_eq!(
+            formatted,
+            "{\n  \"a\": {\n    \"c\": [\n      3,\n      {\n        \"y\": 1,\n        \"z\": 0\n      }\n    ],\n    \"d\": 2\n  },\n  \"b\": 1\n}"
+        );
+        assert!(format_json("nope").is_err());
+    }
+
+    #[test]
+    fn unix_timestamp_is_numeric() {
+        let stamp = unix_timestamp();
+        assert!(stamp.parse::<u64>().is_ok());
+        assert!(stamp.len() >= 10);
+    }
+
+    #[test]
+    fn jwt_payload_is_decoded_and_sorted() {
+        let payload = TEST_URL_SAFE.encode(r#"{"sub":"1","name":"Ahmed"}"#);
+        let token = format!("header.{payload}.signature");
+        let decoded = decode_jwt_payload(&token).unwrap();
+        assert_eq!(decoded, "{\n  \"name\": \"Ahmed\",\n  \"sub\": \"1\"\n}");
+        assert!(decode_jwt_payload("nodots").is_err());
+        assert!(decode_jwt_payload("a.!!!.c").is_err());
+    }
+
+    // -------------------------------------------------------------- updater
+
+    #[test]
+    fn version_comparison_follows_the_go_rules() {
+        assert!(is_newer_version("v3.0.0", "v3.0.1"));
+        assert!(is_newer_version("v2.9.9", "v3.0.0"));
+        assert!(is_newer_version("v3.0.0", "v3.0.0.1"));
+        assert!(!is_newer_version("v3.0.0", "v3.0.0"));
+        assert!(!is_newer_version("v3.1.0", "v3.0.9"));
+        assert!(!is_newer_version("v3.0.0", "v3.0.0-beta"));
+    }
+
+    #[test]
+    fn release_asset_matching_prefers_the_target_triple() {
+        let assets = vec![
+            ReleaseAsset {
+                name: "PureLink-v9.9.9-windows-amd64.exe".to_string(),
+                browser_download_url: "windows".to_string(),
+            },
+            ReleaseAsset {
+                name: format!("PureLink-v9.9.9-{}", host_target()),
+                browser_download_url: "host".to_string(),
+            },
+        ];
+        assert_eq!(
+            asset_for_platform(&assets).map(|asset| asset.browser_download_url),
+            Some("host".to_string())
+        );
+        assert!(asset_for_platform(&[]).is_none());
+        assert!(asset_for_platform(&[ReleaseAsset {
+            name: "unrelated.txt".to_string(),
+            browser_download_url: String::new(),
+        }])
+        .is_none());
+    }
+
+    #[test]
+    fn short_links_are_detected() {
+        assert!(is_short_link("https://bit.ly/abc"));
+        assert!(is_short_link("https://www.bit.ly/abc"));
+        assert!(is_short_link("https://t.co/xyz"));
+        assert!(is_short_link("https://example.com/a"));
+        assert!(!is_short_link(
+            "https://example.com/a/very/long/path/that/is/not/short"
+        ));
+    }
+
+    #[test]
+    fn query_escape_matches_go_query_escape() {
+        assert_eq!(query_escape("a b"), "a+b");
+        assert_eq!(query_escape("~_-."), "~_-.");
+        assert_eq!(query_escape("a/b"), "a%2Fb");
+        assert_eq!(query_escape("ü"), "%C3%BC");
+        assert_eq!(query_escape(""), "");
+    }
+}
