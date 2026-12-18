@@ -487,6 +487,8 @@ fn config_value(config: &Config, key: &str) -> Result<String, String> {
         "total_cleaned" => config.total_cleaned.to_string(),
         "history" => config.history.join(","),
         "ignore_list" => config.ignore_list.join(","),
+        "extra_blocklist" => config.extra_blocklist.join(","),
+        "extra_prefixes" => config.extra_prefixes.join(","),
         "skipped_version" => config.skipped_version.clone(),
         "enable_clipboard_commands" => config.enable_clipboard_commands.to_string(),
         other => return Err(format!("unknown config key: {other}")),
@@ -506,6 +508,20 @@ fn apply_config_value(config: &mut Config, key: &str, value: &str) {
         "skipped_version" => config.skipped_version = value.to_string(),
         "ignore_list" => {
             config.ignore_list = value
+                .split(',')
+                .map(|item| item.trim().to_string())
+                .filter(|item| !item.is_empty())
+                .collect()
+        }
+        "extra_blocklist" => {
+            config.extra_blocklist = value
+                .split(',')
+                .map(|item| item.trim().to_string())
+                .filter(|item| !item.is_empty())
+                .collect()
+        }
+        "extra_prefixes" => {
+            config.extra_prefixes = value
                 .split(',')
                 .map(|item| item.trim().to_string())
                 .filter(|item| !item.is_empty())

@@ -209,7 +209,14 @@ Exit codes: `0` success, `1` failure, `2` usage error.
 
 ### Configuration keys
 
-`purelink config get` and `purelink config set` work on: `unshorten`, `wsl_mode`, `cloud_boost`, `youtube_shorts`, `sound`, `enable_clipboard_commands`, `skipped_version`, `ignore_list` (comma separated), plus the read-only `total_cleaned` and `history`.
+`purelink config get` and `purelink config set` work on: `unshorten`, `wsl_mode`, `cloud_boost`, `youtube_shorts`, `sound`, `enable_clipboard_commands`, `skipped_version`, `ignore_list`, `extra_blocklist` and `extra_prefixes` (all three comma separated), plus the read-only `total_cleaned` and `history`.
+
+`extra_blocklist` and `extra_prefixes` add your own parameters on top of the downloaded rules, and they survive every rules update:
+
+```sh
+purelink config set extra_blocklist "my_token, session_id"
+purelink config set extra_prefixes "aff_, partner_"
+```
 
 Booleans accept `true`/`1`/`yes`/`on`; anything else means off.
 

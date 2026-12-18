@@ -212,6 +212,10 @@ pub struct Config {
     /// Version announced with a system notification. Kept apart from
     /// `acknowledged_version` so the two never clear each other.
     pub notified_version: String,
+    /// Extra parameter names to strip, on top of the downloaded rules.
+    pub extra_blocklist: Vec<String>,
+    /// Extra parameter-name prefixes to strip, on top of the downloaded rules.
+    pub extra_prefixes: Vec<String>,
     /// Allow `!wa`, `!tg`, `!b64e`, `!b64d` and `!uuid` clipboard commands.
     pub enable_clipboard_commands: bool,
 }
@@ -230,6 +234,8 @@ impl Default for Config {
             skipped_version: String::new(),
             acknowledged_version: String::new(),
             notified_version: String::new(),
+            extra_blocklist: Vec::new(),
+            extra_prefixes: Vec::new(),
             enable_clipboard_commands: true,
         }
     }
@@ -255,6 +261,8 @@ struct ConfigPatch {
     skipped_version: Option<String>,
     acknowledged_version: Option<String>,
     notified_version: Option<String>,
+    extra_blocklist: Option<Vec<String>>,
+    extra_prefixes: Option<Vec<String>>,
     enable_clipboard_commands: Option<bool>,
 }
 
@@ -292,6 +300,12 @@ impl Config {
         }
         if let Some(v) = patch.notified_version {
             self.notified_version = v;
+        }
+        if let Some(v) = patch.extra_blocklist {
+            self.extra_blocklist = v;
+        }
+        if let Some(v) = patch.extra_prefixes {
+            self.extra_prefixes = v;
         }
         if let Some(v) = patch.enable_clipboard_commands {
             self.enable_clipboard_commands = v;
@@ -884,15 +898,19 @@ impl Engine {
             youtube_shorts: state.config.youtube_shorts,
             ignore_list: state.config.ignore_list.clone(),
             // Matching is case-insensitive, so the snapshot carries the names
-            // folded once instead of folding them on every parameter.
+            // folded once instead of folding them on every parameter. The
+            // user's own names are merged in here, so they survive every rules
+            // update.
             blocklist: state
                 .blocklist
                 .iter()
+                .chain(state.config.extra_blocklist.iter())
                 .map(|name| name.to_lowercase())
                 .collect(),
             prefixes: state
                 .prefixes
                 .iter()
+                .chain(state.config.extra_prefixes.iter())
                 .map(|prefix| prefix.to_lowercase())
                 .collect(),
         }
@@ -1875,6 +1893,20 @@ mod tests {
         assert!(accept_downloaded_rules(2, "not json at all").is_err());
         assert!(accept_downloaded_rules(2, r#"{"version": 3}"#).is_err());
         assert!(accept_downloaded_rules(2, r#"{"version": 3, "blocklist": []}"#).is_err());
+    }
+
+    #[test]
+    fn the_user_can_add_their_own_parameters() {
+        let (_dir, engine) = test_engine();
+        engine
+            .mutate_config(|config| {
+                config.extra_blocklist = vec!["MyToken".to_string()];
+                config.extra_prefixes = vec!["mc_".to_string()];
+            })
+            .expect("config saved");
+
+        let result = engine.process("https://example.com/p?mytoken=abc&mc_cid=1&keep=2");
+        assert_eq!(result.text, "https://example.com/p?keep=2");
     }
 
     #[test]
