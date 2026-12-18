@@ -21,7 +21,7 @@ use tray_icon::menu::{
 };
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
-use purelink::{Config, Engine, APP_NAME, HISTORY_LIMIT};
+use purelink::{Config, Engine, APP_NAME, APP_VERSION, HISTORY_LIMIT};
 
 /// Embedded tray artwork, the same `icon.png` the Go build embedded.
 const ICON_PNG: &[u8] = include_bytes!("../icon.png");
@@ -57,6 +57,10 @@ const ID_STARTUP: &str = "startup";
 const ID_OPEN_CONFIG: &str = "open-config";
 const ID_OPEN_PROJECT: &str = "open-project";
 const ID_QUIT: &str = "quit";
+
+/// Release-notes label, and the one used until the user opens it.
+const RELEASE_NOTES_LABEL: &str = "View Release Notes";
+const RELEASE_NOTES_NEW_LABEL: &str = "View Release Notes (new)";
 
 const TOOLTIP_ACTIVE: &str = "PureLink - Filtering Active";
 const TOOLTIP_PAUSED: &str = "PureLink - Filtering Paused";
@@ -272,7 +276,8 @@ impl Tray {
         let update_filters = MenuItem::with_id(ID_UPDATE_FILTERS, "Update Filters Now", true, None);
         let check_updates =
             MenuItem::with_id(ID_CHECK_UPDATES, "Check for App Updates", true, None);
-        let release_notes = MenuItem::with_id(ID_RELEASE_NOTES, "View Release Notes", true, None);
+        let release_notes =
+            MenuItem::with_id(ID_RELEASE_NOTES, RELEASE_NOTES_NEW_LABEL, true, None);
         let updates = Submenu::with_items(
             "Updates & Rules",
             true,
@@ -430,18 +435,15 @@ impl Tray {
         Ok(tray)
     }
 
-    /// Make the release-notes entry stand out for this session.
-    ///
-    /// Called once, on the first start after a self-update; the menu is rebuilt
-    /// from scratch on the next launch, so the plain label comes back by itself.
-    pub fn highlight_release_notes(&self) {
-        self.items
-            .release_notes
-            .set_text("View Release Notes (updated)");
-    }
-
     /// Apply the current engine settings to the menu labels and checkboxes.
     pub fn sync(&self, config: &Config) {
+        // A version whose notes have not been opened yet stays marked, across
+        // restarts, until the user clicks it once.
+        if config.acknowledged_version == APP_VERSION {
+            self.items.release_notes.set_text(RELEASE_NOTES_LABEL);
+        } else {
+            self.items.release_notes.set_text(RELEASE_NOTES_NEW_LABEL);
+        }
         self.items.youtube_shorts.set_checked(config.youtube_shorts);
         self.items.cloud_boost.set_checked(config.cloud_boost);
         self.items

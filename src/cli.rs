@@ -38,9 +38,6 @@ const EXIT_FAILURE: u8 = 1;
 /// go of the single-instance lock instead of losing the race and quitting.
 const RESTART_ENV: &str = "PURELINK_RESTART";
 
-/// Set on the process a self-update starts, so the new version can point at its
-/// release notes once. It lives only in that process, so a later start is quiet.
-const UPDATED_ENV: &str = "PURELINK_UPDATED";
 const EXIT_USAGE: u8 = 2;
 
 const USAGE: &str = "\
@@ -910,11 +907,6 @@ fn run_daemon(options: &Options) -> Result<u8, String> {
     let autostart = Autostart::new();
     tray.set_startup_checked(autostart.is_enabled());
 
-    // First start after a self-update: point the user at what changed.
-    if std::env::var_os(UPDATED_ENV).is_some() {
-        tray.highlight_release_notes();
-    }
-
     let (sender, receiver) = mpsc::channel::<Notice>();
     spawn_update_check(Arc::clone(&engine), sender.clone(), true);
 
@@ -1047,7 +1039,6 @@ fn show_notice(notice: Notice, engine: &Arc<Engine>, sender: &Sender<Notice>) ->
                 let _ = ProcessCommand::new(&exe)
                     .args(std::env::args_os().skip(1))
                     .env(RESTART_ENV, "1")
-                    .env(UPDATED_ENV, "1")
                     .spawn();
                 return Some(0);
             }
@@ -1104,7 +1095,16 @@ fn handle_action(
         }
         Action::UpdateFilters => spawn_rules_update(Arc::clone(engine), sender.clone()),
         Action::CheckUpdates => spawn_update_check(Arc::clone(engine), sender.clone(), false),
-        Action::ReleaseNotes => open_target(RELEASE_NOTES_URL),
+        Action::ReleaseNotes => {
+            open_target(RELEASE_NOTES_URL);
+            // Opening the notes is the acknowledgement, so the marker clears
+            // here and stays cleared for this version.
+            if engine.config().acknowledged_version != APP_VERSION {
+                let _ = engine
+                    .mutate_config(|config| config.acknowledged_version = APP_VERSION.to_string());
+                tray.sync(&engine.config());
+            }
+        }
         Action::OpenProject => open_target(PROJECT_URL),
         Action::ToggleYoutubeShorts => {
             toggle_flag(engine, |config| &mut config.youtube_shorts, false);

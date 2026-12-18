@@ -199,6 +199,9 @@ pub struct Config {
     pub ignore_list: Vec<String>,
     /// Release the user dismissed, so it is not offered again.
     pub skipped_version: String,
+    /// Version whose release notes the user has already opened. Until it
+    /// matches [`APP_VERSION`], the tray marks the release-notes entry as new.
+    pub acknowledged_version: String,
     /// Allow `!wa`, `!tg`, `!b64e`, `!b64d` and `!uuid` clipboard commands.
     pub enable_clipboard_commands: bool,
 }
@@ -215,6 +218,7 @@ impl Default for Config {
             history: Vec::new(),
             ignore_list: default_ignore_list(),
             skipped_version: String::new(),
+            acknowledged_version: String::new(),
             enable_clipboard_commands: true,
         }
     }
@@ -238,6 +242,7 @@ struct ConfigPatch {
     history: Option<Vec<String>>,
     ignore_list: Option<Vec<String>>,
     skipped_version: Option<String>,
+    acknowledged_version: Option<String>,
     enable_clipboard_commands: Option<bool>,
 }
 
@@ -269,6 +274,9 @@ impl Config {
         }
         if let Some(v) = patch.skipped_version {
             self.skipped_version = v;
+        }
+        if let Some(v) = patch.acknowledged_version {
+            self.acknowledged_version = v;
         }
         if let Some(v) = patch.enable_clipboard_commands {
             self.enable_clipboard_commands = v;
