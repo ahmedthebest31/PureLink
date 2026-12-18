@@ -26,7 +26,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
-          targets: wasm32-unknown-unknown
+          targets: wasm32-unknown-unknown, x86_64-unknown-freebsd
 
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
@@ -42,6 +42,11 @@ jobs:
 
       - name: Library check (wasm32)
         run: cargo check --lib --locked --target wasm32-unknown-unknown
+
+      # FreeBSD stands in for "not wasm and not desktop": if the library builds
+      # here, no tray, clipboard or file-locking crate leaked into it.
+      - name: Library check (non-desktop)
+        run: cargo check --lib --locked --target x86_64-unknown-freebsd
 
   build:
     name: Build ${{ matrix.target }}
