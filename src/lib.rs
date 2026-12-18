@@ -829,6 +829,11 @@ impl Engine {
                 decode_base64(&parts[1..].concat()).ok()
             }
             "!uuid" => Some(generate_uuid()),
+            "!upper" | "!uppercase" => text_transform(parts.get(1..), |value| value.to_uppercase()),
+            "!lower" | "!lowercase" => text_transform(parts.get(1..), |value| value.to_lowercase()),
+            "!capitalize" => text_transform(parts.get(1..), capitalize_words),
+            "!reverse" => text_transform(parts.get(1..), |value| value.chars().rev().collect()),
+            "!trim" => text_transform(parts.get(1..), |value| value.to_string()),
             _ => None,
         }
     }
@@ -1286,6 +1291,36 @@ fn clean_path_segments(path: &str) -> Option<(String, Vec<String>)> {
     } else {
         Some((kept.join("/"), removed))
     }
+}
+
+/// Apply a text transform to the words after a command.
+///
+/// The command needs an argument: with nothing after it there is nothing to
+/// transform, so the input falls through untouched instead of being emptied.
+fn text_transform<F>(words: Option<&[&str]>, transform: F) -> Option<String>
+where
+    F: FnOnce(&str) -> String,
+{
+    let words = words?;
+    if words.is_empty() {
+        return None;
+    }
+    Some(transform(&words.join(" ")))
+}
+
+/// Uppercase the first letter of every word, the way the Android app does.
+fn capitalize_words(value: &str) -> String {
+    value
+        .split(' ')
+        .map(|word| {
+            let mut chars = word.chars();
+            match chars.next() {
+                Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<String>>()
+        .join(" ")
 }
 
 /// Whether a parameter name is on the tracking list, case-insensitively.
@@ -1998,6 +2033,20 @@ mod tests {
         assert!(accept_downloaded_rules(2, "not json at all").is_err());
         assert!(accept_downloaded_rules(2, r#"{"version": 3}"#).is_err());
         assert!(accept_downloaded_rules(2, r#"{"version": 3, "blocklist": []}"#).is_err());
+    }
+
+    #[test]
+    fn text_transforms_match_the_android_app() {
+        let (_dir, engine) = test_engine();
+        let run = |text: &str| engine.process(text).text;
+
+        assert_eq!(run("!upper hello world"), "HELLO WORLD");
+        assert_eq!(run("!lower HeLLo"), "hello");
+        assert_eq!(run("!capitalize hello wide world"), "Hello Wide World");
+        assert_eq!(run("!reverse abc"), "cba");
+        assert_eq!(run("!trim   spaced   out  "), "spaced out");
+        // With nothing to transform the entry is left alone.
+        assert_eq!(run("!upper"), "!upper");
     }
 
     #[test]
