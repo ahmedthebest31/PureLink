@@ -624,19 +624,22 @@ impl Engine {
 
         let mut pairs = query_pairs(&url);
         let before = pairs.len();
-        pairs.retain(|(key, _)| {
-            // `UTM_Source`, `utm_source` and `Utm_Source` are the same parameter.
-            let folded = key.to_lowercase();
-            let exact = snapshot.blocklist.iter().any(|blocked| blocked == &folded);
-            let prefixed = snapshot
-                .prefixes
-                .iter()
-                .any(|prefix| !prefix.is_empty() && folded.starts_with(prefix.as_str()));
-            !exact && !prefixed
-        });
+        // `UTM_Source`, `utm_source` and `Utm_Source` are the same parameter.
+        pairs.retain(|(key, _)| !is_tracking_parameter(key, &snapshot));
         // Anything that actually alters the URL: a removed parameter, a
         // rewrite below, or the unshortening that produced `final_url`.
         let mut changed = pairs.len() != before || final_url != input || unwrapped;
+
+        if let Some(fragment) = url.fragment() {
+            if let Some(cleaned) = clean_fragment(fragment, &snapshot) {
+                url.set_fragment(if cleaned.is_empty() {
+                    None
+                } else {
+                    Some(&cleaned)
+                });
+                changed = true;
+            }
+        }
 
         if snapshot.youtube_shorts
             && host.contains("youtube.com")
@@ -1162,6 +1165,47 @@ fn unwrap_redirect(url: &Url) -> Option<String> {
         }
     }
     None
+}
+
+/// Whether a parameter name is on the tracking list, case-insensitively.
+fn is_tracking_parameter(name: &str, snapshot: &Snapshot) -> bool {
+    let folded = name.to_lowercase();
+    let exact = snapshot.blocklist.iter().any(|blocked| blocked == &folded);
+    let prefixed = snapshot
+        .prefixes
+        .iter()
+        .any(|prefix| !prefix.is_empty() && folded.starts_with(prefix.as_str()));
+    exact || prefixed
+}
+
+/// Strip tracking parameters out of a fragment that holds query-style pairs.
+///
+/// Returns `None` when the fragment is a plain anchor (`#section`) or a route
+/// (`#/inbox?x=1`), which must never be rewritten. Pieces are kept verbatim, so
+/// nothing gets escaped a second time.
+fn clean_fragment(fragment: &str, snapshot: &Snapshot) -> Option<String> {
+    if fragment.starts_with('/') || !fragment.contains('=') {
+        return None;
+    }
+    let pieces: Vec<&str> = fragment.split('&').collect();
+    if pieces
+        .iter()
+        .any(|piece| piece.is_empty() || !piece.contains('='))
+    {
+        return None;
+    }
+    let kept: Vec<&str> = pieces
+        .iter()
+        .copied()
+        .filter(|piece| {
+            let key = piece.split_once('=').map(|(key, _)| key).unwrap_or(piece);
+            !is_tracking_parameter(key, snapshot)
+        })
+        .collect();
+    if kept.len() == pieces.len() {
+        return None;
+    }
+    Some(kept.join("&"))
 }
 
 /// Decoded query pairs in their original order.
@@ -1831,6 +1875,28 @@ mod tests {
         assert!(accept_downloaded_rules(2, "not json at all").is_err());
         assert!(accept_downloaded_rules(2, r#"{"version": 3}"#).is_err());
         assert!(accept_downloaded_rules(2, r#"{"version": 3, "blocklist": []}"#).is_err());
+    }
+
+    #[test]
+    fn fragments_holding_pairs_are_cleaned() {
+        let (_dir, engine) = test_engine();
+        assert_eq!(
+            engine.clean_text("https://example.com/a#utm_source=x&id=7"),
+            "https://example.com/a#id=7"
+        );
+        assert_eq!(
+            engine.clean_text("https://example.com/a#fbclid=1&gclid=2"),
+            "https://example.com/a"
+        );
+        // Plain anchors and hash routes are never rewritten.
+        assert_eq!(
+            engine.clean_text("https://example.com/a#section"),
+            "https://example.com/a#section"
+        );
+        assert_eq!(
+            engine.clean_text("https://example.com/#/inbox?utm_source=x"),
+            "https://example.com/#/inbox?utm_source=x"
+        );
     }
 
     #[test]
