@@ -435,6 +435,13 @@ impl Tray {
         Ok(tray)
     }
 
+    /// Native window handle behind the tray icon, used to hang the update
+    /// balloon off it on Windows.
+    #[cfg(target_os = "windows")]
+    pub fn window_handle(&self) -> isize {
+        self.icon.window_handle() as isize
+    }
+
     /// Apply the current engine settings to the menu labels and checkboxes.
     pub fn sync(&self, config: &Config) {
         // A version whose notes have not been opened yet stays marked, across

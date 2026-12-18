@@ -675,6 +675,100 @@ fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+// ----------------------------------------------------------- notification
+
+/// Announce a completed update with one system notification.
+///
+/// Best effort by design: it runs on a background thread, every failure is
+/// swallowed, and a platform without a notification service simply stays quiet.
+/// The (new) marker on the release-notes entry is independent of this and is
+/// cleared only by opening the entry.
+fn notify_update(tray_handle: Option<isize>) {
+    let title = format!("PureLink updated to {APP_VERSION}");
+    let body = "Open the tray menu and View Release Notes to see what changed.";
+
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(handle) = tray_handle {
+            thread::spawn(move || windows_balloon(handle, &title, &body));
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = tray_handle;
+        let script = format!(
+            "display notification {} with title {}",
+            applescript_string(body),
+            applescript_string(&title)
+        );
+        let _ = quiet_command("osascript").args(["-e", &script]).spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = tray_handle;
+        let _ = quiet_command("notify-send")
+            .args([title.as_str(), body])
+            .spawn();
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn windows_balloon(tray_handle: isize, title: &str, body: &str) {
+    use windows_sys::Win32::UI::Shell::{
+        Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE,
+        NOTIFYICONDATAW,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{LoadIconW, IDI_APPLICATION};
+
+    // A private icon id, so the balloon never collides with the real tray icon.
+    const BALLOON_ID: u32 = 0x504C_0001;
+
+    let build = |flags: u32| -> NOTIFYICONDATAW {
+        let mut data: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
+        data.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+        data.hWnd = tray_handle as *mut core::ffi::c_void;
+        data.uID = BALLOON_ID;
+        data.uFlags = flags;
+        if flags & NIF_INFO != 0 {
+            data.dwInfoFlags = NIIF_INFO;
+            // SAFETY: the destination arrays are fixed-size UTF-16 buffers that
+            // belong to `data`, and copy_wide never writes past their end.
+            unsafe {
+                data.hIcon = LoadIconW(std::ptr::null_mut(), IDI_APPLICATION);
+                copy_wide(&mut data.szTip, "PureLink");
+                copy_wide(&mut data.szInfoTitle, title);
+                copy_wide(&mut data.szInfo, body);
+            }
+        }
+        data
+    };
+
+    let added = build(NIF_ICON | NIF_TIP | NIF_INFO);
+    // SAFETY: `added` is a fully initialised NOTIFYICONDATAW for this process.
+    if unsafe { Shell_NotifyIconW(NIM_ADD, &added) } == 0 {
+        return;
+    }
+
+    // The icon only exists to carry the balloon; take it away once the balloon
+    // has had time to be seen.
+    thread::sleep(Duration::from_secs(15));
+    let removed = build(0);
+    // SAFETY: same window handle and icon id that NIM_ADD just accepted.
+    unsafe {
+        Shell_NotifyIconW(NIM_DELETE, &removed);
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn copy_wide(destination: &mut [u16], value: &str) {
+    let encoded: Vec<u16> = value.encode_utf16().collect();
+    let count = encoded.len().min(destination.len().saturating_sub(1));
+    destination[..count].copy_from_slice(&encoded[..count]);
+    if let Some(end) = destination.get_mut(count) {
+        *end = 0;
+    }
+}
+
 // -------------------------------------------------------------- autostart
 
 /// Startup registration: an XDG desktop entry on Unix, a Run key on Windows.
@@ -896,6 +990,9 @@ fn spawn_install(engine: Arc<Engine>, sender: Sender<Notice>, url: String) {
 fn run_daemon(options: &Options) -> Result<u8, String> {
     cleanup_old_binaries();
     let engine = Arc::new(open_engine(options)?);
+    // A config file already on disk means this is an upgrade rather than a
+    // first install, even when it predates the version keys added below.
+    let upgraded = engine.config_path().exists();
     let _lock = acquire_lock(&engine)?;
 
     // macOS needs AppKit initialised before the tray icon exists, so the run
@@ -906,6 +1003,20 @@ fn run_daemon(options: &Options) -> Result<u8, String> {
     let tray = Tray::build(&engine).map_err(|err| err.to_string())?;
     let autostart = Autostart::new();
     tray.set_startup_checked(autostart.is_enabled());
+
+    // One system notification for a new version: never on a first install, and
+    // never twice for the same version.
+    let notified = engine.config().notified_version;
+    if purelink::should_announce_update(&notified, upgraded, APP_VERSION) {
+        #[cfg(target_os = "windows")]
+        let handle: Option<isize> = Some(tray.window_handle());
+        #[cfg(not(target_os = "windows"))]
+        let handle: Option<isize> = None;
+        notify_update(handle);
+    }
+    if notified != APP_VERSION {
+        let _ = engine.mutate_config(|config| config.notified_version = APP_VERSION.to_string());
+    }
 
     let (sender, receiver) = mpsc::channel::<Notice>();
     spawn_update_check(Arc::clone(&engine), sender.clone(), true);

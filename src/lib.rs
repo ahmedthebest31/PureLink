@@ -202,6 +202,9 @@ pub struct Config {
     /// Version whose release notes the user has already opened. Until it
     /// matches [`APP_VERSION`], the tray marks the release-notes entry as new.
     pub acknowledged_version: String,
+    /// Version announced with a system notification. Kept apart from
+    /// `acknowledged_version` so the two never clear each other.
+    pub notified_version: String,
     /// Allow `!wa`, `!tg`, `!b64e`, `!b64d` and `!uuid` clipboard commands.
     pub enable_clipboard_commands: bool,
 }
@@ -219,6 +222,7 @@ impl Default for Config {
             ignore_list: default_ignore_list(),
             skipped_version: String::new(),
             acknowledged_version: String::new(),
+            notified_version: String::new(),
             enable_clipboard_commands: true,
         }
     }
@@ -243,6 +247,7 @@ struct ConfigPatch {
     ignore_list: Option<Vec<String>>,
     skipped_version: Option<String>,
     acknowledged_version: Option<String>,
+    notified_version: Option<String>,
     enable_clipboard_commands: Option<bool>,
 }
 
@@ -277,6 +282,9 @@ impl Config {
         }
         if let Some(v) = patch.acknowledged_version {
             self.acknowledged_version = v;
+        }
+        if let Some(v) = patch.notified_version {
+            self.notified_version = v;
         }
         if let Some(v) = patch.enable_clipboard_commands {
             self.enable_clipboard_commands = v;
@@ -1401,6 +1409,19 @@ pub enum UpdateCheck {
     },
 }
 
+/// Whether starting this build should announce itself with a notification.
+///
+/// A first install stays silent. An upgrade announces once per version: the
+/// stored version is empty on a config that predates the key, which `upgraded`
+/// covers, and otherwise a different stored version means a new one.
+pub fn should_announce_update(notified_version: &str, upgraded: bool, current: &str) -> bool {
+    if notified_version.is_empty() {
+        upgraded
+    } else {
+        notified_version != current
+    }
+}
+
 /// The target triple this binary was built for, matching the release asset
 /// names produced by CI.
 pub fn host_target() -> &'static str {
@@ -2024,6 +2045,14 @@ mod tests {
         assert!(!is_newer_version("v3.0.0", "v3.0.0"));
         assert!(!is_newer_version("v3.1.0", "v3.0.9"));
         assert!(!is_newer_version("v3.0.0", "v3.0.0-beta"));
+    }
+
+    #[test]
+    fn update_announcement_is_silent_on_a_first_install() {
+        assert!(!should_announce_update("", false, "v4.0.0"));
+        assert!(should_announce_update("", true, "v4.0.0"));
+        assert!(should_announce_update("v3.0.0", true, "v4.0.0"));
+        assert!(!should_announce_update("v4.0.0", true, "v4.0.0"));
     }
 
     #[test]
