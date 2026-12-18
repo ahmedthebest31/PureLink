@@ -75,17 +75,35 @@ pub const PROJECT_URL: &str = "https://github.com/ahmedthebest31/PureLink";
 pub const HISTORY_LIMIT: usize = 5;
 
 /// Domains that are treated as shorteners even when the URL is long.
-const SHORTENERS: [&str; 10] = [
-    "bit.ly",
-    "goo.gl",
-    "t.co",
-    "tinyurl.com",
-    "is.gd",
-    "buff.ly",
+const SHORTENERS: [&str; 28] = [
     "amzn.to",
+    "bit.do",
+    "bit.ly",
+    "buff.ly",
+    "clck.ru",
+    "cutt.ly",
+    "dlvr.it",
+    "gg.gg",
+    "goo.gl",
+    "ift.tt",
+    "is.gd",
     "lnkd.in",
+    "ow.ly",
+    "rb.gy",
     "rebrand.ly",
+    "s.id",
+    "shorturl.at",
     "shrtco.de",
+    "snip.ly",
+    "t.co",
+    "t.ly",
+    "tiny.cc",
+    "tiny.one",
+    "tinyurl.com",
+    "trib.al",
+    "u.to",
+    "v.gd",
+    "vk.cc",
 ];
 
 /// The rule file that ships with this build, compiled in from the repository's
@@ -1032,13 +1050,9 @@ pub fn is_short_link(input: &str) -> bool {
         return false;
     };
     let host = host_with_port(&url);
-    if SHORTENERS
+    SHORTENERS
         .iter()
         .any(|shortener| host == *shortener || host.ends_with(&format!(".{shortener}")))
-    {
-        return true;
-    }
-    input.len() < 30 && !host.contains("localhost") && !host.contains("127.0.0.1")
 }
 
 /// Follow one redirect hop without downloading the target body.
@@ -1057,7 +1071,13 @@ pub fn resolve_url(short_url: &str) -> Option<String> {
         if let Some(location) = response.location {
             if let Ok(base) = Url::parse(short_url) {
                 if let Ok(target) = base.join(&location) {
-                    return Some(target.to_string());
+                    // Only a real redirect to a different web page counts. A
+                    // Location pointing at a non-http scheme, or back at the
+                    // same address, leaves the original URL alone.
+                    let is_web = matches!(target.scheme(), "http" | "https");
+                    if is_web && target.as_str() != short_url {
+                        return Some(target.to_string());
+                    }
                 }
             }
         }
@@ -2198,10 +2218,15 @@ mod tests {
         assert!(is_short_link("https://bit.ly/abc"));
         assert!(is_short_link("https://www.bit.ly/abc"));
         assert!(is_short_link("https://t.co/xyz"));
-        assert!(is_short_link("https://example.com/a"));
+        assert!(is_short_link("https://cutt.ly/abc"));
+        // A short path on a normal host is not a shortener: nothing about the
+        // length of a URL may trigger a network request.
+        assert!(!is_short_link("https://example.com/a"));
+        assert!(!is_short_link("https://example.com/x"));
         assert!(!is_short_link(
             "https://example.com/a/very/long/path/that/is/not/short"
         ));
+        assert!(!is_short_link("not a url"));
     }
 
     #[test]
