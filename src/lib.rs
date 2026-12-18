@@ -88,34 +88,13 @@ const SHORTENERS: [&str; 10] = [
     "shrtco.de",
 ];
 
-/// Blocklist used on a fresh install, before the first rules download.
+/// The rule file that ships with this build, compiled in from the repository's
+/// `rules.json`.
 ///
-/// This is the exact list the Go build shipped in code. The bundled
-/// `rules.json` in the repository carries one extra entry (`igsh`) because that
-/// file is only the *remote* payload served by the updater, never read from
-/// disk at startup. Keeping the two apart preserves the original behaviour.
-pub const DEFAULT_BLOCKLIST: [&str; 20] = [
-    "utm_source",
-    "utm_medium",
-    "utm_campaign",
-    "utm_term",
-    "utm_content",
-    "fbclid",
-    "si",
-    "ref",
-    "gclid",
-    "gclsrc",
-    "dclid",
-    "msclkid",
-    "mc_eid",
-    "_ga",
-    "yclid",
-    "vero_conv",
-    "vero_id",
-    "wickedid",
-    "share_id",
-    "igshid",
-];
+/// Compiling it in is what stops the file and the binary from drifting apart:
+/// there is one list to edit, and a user who never fetches anything still gets
+/// exactly the rules in the repository.
+pub const BUNDLED_RULES: &str = include_str!("../rules.json");
 
 /// Every failure the engine can report.
 #[derive(Debug)]
@@ -292,12 +271,39 @@ impl Config {
     }
 }
 
+/// Validate a downloaded rule payload and decide whether it may replace the
+/// local copy.
+///
+/// The local file is only ever written from the value this returns, so a broken
+/// or older download leaves it untouched.
+pub fn accept_downloaded_rules(current_version: u64, body: &str) -> Result<RuleConfig> {
+    let incoming: RuleConfig = serde_json::from_str(body)
+        .map_err(|err| Error::Update(format!("invalid rule format: {err}")))?;
+    if incoming.blocklist.is_empty() {
+        return Err(Error::Update("downloaded rules are empty".to_string()));
+    }
+    if incoming.version < current_version {
+        return Err(Error::Update(format!(
+            "downloaded rules are version {} and the local copy is version {}; keeping the local copy",
+            incoming.version, current_version
+        )));
+    }
+    Ok(incoming)
+}
+
 /// Shape of `rules.json`: the tracking parameters that get stripped.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuleConfig {
+    /// Monotonic version of the rule set. A download carrying a lower number
+    /// never replaces a higher one, so an older copy cannot win a race.
+    #[serde(default)]
+    pub version: u64,
     /// Query-parameter names removed from every cleaned URL.
     #[serde(default)]
     pub blocklist: Vec<String>,
+    /// Parameter-name prefixes removed as well, for families that keep growing.
+    #[serde(default)]
+    pub prefixes: Vec<String>,
 }
 
 /// What kind of rule produced a [`CleanResult`].
@@ -333,10 +339,16 @@ impl CleanResult {
 
 /// The default tracking-parameter blocklist.
 pub fn default_blocklist() -> Vec<String> {
-    DEFAULT_BLOCKLIST
-        .iter()
-        .map(|item| (*item).to_string())
-        .collect()
+    bundled_rules().blocklist
+}
+
+/// The rule set compiled into this binary.
+///
+/// The payload is part of the build, so a parse failure would mean a broken
+/// build rather than bad input at runtime; the `bundled_rules_parse` test
+/// covers it, and an empty set keeps this total instead of panicking.
+pub fn bundled_rules() -> RuleConfig {
+    serde_json::from_str(BUNDLED_RULES).unwrap_or_default()
 }
 
 /// The default ignore list (local addresses that are never rewritten).
@@ -371,6 +383,8 @@ pub fn user_config_dir() -> Option<PathBuf> {
 struct State {
     config: Config,
     blocklist: Vec<String>,
+    prefixes: Vec<String>,
+    rules_version: u64,
 }
 
 /// Immutable snapshot of everything [`Engine::process`] needs from the state.
@@ -382,6 +396,7 @@ struct Snapshot {
     youtube_shorts: bool,
     ignore_list: Vec<String>,
     blocklist: Vec<String>,
+    prefixes: Vec<String>,
 }
 
 /// The PureLink engine: settings, tracking rules and every cleaning rule.
@@ -420,6 +435,8 @@ impl Engine {
             state: RwLock::new(State {
                 config: Config::default(),
                 blocklist: default_blocklist(),
+                prefixes: bundled_rules().prefixes,
+                rules_version: bundled_rules().version,
             }),
             config_path: dir.join(CONFIG_FILE_NAME),
             rules_path: dir.join(RULES_FILE_NAME),
@@ -444,6 +461,16 @@ impl Engine {
     /// Snapshot of the active blocklist.
     pub fn rules(&self) -> Vec<String> {
         self.read_state().blocklist.clone()
+    }
+
+    /// Version of the rule set currently in force.
+    pub fn rules_version(&self) -> u64 {
+        self.read_state().rules_version
+    }
+
+    /// Snapshot of the active prefixes.
+    pub fn rule_prefixes(&self) -> Vec<String> {
+        self.read_state().prefixes.clone()
     }
 
     /// Read config and rules from disk.
@@ -477,13 +504,12 @@ impl Engine {
     }
 
     /// Replace the active blocklist and persist it to `rules.json`.
-    pub fn set_rules(&self, blocklist: Vec<String>) -> Result<()> {
+    pub fn set_rules(&self, rules: RuleConfig) -> Result<()> {
         let mut state = self.write_state();
-        state.blocklist = blocklist;
-        let config = RuleConfig {
-            blocklist: state.blocklist.clone(),
-        };
-        write_json_file(&self.rules_path, &config)
+        state.blocklist = rules.blocklist.clone();
+        state.prefixes = rules.prefixes.clone();
+        state.rules_version = rules.version;
+        write_json_file(&self.rules_path, &rules)
     }
 
     /// Clean `input` and report which rule matched.
@@ -559,7 +585,14 @@ impl Engine {
         }
 
         let mut pairs = query_pairs(&url);
-        pairs.retain(|(key, _)| !snapshot.blocklist.iter().any(|blocked| blocked == key));
+        pairs.retain(|(key, _)| {
+            let exact = snapshot.blocklist.iter().any(|blocked| blocked == key);
+            let prefixed = snapshot
+                .prefixes
+                .iter()
+                .any(|prefix| !prefix.is_empty() && key.starts_with(prefix.as_str()));
+            !exact && !prefixed
+        });
 
         if snapshot.youtube_shorts
             && host.contains("youtube.com")
@@ -670,12 +703,8 @@ impl Engine {
                 response.status
             )));
         }
-        let new_rules: RuleConfig = serde_json::from_str(&response.body)
-            .map_err(|err| Error::Update(format!("invalid rule format: {err}")))?;
-        if new_rules.blocklist.is_empty() {
-            return Err(Error::Update("downloaded rules are empty".to_string()));
-        }
-        self.set_rules(new_rules.blocklist)
+        let incoming = accept_downloaded_rules(self.rules_version(), &response.body)?;
+        self.set_rules(incoming)
             .map_err(|err| Error::Update(format!("failed to persist rules: {err}")))
     }
 
@@ -796,6 +825,7 @@ impl Engine {
             youtube_shorts: state.config.youtube_shorts,
             ignore_list: state.config.ignore_list.clone(),
             blocklist: state.blocklist.clone(),
+            prefixes: state.prefixes.clone(),
         }
     }
 
@@ -836,30 +866,49 @@ impl Engine {
 
     fn load_rules(&self) -> Result<()> {
         if !self.rules_path.exists() {
-            let initial = RuleConfig {
-                blocklist: default_blocklist(),
-            };
-            self.write_state().blocklist = initial.blocklist.clone();
+            let initial = bundled_rules();
+            let mut state = self.write_state();
+            state.blocklist = initial.blocklist.clone();
+            state.prefixes = initial.prefixes.clone();
+            state.rules_version = initial.version;
             return write_json_file(&self.rules_path, &initial);
         }
 
         let text = match fs::read_to_string(&self.rules_path) {
             Ok(text) => text,
             Err(err) => {
-                self.write_state().blocklist = default_blocklist();
+                self.use_bundled_rules();
                 return Err(Error::Io(err));
             }
         };
         match serde_json::from_str::<RuleConfig>(&text) {
-            Ok(rules) => {
-                self.write_state().blocklist = rules.blocklist;
+            Ok(rules) if !rules.blocklist.is_empty() => {
+                let mut state = self.write_state();
+                state.blocklist = rules.blocklist;
+                state.prefixes = rules.prefixes;
+                state.rules_version = rules.version;
                 Ok(())
             }
+            Ok(_) => {
+                self.use_bundled_rules();
+                Err(Error::Update(
+                    "rules file has an empty blocklist".to_string(),
+                ))
+            }
             Err(err) => {
-                self.write_state().blocklist = default_blocklist();
+                self.use_bundled_rules();
                 Err(Error::Json(err))
             }
         }
+    }
+
+    /// Fall back to the rules compiled into this build.
+    fn use_bundled_rules(&self) {
+        let bundled = bundled_rules();
+        let mut state = self.write_state();
+        state.blocklist = bundled.blocklist;
+        state.prefixes = bundled.prefixes;
+        state.rules_version = bundled.version;
     }
 
     fn read_state(&self) -> RwLockReadGuard<'_, State> {
@@ -1556,13 +1605,15 @@ mod tests {
     // ---------------------------------------------------------------- config
 
     #[test]
-    fn default_blocklist_matches_the_go_build() {
-        let blocklist = default_blocklist();
-        assert_eq!(blocklist.len(), 20);
-        assert!(blocklist.contains(&"utm_source".to_string()));
-        assert!(blocklist.contains(&"igshid".to_string()));
-        // `igsh` only exists in the remote rules.json payload, never in code.
-        assert!(!blocklist.contains(&"igsh".to_string()));
+    fn bundled_rules_parse() {
+        let rules = bundled_rules();
+        assert_eq!(rules.version, 2);
+        assert!(rules.blocklist.len() >= 60);
+        assert!(rules.blocklist.contains(&"utm_source".to_string()));
+        assert!(rules.blocklist.contains(&"igsh".to_string()));
+        assert!(rules.prefixes.contains(&"utm_".to_string()));
+        // The compiled copy and the accessor can never disagree.
+        assert_eq!(default_blocklist(), rules.blocklist);
     }
 
     #[test]
@@ -1659,11 +1710,60 @@ mod tests {
     fn set_rules_persists_and_updates_memory() {
         let (dir, engine) = test_engine();
         engine
-            .set_rules(vec!["alpha".to_string()])
+            .set_rules(RuleConfig {
+                version: 7,
+                blocklist: vec!["alpha".to_string()],
+                prefixes: vec!["beta_".to_string()],
+            })
             .expect("rules saved");
         assert_eq!(engine.rules(), vec!["alpha".to_string()]);
+        assert_eq!(engine.rule_prefixes(), vec!["beta_".to_string()]);
+        assert_eq!(engine.rules_version(), 7);
         let written = fs::read_to_string(dir.path().join(RULES_FILE_NAME)).expect("read");
         assert!(written.contains("alpha"));
+    }
+
+    #[test]
+    fn downloaded_rules_must_not_be_older() {
+        let older = r#"{"version": 1, "blocklist": ["a"]}"#;
+        assert!(accept_downloaded_rules(2, older).is_err());
+
+        let same = r#"{"version": 2, "blocklist": ["a"]}"#;
+        assert!(accept_downloaded_rules(2, same).is_ok());
+
+        let newer = r#"{"version": 3, "blocklist": ["a"], "prefixes": ["x_"]}"#;
+        let accepted = accept_downloaded_rules(2, newer).expect("newer rules accepted");
+        assert_eq!(accepted.version, 3);
+        assert_eq!(accepted.prefixes, vec!["x_".to_string()]);
+    }
+
+    #[test]
+    fn broken_downloads_are_rejected() {
+        assert!(accept_downloaded_rules(2, "not json at all").is_err());
+        assert!(accept_downloaded_rules(2, r#"{"version": 3}"#).is_err());
+        assert!(accept_downloaded_rules(2, r#"{"version": 3, "blocklist": []}"#).is_err());
+    }
+
+    #[test]
+    fn prefixes_are_stripped_alongside_exact_names() {
+        let (_dir, engine) = test_engine();
+        engine
+            .set_rules(RuleConfig {
+                version: 3,
+                blocklist: vec!["fbclid".to_string()],
+                prefixes: vec!["utm_".to_string()],
+            })
+            .expect("rules saved");
+
+        let result =
+            engine.process("https://example.com/p?utm_source=news&utm_id=42&fbclid=abc&keep=1");
+        assert_eq!(result.text, "https://example.com/p?keep=1");
+
+        // A prefix must not swallow an unrelated parameter. The cleaner keeps
+        // its own parameter order, so only membership is asserted here.
+        let untouched = engine.process("https://example.com/p?utmfree=1&keep=1");
+        assert!(untouched.text.contains("utmfree=1"));
+        assert!(untouched.text.contains("keep=1"));
     }
 
     // -------------------------------------------------------------- cleaning
