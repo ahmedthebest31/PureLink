@@ -13,6 +13,19 @@ PureLink watches the clipboard, strips tracking parameters from links, rewrites 
 
 ---
 
+## Why Rust
+
+PureLink started as a Go program with the logic wired into the desktop app. Every feature then had to be written twice: once here and once in the Kotlin Android app. The core lives in `src/lib.rs` as a Rust library now, and the desktop binary is one consumer of it.
+
+- one implementation of the cleaning rules, the smart commands and the link transformers, shared by the desktop app, the Android app and a future browser extension
+- the library builds as `rlib`, `cdylib` and `staticlib`, so it can be linked into Rust code, loaded as a shared library or called from C
+- it also compiles for `wasm32-unknown-unknown`, which is the path to a browser extension
+- the Linux binary talks to the tray over D-Bus, so it needs no GTK or appindicator packages
+
+The Go implementation is not lost: it is preserved on the `legacy-go` branch and in the `v3.0.0` tag.
+
+---
+
 ## Features
 
 ### Privacy Guard
