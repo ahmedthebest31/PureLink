@@ -48,7 +48,11 @@ use url::Url;
 /// Application name, used for the tray title, autostart entries and dialogs.
 pub const APP_NAME: &str = "PureLink";
 /// Version reported to the update checker and the CLI.
-pub const APP_VERSION: &str = "v3.0.0";
+///
+/// It comes from `Cargo.toml`, so a release bump is the only thing that has to
+/// change. A hardcoded string here would make every new build offer itself an
+/// update forever.
+pub const APP_VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
 /// Directory created inside the OS config directory.
 pub const CONFIG_DIR_NAME: &str = "PureLink";
 /// File name of the user configuration.
