@@ -604,11 +604,13 @@ impl Engine {
 
         let mut pairs = query_pairs(&url);
         pairs.retain(|(key, _)| {
-            let exact = snapshot.blocklist.iter().any(|blocked| blocked == key);
+            // `UTM_Source`, `utm_source` and `Utm_Source` are the same parameter.
+            let folded = key.to_lowercase();
+            let exact = snapshot.blocklist.iter().any(|blocked| blocked == &folded);
             let prefixed = snapshot
                 .prefixes
                 .iter()
-                .any(|prefix| !prefix.is_empty() && key.starts_with(prefix.as_str()));
+                .any(|prefix| !prefix.is_empty() && folded.starts_with(prefix.as_str()));
             !exact && !prefixed
         });
 
@@ -842,8 +844,18 @@ impl Engine {
             cloud_boost: state.config.cloud_boost,
             youtube_shorts: state.config.youtube_shorts,
             ignore_list: state.config.ignore_list.clone(),
-            blocklist: state.blocklist.clone(),
-            prefixes: state.prefixes.clone(),
+            // Matching is case-insensitive, so the snapshot carries the names
+            // folded once instead of folding them on every parameter.
+            blocklist: state
+                .blocklist
+                .iter()
+                .map(|name| name.to_lowercase())
+                .collect(),
+            prefixes: state
+                .prefixes
+                .iter()
+                .map(|prefix| prefix.to_lowercase())
+                .collect(),
         }
     }
 
@@ -1762,6 +1774,15 @@ mod tests {
         assert!(accept_downloaded_rules(2, "not json at all").is_err());
         assert!(accept_downloaded_rules(2, r#"{"version": 3}"#).is_err());
         assert!(accept_downloaded_rules(2, r#"{"version": 3, "blocklist": []}"#).is_err());
+    }
+
+    #[test]
+    fn parameter_names_match_regardless_of_case() {
+        let (_dir, engine) = test_engine();
+        let result = engine.process("https://example.com/p?UTM_Source=news&Fbclid=abc&Keep=1");
+        assert!(result.text.contains("Keep=1"));
+        assert!(!result.text.to_lowercase().contains("utm_source"));
+        assert!(!result.text.to_lowercase().contains("fbclid"));
     }
 
     #[test]
