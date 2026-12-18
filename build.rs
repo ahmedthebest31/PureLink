@@ -13,7 +13,7 @@ fn main() {
     resource.set_icon("icon.ico");
     resource.set("FileDescription", "PureLink");
     resource.set("ProductName", "PureLink");
-    resource.set("LegalCopyright", "MIT License");
+    resource.set("LegalCopyright", "GPL-3.0");
     resource.set(
         "Comments",
         "Privacy guard and clipboard cleaner for developers",
