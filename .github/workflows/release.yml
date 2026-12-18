@@ -130,7 +130,8 @@ jobs:
       # The updater built into v3.0.0 picks its download by Go's os-arch naming
       # (windows-amd64, darwin-amd64), so those users would be told no compatible
       # binary exists. v4.0.0 therefore ships the same files a second time under
-      # the old names. This block is for the v4.0.0 tag only.
+      # the old names, with no checksum of their own. This block is for the
+      # v4.0.0 tag only.
       - name: Upload Go-era asset names (v4.0.0 only)
         if: github.ref_type == 'tag' && github.ref_name == 'v4.0.0'
         shell: bash
@@ -146,11 +147,10 @@ jobs:
           esac
 
           cp "${{ steps.package.outputs.artifact }}" "${LEGACY}"
-          if command -v sha256sum >/dev/null 2>&1; then
-            sha256sum "${LEGACY}" > "${LEGACY}.sha256"
-          else
-            shasum -a 256 "${LEGACY}" > "${LEGACY}.sha256"
-          fi
+
+          # No checksum file for the alias. The bytes are the primary asset's,
+          # whose .sha256 already ships, and a second name carrying the same
+          # os-arch words would make the old updater's first match ambiguous.
 
           # Another matrix job may still be creating the release, so wait for it.
           for attempt in $(seq 1 30); do
@@ -160,4 +160,4 @@ jobs:
             sleep 10
           done
 
-          gh release upload v4.0.0 "${LEGACY}" "${LEGACY}.sha256" --clobber
+          gh release upload v4.0.0 "${LEGACY}" --clobber
