@@ -827,23 +827,14 @@ fn acquire_lock(engine: &Engine) -> Result<InstanceLock, String> {
     }
 }
 
-/// Remove `<exe>.old` leftovers from a previous self-update.
+/// Remove the `<exe>.old` backup from a previous self-update.
 fn cleanup_old_binaries() {
     let Ok(exe) = std::env::current_exe() else {
         return;
     };
-    let Some(dir) = exe.parent() else {
-        return;
-    };
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().map(|ext| ext == "old").unwrap_or(false) {
-            let _ = std::fs::remove_file(path);
-        }
-    }
+    let mut backup = exe.into_os_string();
+    backup.push(".old");
+    let _ = std::fs::remove_file(PathBuf::from(backup));
 }
 
 /// Notices the daemon main loop shows on behalf of worker threads.
