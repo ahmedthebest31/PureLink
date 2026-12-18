@@ -33,6 +33,10 @@ use purelink::{
 use crate::tray::{self, Action, Tray};
 
 const EXIT_FAILURE: u8 = 1;
+
+/// Set on the process a self-update starts, so it waits for the old one to let
+/// go of the single-instance lock instead of losing the race and quitting.
+const RESTART_ENV: &str = "PURELINK_RESTART";
 const EXIT_USAGE: u8 = 2;
 
 const USAGE: &str = "\
@@ -804,9 +808,23 @@ fn acquire_lock(engine: &Engine) -> Result<InstanceLock, String> {
         .truncate(false)
         .open(&path)
         .map_err(|err| format!("cannot open the lock file: {err}"))?;
-    file.try_lock_exclusive()
-        .map_err(|_| format!("{APP_NAME} is already running!"))?;
-    Ok(InstanceLock { file })
+
+    let already_running = || format!("{APP_NAME} is already running!");
+    if std::env::var_os(RESTART_ENV).is_none() {
+        file.try_lock_exclusive().map_err(|_| already_running())?;
+        return Ok(InstanceLock { file });
+    }
+
+    // The restart after a self-update is spawned before this process has
+    // finished exiting, so give it a few seconds to take the lock.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        match file.try_lock_exclusive() {
+            Ok(()) => return Ok(InstanceLock { file }),
+            Err(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(100)),
+            Err(_) => return Err(already_running()),
+        }
+    }
 }
 
 /// Remove `<exe>.old` leftovers from a previous self-update.
@@ -1028,6 +1046,7 @@ fn show_notice(notice: Notice, engine: &Arc<Engine>, sender: &Sender<Notice>) ->
             Ok(exe) => {
                 let _ = ProcessCommand::new(&exe)
                     .args(std::env::args_os().skip(1))
+                    .env(RESTART_ENV, "1")
                     .spawn();
                 return Some(0);
             }
