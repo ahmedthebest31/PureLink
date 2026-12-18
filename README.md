@@ -58,7 +58,7 @@ The Go implementation is not lost: it is preserved on the `legacy-go` branch and
 
 - **Convert to WhatsApp**: a phone number on the clipboard becomes a `wa.me` link
 - **Convert to Telegram**: a username becomes a `t.me` link
-- **Clipboard Commands**: copy `!wa`, `!tg`, `!b64e`, `!b64d` or `!uuid` followed by text and PureLink rewrites it in place (can be switched off)
+- **Clipboard Commands**: copy `!wa`, `!tg`, `!b64e`, `!b64d`, `!uuid` or one of the text transforms and PureLink rewrites it in place (see [Smart commands](#smart-commands))
 
 ### Background Daemon
 
@@ -211,6 +211,25 @@ Options, accepted before or after the subcommand:
 | `--json` | Machine-readable output (`{"output": ..., "kind": ...}`) |
 
 Exit codes: `0` success, `1` failure, `2` usage error.
+
+### Smart commands
+
+Type one of these on the clipboard, pass it to `purelink clean`, or run it with `purelink command`. They fire only at the start of the text. The tray's **Clipboard Commands** toggle (config key `enable_clipboard_commands`) turns them off for the clipboard and for `clean`; `purelink command` always runs, because asking for it is explicit.
+
+| Command | What it does |
+| --- | --- |
+| `!wa <number>` | build a WhatsApp link |
+| `!tg <username>` | build a Telegram link |
+| `!b64e <text>` | Base64 encode |
+| `!b64d <text>` | Base64 decode |
+| `!uuid` | generate a v4 UUID |
+| `!upper <text>` | UPPERCASE the text |
+| `!lower <text>` | lowercase the text |
+| `!capitalize <text>` | Capitalise Each Word |
+| `!reverse <text>` | reverse the text |
+| `!trim <text>` | collapse the spacing |
+
+`!whatsapp`, `!telegram`, `!base64encode` and `!base64decode` work as aliases for the first four.
 
 ### Configuration keys
 
