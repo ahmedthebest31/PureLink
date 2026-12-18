@@ -74,6 +74,10 @@ pub const PROJECT_URL: &str = "https://github.com/ahmedthebest31/PureLink";
 /// How many cleaned links are kept in the recent-history ring.
 pub const HISTORY_LIMIT: usize = 5;
 
+/// Path segments that exist only to carry tracking, such as Amazon's
+/// `/dp/<asin>/ref=sr_1_1` or the `/sspa/click` hop.
+const TRACKING_PATH_PREFIXES: [&str; 2] = ["ref=", "ref_="];
+
 /// Redirect wrappers: a host, the path it uses for wrapping, and the query
 /// parameter that carries the real address.
 const REDIRECT_WRAPPERS: [(&str, &str, &str); 5] = [
@@ -655,6 +659,11 @@ impl Engine {
             }
         }
 
+        if let Some(cleaned) = clean_path_segments(url.path()) {
+            url.set_path(&cleaned);
+            changed = true;
+        }
+
         if snapshot.youtube_shorts
             && host.contains("youtube.com")
             && url.path().contains("/shorts/")
@@ -1183,6 +1192,42 @@ fn unwrap_redirect(url: &Url) -> Option<String> {
         }
     }
     None
+}
+
+/// Drop tracking-only segments from a path.
+///
+/// Returns `None` when nothing was removed, so an ordinary path is never
+/// rewritten. `ref` on its own is a real segment on plenty of sites; only the
+/// `ref=` and `ref_=` forms, and the `/sspa/click` pair, are treated as
+/// tracking.
+fn clean_path_segments(path: &str) -> Option<String> {
+    let segments: Vec<&str> = path.split('/').collect();
+    let mut kept: Vec<&str> = Vec::new();
+    let mut removed = false;
+    let mut index = 0;
+    while index < segments.len() {
+        let segment = segments[index];
+        if TRACKING_PATH_PREFIXES
+            .iter()
+            .any(|prefix| segment.starts_with(prefix))
+        {
+            removed = true;
+            index += 1;
+            continue;
+        }
+        if segment == "sspa" && segments.get(index + 1) == Some(&"click") {
+            removed = true;
+            index += 2;
+            continue;
+        }
+        kept.push(segment);
+        index += 1;
+    }
+    if removed {
+        Some(kept.join("/"))
+    } else {
+        None
+    }
 }
 
 /// Whether a parameter name is on the tracking list, case-insensitively.
@@ -1893,6 +1938,24 @@ mod tests {
         assert!(accept_downloaded_rules(2, "not json at all").is_err());
         assert!(accept_downloaded_rules(2, r#"{"version": 3}"#).is_err());
         assert!(accept_downloaded_rules(2, r#"{"version": 3, "blocklist": []}"#).is_err());
+    }
+
+    #[test]
+    fn tracking_path_segments_are_dropped() {
+        let (_dir, engine) = test_engine();
+        assert_eq!(
+            engine.clean_text("https://www.amazon.com/dp/B08N5WRWNW/ref=sr_1_1?keywords=x"),
+            "https://www.amazon.com/dp/B08N5WRWNW?keywords=x"
+        );
+        assert_eq!(
+            engine.clean_text("https://www.amazon.com/gp/product/B08/ref_=abc"),
+            "https://www.amazon.com/gp/product/B08"
+        );
+        // A real segment that merely starts with the same letters is kept.
+        assert_eq!(
+            engine.clean_text("https://example.com/reference/page"),
+            "https://example.com/reference/page"
+        );
     }
 
     #[test]
