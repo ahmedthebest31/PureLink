@@ -1,138 +1,268 @@
 # PureLink 🚀
 
-[![Go Report Card](https://goreportcard.com/badge/github.com/ahmedthebest31/PureLink)](https://goreportcard.com/report/github.com/ahmedthebest31/PureLink)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
+[![Downloads](https://img.shields.io/github/downloads/ahmedthebest31/PureLink/total?style=flat-square&label=Downloads)](https://github.com/ahmedthebest31/PureLink/releases)
+[![GitHub stars](https://img.shields.io/github/stars/ahmedthebest31/PureLink?style=flat-square)](https://github.com/ahmedthebest31/PureLink/stargazers)
+[![License: GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-blue.svg)](LICENSE)
 ![GitHub release (latest SemVer)](https://img.shields.io/github/v/release/ahmedthebest31/PureLink?label=Version&color=blue)
 ![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-blue)
+![Rust](https://img.shields.io/badge/rust-2021%20edition-orange)
 
-The native privacy guard and clipboard manager for developers. Runs as a background daemon with a system tray interface on Windows, Linux, and macOS.
+The native privacy guard and clipboard cleaner for developers. A background daemon with a system tray interface on Windows, Linux and macOS, plus a library you can embed in your own tools.
+
+PureLink watches the clipboard, strips tracking parameters from links, rewrites cloud share links, fixes YouTube Shorts URLs, converts Windows paths for WSL, and answers small developer commands such as `!b64e` and `!uuid` in place.
+
+---
+
+## Why Rust
+
+PureLink started as a Go program with the logic wired into the desktop app. Every feature then had to be written twice: once here and once in the Kotlin Android app. The core lives in `src/lib.rs` as a Rust library now, and the desktop binary is one consumer of it.
+
+- one implementation of the cleaning rules, the smart commands and the link transformers, shared by the desktop app, the Android app and a future browser extension
+- the library builds as `rlib`, `cdylib` and `staticlib`, so it can be linked into Rust code, loaded as a shared library or called from C
+- it also compiles for `wasm32-unknown-unknown`, which is the path to a browser extension
+- the Linux binary talks to the tray over D-Bus, so it needs no GTK or appindicator packages
+
+The Go implementation is not lost: it is preserved on the `legacy-go` branch and in the `v3.0.0` tag.
 
 ---
 
 ## Features
 
-PureLink is a cross-platform desktop daemon that protects your privacy and accelerates your workflow by intercepting clipboard copies and processing them locally.
-
 ### Privacy Guard
 
-- Strips tracking parameters (`utm_*`, `fbclid`, `gclid`, `si`, `ref`, and 15+ more) from links copied to your clipboard
-- All processing is local and instant — no data leaves your machine
-- Ignore List (whitelist): specify domains like `localhost` or `127.0.0.1` to skip cleaning entirely, configurable via `purelink_config.json`
+- Strips tracking parameters (`utm_source`, `utm_medium`, `utm_campaign`, `utm_term`, `utm_content`, `fbclid`, `gclid`, `gclsrc`, `dclid`, `msclkid`, `mc_eid`, `_ga`, `yclid`, `si`, `ref`, `vero_conv`, `vero_id`, `wickedid`, `share_id`, `igshid`) from copied links
+- Everything is processed locally and instantly: no data leaves the machine
+- Ignore List: hosts such as `localhost` or `127.0.0.1` are returned completely untouched, configurable in `purelink_config.json`
 
 ### Developer Tools
 
-- **WSL Path Mode** — Persistently convert `C:\Projects` to `/mnt/c/Projects` on all copies, or use the one-shot "Convert Clipboard to WSL Path" action
-- **Base64 Encode / Decode** — Encode or decode Base64 strings directly in the clipboard
-- **Generate UUID** — Create a v4 UUID and copy it instantly
-- **URL Encode / Decode** — Percent-encode or decode clipboard content
-- **Format JSON** — Pretty-print arbitrary JSON from the clipboard
-- **Unix Timestamp** — Generate the current Unix epoch seconds
-- **Decode JWT Payload** — Extract and pretty-print the JSON payload from any JWT token
+- **WSL Path Mode**: convert `C:\Projects` to `/mnt/c/Projects` on every copy, or use the one-shot "Convert Clipboard to WSL Path" action
+- **Base64 Encode / Decode**
+- **Generate UUID**: a v4 UUID, copied instantly
+- **URL Encode / Decode**: percent-encoding that matches `url.QueryEscape` byte for byte
+- **Format JSON**: pretty-print clipboard JSON with sorted keys
+- **Unix Timestamp**
+- **Decode JWT Payload**
 
 ### Link Utilities
 
-- **Unshorten Links** — Resolve shortened URLs (bit.ly, t.co, tinyurl.com, and more) to their original destination
-- **Cloud Boost** — Convert Dropbox share links to direct `?dl=1` download links and Google Drive `view` links to direct `uc?export=download` links
-- **YouTube Shorts Fix** — Automatically convert `/shorts/` URLs to `/watch` with the video ID preserved
+- **Unshorten Links**: one redirect hop for `bit.ly`, `t.co`, `tinyurl.com` and friends, without downloading the target body
+- **Cloud Boost**: Dropbox share links become direct `?dl=1` downloads, Google Drive `view` links become `uc?export=download`
+- **YouTube Shorts Fix**: `/shorts/<id>` becomes `/watch?v=<id>`
 
 ### Social Tools
 
-- **Convert to WhatsApp** — Read a phone number from the clipboard and format it as a `wa.me` link (no browser opens)
-- **Convert to Telegram** — Read a Telegram username from the clipboard and format it as a `t.me` link
-- **Clipboard Commands** — Type `!wa`, `!tg`, `!b64e`, `!b64d`, or `!uuid` followed by text, copy it, and PureLink processes it automatically (can be toggled off)
+- **Convert to WhatsApp**: a phone number on the clipboard becomes a `wa.me` link
+- **Convert to Telegram**: a username becomes a `t.me` link
+- **Clipboard Commands**: copy `!wa`, `!tg`, `!b64e`, `!b64d` or `!uuid` followed by text and PureLink rewrites it in place (can be switched off)
 
 ### Background Daemon
 
-- **Clipboard Watcher** — Continuously monitors clipboard changes with a 1-second debounce to avoid redundant processing
-- **Auto-Update Filters** — Fetches the latest tracking-rule blocklist from GitHub every 7 days in the background
-- **Self-Update** — Checks GitHub releases on startup; prompts you when a newer version is available. Supports safe binary replacement (download .tmp, rename, spawn new process)
-- **Single-Instance Lock** — Prevents multiple instances via a flock file in the OS-standard config directory
-- **Startup Registration** — Auto-start on login (Windows Registry / XDG `.desktop` file on Linux / macOS)
-
-### Architecture
-
-- Thread-safe `App` struct with `sync.RWMutex` protecting `Config` and `ActiveBlocklist`
-- Configuration stored as JSON in `os.UserConfigDir()/PureLink/purelink_config.json`
-- Rules stored as JSON in `os.UserConfigDir()/PureLink/rules.json`
-- No global variables — all state is encapsulated in the `App` struct
-- Sentinel-error redirect resolver prevents body downloads during URL unshortening
+- **Clipboard Watcher**: polls every 500 ms with a 1 second debounce, so a link is cleaned once and not re-processed
+- **Recent History**: the last 5 cleaned links, one click away from the clipboard again
+- **Auto-Update Filters**: refreshes the tracking-rule blocklist from GitHub every 7 days in the background
+- **Self-Update**: checks GitHub releases on startup, then downloads, swaps the binary and restarts
+- **Single-Instance Lock**: a lock file in the config directory keeps one copy running
+- **Startup Registration**: Windows `Run` key, XDG autostart entry on Linux and macOS
 
 ---
 
-## System Tray Menu Structure
+## Architecture
 
-The tray menu is organized into screen-reader-friendly submenus:
+One library, one binary, four files:
 
-1. **Recent History** — Last 5 cleaned links, clickable to re-copy
-2. **Social Tools** — Convert to WhatsApp, Convert to Telegram
-3. **Updates and Rules** — Update Filters Now, Check for App Updates, View Release Notes
-4. **Advanced Settings** — YouTube Shorts Fix, Cloud Boost, Clipboard Commands, Clear Data and History
-5. **Developer Tools** — WSL Path Mode, Convert Clipboard to WSL Path, Base64 Encode, Base64 Decode, Generate UUID, URL Encode, URL Decode, Format JSON, Unix Timestamp, Decode JWT Payload
-6. **Main Controls** — Pause/Resume Protection, Play Sound, Unshorten Links, Run on Startup
-7. **Open Config File** — Opens `purelink_config.json` in your default editor
-8. **Quit** — Exit PureLink
+| Path | Responsibility |
+| --- | --- |
+| `src/lib.rs` | The engine: `Config`, the `Engine` struct, URL cleaning rules, smart commands, link transformers, developer tools, the rules updater, the release checker. Unit tests live in the same file. |
+| `src/cli.rs` | Argument parsing, one-shot and piped modes, the daemon loop, clipboard monitoring, dialogs, beeps, autostart, single-instance lock |
+| `src/tray.rs` | Tray icon, menu model, platform event pump |
+| `src/main.rs` | Entry point: hands the arguments to the CLI layer |
+| `build.rs` | Windows only: embeds `icon.ico` and the version resource into the `.exe` |
+
+`Cargo.toml` declares three kinds of build target:
+
+- `[lib]` with `crate-type = ["rlib", "cdylib", "staticlib"]`, so the engine can be linked into Rust code, loaded as a shared library, or linked from C
+- `[[bin]]` named `purelink`, the desktop application
+- `wasm32-unknown-unknown` for the library: desktop-only crates (tray, clipboard, HTTP client, file locking) sit behind `[target.'cfg(not(target_arch = "wasm32"))'.dependencies]` and `#[cfg(not(target_arch = "wasm32"))]`, so the engine also compiles for the browser
+
+```sh
+cargo check --lib --target wasm32-unknown-unknown
+```
+
+On wasm the network helpers (`update_rules`, `check_for_updates`, `download_and_install`) are present but return `Error::Unsupported`; every cleaning rule, command and tool works unchanged.
+
+State lives in one `Engine` behind an `RwLock`: the tray, the clipboard watcher and the command line all share a single configuration. Settings are JSON in the OS config directory:
+
+- Windows: `%APPDATA%\PureLink`
+- macOS: `~/Library/Application Support/PureLink`
+- Linux: `$XDG_CONFIG_HOME/PureLink` or `~/.config/PureLink`
+
+| File | Contents |
+| --- | --- |
+| `purelink_config.json` | Settings, counter, recent history, ignore list |
+| `rules.json` | Tracking-parameter blocklist |
+| `purelink.lock` | Single-instance lock |
+
+The release profile is tuned for size: `opt-level = "z"`, `lto = true`, `codegen-units = 1`, `strip = true`, `panic = "abort"`. The Linux binary is about 4.8 MB.
+
+---
+
+## System Tray Menu
+
+1. **Status: Active**: flips to "Status: Paused" while protection is paused
+2. **Recent History**: the last 5 cleaned links, click to re-copy
+3. **Social Tools**: Convert to WhatsApp, Convert to Telegram
+4. **Updates & Rules**: Update Filters Now, Check for App Updates, View Release Notes
+5. **Advanced Settings**: YouTube Shorts Fix, Cloud Boost, Clipboard Commands, Clear Data & History
+6. **Developer Tools**: WSL Path Mode, Convert Clipboard to WSL Path, Base64 Encode, Base64 Decode, Generate UUID, URL Encode, URL Decode, Format JSON, Unix Timestamp, Decode JWT Payload
+7. **Main Controls**: Pause/Resume Protection, Play Sound, Unshorten Links, Run on Startup
+8. **Open Config File** and **Quit**
 
 ---
 
 ## Installation
 
-### Option 1: Go Install (Universal)
+### From source
 
-If you have Go installed:
-
-```bash
-go install github.com/ahmedthebest31/PureLink@latest
+```sh
+cargo build --release      # target/release/purelink
+cargo install --path .     # or install it on your PATH
 ```
 
-### Option 2: Download Binaries (Recommended)
+### Pre-built binaries
 
-Pre-compiled binaries for Windows, Linux, and macOS are on the Releases page:
+Every release ships one binary per platform plus a `.sha256` checksum:
 
-1. Go to the [PureLink Releases page](https://github.com/ahmedthebest31/PureLink/releases)
-2. Download the binary for your OS and architecture
-3. Make it executable (Linux/macOS: `chmod +x PureLink`) and run it
+| Platform | Asset |
+| --- | --- |
+| Windows x86_64 | `PureLink-<version>-x86_64-pc-windows-msvc.exe` |
+| Linux x86_64 | `PureLink-<version>-x86_64-unknown-linux-gnu` |
+| macOS Intel | `PureLink-<version>-x86_64-apple-darwin` |
+| macOS Apple Silicon | `PureLink-<version>-aarch64-apple-darwin` |
+
+Download from the [releases page](https://github.com/ahmedthebest31/PureLink/releases), verify the checksum, make it executable on Linux/macOS (`chmod +x`) and run it.
+
+macOS refuses unsigned binaries on the first launch. Right-click the file and choose **Open**, or clear the flag with `xattr -d com.apple.quarantine ./purelink`.
+
+Linux needs no GTK or appindicator packages: the tray talks to the StatusNotifierItem D-Bus interface directly.
+
+### Windows Package Manager
+
+```sh
+winget install AhmedSamy.PureLink
+```
 
 ---
 
 ## Usage
 
-Launch PureLink and it appears as an icon in your system tray. Right-click to access the full menu.
+### Tray daemon
 
-Copy any URL to your clipboard. PureLink automatically:
+```sh
+purelink            # no arguments: start the tray daemon
+purelink tray       # the same, spelled out
+```
 
-- Strips tracking parameters
-- Unshortens links (if enabled)
-- Converts Dropbox/Drive links to direct downloads (if enabled)
-- Converts YouTube Shorts to watch URLs (if enabled)
-- Converts Windows paths to WSL format (if WSL Mode is on)
+Copy any URL and PureLink strips tracking parameters, unshortens (if enabled), converts Dropbox/Drive links to direct downloads (if enabled), rewrites YouTube Shorts (if enabled), and maps Windows paths to WSL format (if WSL Mode is on). Each rewrite plays the notification beep and lands at the top of Recent History.
+
+### Command line
+
+```sh
+purelink clean "https://example.com/?utm_source=news&id=7"
+cat links.txt | purelink clean
+purelink clean --clipboard --copy          # clean the clipboard in place
+purelink command "!wa +20 109 824 5058"
+purelink wa "+1 (555) 010-9999"
+purelink tg @ahmed
+purelink b64e "hello world"
+purelink b64d "aGVsbG8gd29ybGQ="
+purelink urlencode "a b~c"
+purelink urldecode "a+b%2Ac"
+echo '{"b":1,"a":2}' | purelink json
+purelink timestamp
+purelink jwt "header.payload.signature"
+purelink wsl 'C:\Projects\app'
+purelink config show
+purelink config get unshorten
+purelink config set unshorten true
+purelink config reset
+purelink config path
+purelink rules show
+purelink rules update
+purelink rules path
+purelink update check
+purelink update install
+purelink version
+purelink help
+```
+
+Options, accepted before or after the subcommand:
+
+| Option | Meaning |
+| --- | --- |
+| `--config-dir <DIR>` | Use a different config directory |
+| `--clipboard` | Read the input from the clipboard instead of arguments or stdin |
+| `--copy` | Copy the result back to the clipboard |
+| `--json` | Machine-readable output (`{"output": ..., "kind": ...}`) |
+
+Exit codes: `0` success, `1` failure, `2` usage error.
+
+### Configuration keys
+
+`purelink config get` and `purelink config set` work on: `unshorten`, `wsl_mode`, `cloud_boost`, `youtube_shorts`, `sound`, `enable_clipboard_commands`, `skipped_version`, `ignore_list` (comma separated), plus the read-only `total_cleaned` and `history`.
+
+Booleans accept `true`/`1`/`yes`/`on`; anything else means off.
 
 ### Ignore List
 
-Open the config file from the tray menu and add domains to the `ignore_list` array:
+Open the config file from the tray menu (or run `purelink config path`) and add hosts to `ignore_list`:
 
 ```json
 "ignore_list": ["localhost", "127.0.0.1", "internal.company.dev"]
 ```
 
-Links whose host contains any ignored domain are returned completely untouched.
+Links whose host contains any ignored entry are returned completely untouched.
 
 ---
 
-## Ecosystem
+## Updates
 
-### Mobile Companion
+**Rules.** The blocklist is refreshed from `rules.json` on `main` every 7 days, or immediately from "Update Filters Now" / `purelink rules update`. An empty or malformed payload is rejected and the current rules stay in place.
 
-For on-the-go privacy protection, check out the Android version:
-
-[![PureLink Android](https://img.shields.io/badge/PureLink-Android-green)](https://github.com/ahmedthebest31/PureLink-Android)
-[PureLink-Android](https://github.com/ahmedthebest31/PureLink-Android)
+**Application.** On startup PureLink asks GitHub for the latest release. When a newer tag exists it offers to update, remembers a release you decline in `skipped_version`, downloads the matching asset to `<exe>.new.tmp`, marks it executable, moves the running binary to `<exe>.old`, puts the new one in place and restarts. Leftover `.old` files are deleted on the next start. `purelink update check` and `purelink update install` do the same from the command line, without restarting your shell.
 
 ---
+
+## Development
+
+```sh
+cargo fmt --all --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+cargo check --lib --target wasm32-unknown-unknown
+cargo build --release
+```
+
+Continuous integration runs the formatting, lint, test and wasm32 checks first, then builds release binaries for `x86_64-pc-windows-msvc`, `x86_64-unknown-linux-gnu`, `x86_64-apple-darwin` and `aarch64-apple-darwin`, writes a `.sha256` next to each one, uploads them as workflow artifacts on manual runs, and attaches them to the GitHub Release on tags and published releases.
+
+---
+
+## Android app
+
+PureLink for Android does the same cleaning on the phone, with a share target, a Quick Settings tile, an in-place text action and full TalkBack support.
+
+- [Google Play](https://play.google.com/store/apps/details?id=com.ahmedsamy.purelink)
+- [IzzyOnDroid](https://apt.izzysoft.de/fdroid/index/apk/com.ahmedsamy.purelink)
+- Source: [PureLink-Android](https://github.com/ahmedthebest31/PureLink-Android)
+
+The app still runs its original Kotlin code. The Rust core in this repository is what it gets wired into next.
+
+---
+
+If PureLink saves you a click, a star helps other people find it. You can also support the project with the **Sponsor** button on this page.
 
 ## License
 
-MIT License
+Released under the GNU General Public License v3.0. The full text is in [LICENSE](LICENSE).
 
-## Contributing
-
-Contributions are welcome! This project uses syscall for Windows native features. Build tags (`//go:build windows` / `//go:build !windows`) keep platform-specific code isolated. Run `go build ./...` and `go vet ./...` before submitting.
+Copyright (c) 2025 Ahmed Samy El-khouly

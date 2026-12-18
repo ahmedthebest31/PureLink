@@ -1,0 +1,2078 @@
+//! # PureLink core engine
+//!
+//! PureLink is a privacy guard and clipboard cleaner: it strips tracking
+//! parameters from links, unshortens redirects, rewrites cloud share links and
+//! YouTube Shorts URLs, converts Windows paths to WSL paths, and answers smart
+//! clipboard commands such as `!wa`, `!tg`, `!b64e`, `!b64d` and `!uuid`.
+//!
+//! This crate holds all of that logic behind a single stateful [`Engine`]:
+//!
+//! ```no_run
+//! use purelink::Engine;
+//!
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! let engine = Engine::new()?;
+//! engine.load()?;
+//! let cleaned = engine.clean_text("https://example.com/?utm_source=news");
+//! assert_eq!(cleaned, "https://example.com");
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! The engine owns no user interface. The tray, the clipboard watcher and the
+//! command line all live in the `purelink` binary, which drives this crate.
+//!
+//! ## Behaviour contract
+//!
+//! Every rule in this file mirrors the original Go implementation of PureLink
+//! (v3.0.0) one for one: the same tracking parameters, the same ignore list
+//! check, the same short-link heuristics, the same smart-command grammar, the
+//! same config layout and the same rules-update endpoint. Where a Rust type had
+//! to diverge (Go returns raw bytes, Rust returns `String`), the difference is
+//! documented on the function.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use base64::engine::general_purpose::{STANDARD as BASE64_STANDARD, URL_SAFE_NO_PAD};
+use base64::Engine as _;
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use serde_json::Value as JsonValue;
+use url::Url;
+
+/// Application name, used for the tray title, autostart entries and dialogs.
+pub const APP_NAME: &str = "PureLink";
+/// Version reported to the update checker and the CLI.
+///
+/// It comes from `Cargo.toml`, so a release bump is the only thing that has to
+/// change. A hardcoded string here would make every new build offer itself an
+/// update forever.
+pub const APP_VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
+/// Directory created inside the OS config directory.
+pub const CONFIG_DIR_NAME: &str = "PureLink";
+/// File name of the user configuration.
+pub const CONFIG_FILE_NAME: &str = "purelink_config.json";
+/// File name of the downloaded tracking-rule blocklist.
+pub const RULES_FILE_NAME: &str = "rules.json";
+/// File name of the single-instance lock.
+pub const LOCK_FILE_NAME: &str = "purelink.lock";
+/// Remote blocklist refreshed by the background updater.
+pub const UPDATE_URL: &str =
+    "https://raw.githubusercontent.com/ahmedthebest31/PureLink/main/rules.json";
+/// GitHub API endpoint used by the self-updater.
+pub const GITHUB_RELEASE_URL: &str =
+    "https://api.github.com/repos/ahmedthebest31/PureLink/releases/latest";
+/// Human-facing release page.
+pub const RELEASE_NOTES_URL: &str = "https://github.com/ahmedthebest31/PureLink/releases/latest";
+/// Project page opened from the tray.
+pub const PROJECT_URL: &str = "https://github.com/ahmedthebest31/PureLink";
+/// How many cleaned links are kept in the recent-history ring.
+pub const HISTORY_LIMIT: usize = 5;
+
+/// Domains that are treated as shorteners even when the URL is long.
+const SHORTENERS: [&str; 10] = [
+    "bit.ly",
+    "goo.gl",
+    "t.co",
+    "tinyurl.com",
+    "is.gd",
+    "buff.ly",
+    "amzn.to",
+    "lnkd.in",
+    "rebrand.ly",
+    "shrtco.de",
+];
+
+/// Blocklist used on a fresh install, before the first rules download.
+///
+/// This is the exact list the Go build shipped in code. The bundled
+/// `rules.json` in the repository carries one extra entry (`igsh`) because that
+/// file is only the *remote* payload served by the updater, never read from
+/// disk at startup. Keeping the two apart preserves the original behaviour.
+pub const DEFAULT_BLOCKLIST: [&str; 20] = [
+    "utm_source",
+    "utm_medium",
+    "utm_campaign",
+    "utm_term",
+    "utm_content",
+    "fbclid",
+    "si",
+    "ref",
+    "gclid",
+    "gclsrc",
+    "dclid",
+    "msclkid",
+    "mc_eid",
+    "_ga",
+    "yclid",
+    "vero_conv",
+    "vero_id",
+    "wickedid",
+    "share_id",
+    "igshid",
+];
+
+/// Every failure the engine can report.
+#[derive(Debug)]
+pub enum Error {
+    /// Filesystem failure while reading or writing config, rules or a binary.
+    Io(std::io::Error),
+    /// Malformed JSON in the config, rules file or an update payload.
+    Json(serde_json::Error),
+    /// Transport-level HTTP failure (DNS, TLS, timeout, connection reset).
+    Http(String),
+    /// The update endpoint answered with something unusable.
+    Update(String),
+    /// A developer tool rejected its input.
+    Tool(String),
+    /// Configuration directory could not be resolved or created.
+    Config(String),
+    /// The capability is not available on this target (HTTP on wasm32, for example).
+    Unsupported,
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(e) => write!(f, "i/o error: {e}"),
+            Self::Json(e) => write!(f, "invalid json: {e}"),
+            Self::Http(e) => write!(f, "network error: {e}"),
+            Self::Update(e) => write!(f, "{e}"),
+            Self::Tool(e) => write!(f, "{e}"),
+            Self::Config(e) => write!(f, "{e}"),
+            Self::Unsupported => f.write_str("this operation is not available on this target"),
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(e) => Some(e),
+            Self::Json(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+impl From<std::io::Error> for Error {
+    fn from(value: std::io::Error) -> Self {
+        Self::Io(value)
+    }
+}
+
+impl From<serde_json::Error> for Error {
+    fn from(value: serde_json::Error) -> Self {
+        Self::Json(value)
+    }
+}
+
+/// Result alias used across the crate.
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// Persistent user settings, stored as `purelink_config.json`.
+///
+/// The field order matches the Go struct so existing config files round-trip
+/// byte for byte.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Config {
+    /// Expand short links before cleaning them.
+    pub unshorten: bool,
+    /// Convert `C:\...` paths to `/mnt/c/...` on every clipboard event.
+    pub wsl_mode: bool,
+    /// Rewrite Dropbox and Google Drive links to direct downloads.
+    pub cloud_boost: bool,
+    /// Rewrite `youtube.com/shorts/<id>` to `youtube.com/watch?v=<id>`.
+    pub youtube_shorts: bool,
+    /// Play the notification beep after a change.
+    pub sound: bool,
+    /// Lifetime counter of cleaned items.
+    pub total_cleaned: u64,
+    /// Last [`HISTORY_LIMIT`] cleaned links, newest first.
+    pub history: Vec<String>,
+    /// Host fragments that must never be touched.
+    pub ignore_list: Vec<String>,
+    /// Release the user dismissed, so it is not offered again.
+    pub skipped_version: String,
+    /// Allow `!wa`, `!tg`, `!b64e`, `!b64d` and `!uuid` clipboard commands.
+    pub enable_clipboard_commands: bool,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            unshorten: false,
+            wsl_mode: false,
+            cloud_boost: true,
+            youtube_shorts: true,
+            sound: true,
+            total_cleaned: 0,
+            history: Vec::new(),
+            ignore_list: default_ignore_list(),
+            skipped_version: String::new(),
+            enable_clipboard_commands: true,
+        }
+    }
+}
+
+/// Overlay applied on top of [`Config::default`] when a config file is read.
+///
+/// The Go loader decoded JSON into an already-populated struct, so keys missing
+/// from the file kept their defaults instead of falling back to zero values.
+/// `Option` fields reproduce that exactly: `None` means "key absent", and a
+/// present `null` is treated the same way, which is what Go did for `history`
+/// and `ignore_list`.
+#[derive(Debug, Default, Deserialize)]
+struct ConfigPatch {
+    unshorten: Option<bool>,
+    wsl_mode: Option<bool>,
+    cloud_boost: Option<bool>,
+    youtube_shorts: Option<bool>,
+    sound: Option<bool>,
+    total_cleaned: Option<u64>,
+    history: Option<Vec<String>>,
+    ignore_list: Option<Vec<String>>,
+    skipped_version: Option<String>,
+    enable_clipboard_commands: Option<bool>,
+}
+
+impl Config {
+    fn apply(&mut self, patch: ConfigPatch) {
+        if let Some(v) = patch.unshorten {
+            self.unshorten = v;
+        }
+        if let Some(v) = patch.wsl_mode {
+            self.wsl_mode = v;
+        }
+        if let Some(v) = patch.cloud_boost {
+            self.cloud_boost = v;
+        }
+        if let Some(v) = patch.youtube_shorts {
+            self.youtube_shorts = v;
+        }
+        if let Some(v) = patch.sound {
+            self.sound = v;
+        }
+        if let Some(v) = patch.total_cleaned {
+            self.total_cleaned = v;
+        }
+        if let Some(v) = patch.history {
+            self.history = v;
+        }
+        if let Some(v) = patch.ignore_list {
+            self.ignore_list = v;
+        }
+        if let Some(v) = patch.skipped_version {
+            self.skipped_version = v;
+        }
+        if let Some(v) = patch.enable_clipboard_commands {
+            self.enable_clipboard_commands = v;
+        }
+    }
+}
+
+/// Shape of `rules.json`: the tracking parameters that get stripped.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuleConfig {
+    /// Query-parameter names removed from every cleaned URL.
+    #[serde(default)]
+    pub blocklist: Vec<String>,
+}
+
+/// What kind of rule produced a [`CleanResult`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CleanKind {
+    /// The input was empty or whitespace only; it is returned untouched.
+    Empty,
+    /// A `!command` handled the input.
+    SmartCommand,
+    /// A Windows path was normalised (and optionally mapped to WSL).
+    WindowsPath,
+    /// A URL was cleaned.
+    Url,
+    /// Input was not a URL, path or command, so it was returned untouched.
+    Unchanged,
+}
+
+/// Structured outcome of [`Engine::process`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CleanResult {
+    /// Text that should replace the clipboard content.
+    pub text: String,
+    /// Which rule handled the input.
+    pub kind: CleanKind,
+}
+
+impl CleanResult {
+    /// Whether the text actually differs from the input it was built from.
+    pub fn changed(&self, original: &str) -> bool {
+        self.text != original
+    }
+}
+
+/// The default tracking-parameter blocklist.
+pub fn default_blocklist() -> Vec<String> {
+    DEFAULT_BLOCKLIST
+        .iter()
+        .map(|item| (*item).to_string())
+        .collect()
+}
+
+/// The default ignore list (local addresses that are never rewritten).
+pub fn default_ignore_list() -> Vec<String> {
+    vec!["localhost".to_string(), "127.0.0.1".to_string()]
+}
+
+/// Resolve the OS config directory the same way Go's `os.UserConfigDir` does.
+pub fn user_config_dir() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var_os("APPDATA").map(PathBuf::from)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::env::var_os("HOME").map(|home| {
+            PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+        })
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .filter(|dir| dir.is_absolute())
+            .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
+    }
+}
+
+/// Mutable state guarded by one reader-writer lock, mirroring the Go `App` mutex.
+struct State {
+    config: Config,
+    blocklist: Vec<String>,
+}
+
+/// Immutable snapshot of everything [`Engine::process`] needs from the state.
+struct Snapshot {
+    enable_clipboard_commands: bool,
+    wsl_mode: bool,
+    unshorten: bool,
+    cloud_boost: bool,
+    youtube_shorts: bool,
+    ignore_list: Vec<String>,
+    blocklist: Vec<String>,
+}
+
+/// The PureLink engine: settings, tracking rules and every cleaning rule.
+///
+/// One engine owns one config directory. It is cheap to share across threads
+/// (`Engine` is `Send + Sync`) because all mutable state sits behind an
+/// `RwLock`; concurrent readers never block each other.
+pub struct Engine {
+    state: RwLock<State>,
+    config_path: PathBuf,
+    rules_path: PathBuf,
+}
+
+impl Engine {
+    /// Create an engine in the OS config directory (`<config>/PureLink`).
+    ///
+    /// The directory is created if missing. Settings and rules are *not* read
+    /// here; call [`Engine::load`] for that, exactly like the Go constructor.
+    pub fn new() -> Result<Self> {
+        let base = user_config_dir()
+            .ok_or_else(|| Error::Config("cannot resolve user config directory".to_string()))?;
+        Self::with_dir(base.join(CONFIG_DIR_NAME))
+    }
+
+    /// Create an engine rooted at an explicit directory (used by tests and by
+    /// `--config-dir`).
+    pub fn with_dir(dir: impl Into<PathBuf>) -> Result<Self> {
+        let dir = dir.into();
+        fs::create_dir_all(&dir).map_err(|err| {
+            Error::Config(format!(
+                "cannot create config directory {}: {err}",
+                dir.display()
+            ))
+        })?;
+        Ok(Self {
+            state: RwLock::new(State {
+                config: Config::default(),
+                blocklist: default_blocklist(),
+            }),
+            config_path: dir.join(CONFIG_FILE_NAME),
+            rules_path: dir.join(RULES_FILE_NAME),
+        })
+    }
+
+    /// Path of `purelink_config.json`.
+    pub fn config_path(&self) -> &Path {
+        &self.config_path
+    }
+
+    /// Path of `rules.json`.
+    pub fn rules_path(&self) -> &Path {
+        &self.rules_path
+    }
+
+    /// Snapshot of the current settings.
+    pub fn config(&self) -> Config {
+        self.read_state().config.clone()
+    }
+
+    /// Snapshot of the active blocklist.
+    pub fn rules(&self) -> Vec<String> {
+        self.read_state().blocklist.clone()
+    }
+
+    /// Read config and rules from disk.
+    ///
+    /// A missing config file is not an error (defaults are kept); an unreadable
+    /// or malformed one is, and rules are then left untouched, matching the Go
+    /// loader's early return.
+    pub fn load(&self) -> Result<()> {
+        self.load_config()
+            .map_err(|err| Error::Config(format!("config load: {err}")))?;
+        self.load_rules()
+            .map_err(|err| Error::Config(format!("rules load: {err}")))
+    }
+
+    /// Persist the current settings to `purelink_config.json`.
+    pub fn save(&self) -> Result<()> {
+        let state = self.write_state();
+        write_json_file(&self.config_path, &state.config)
+    }
+
+    /// Mutate the settings through `f`, persist them, and return the new
+    /// snapshot. Used by every tray toggle.
+    pub fn mutate_config<F>(&self, f: F) -> Result<Config>
+    where
+        F: FnOnce(&mut Config),
+    {
+        let mut state = self.write_state();
+        f(&mut state.config);
+        write_json_file(&self.config_path, &state.config)?;
+        Ok(state.config.clone())
+    }
+
+    /// Replace the active blocklist and persist it to `rules.json`.
+    pub fn set_rules(&self, blocklist: Vec<String>) -> Result<()> {
+        let mut state = self.write_state();
+        state.blocklist = blocklist;
+        let config = RuleConfig {
+            blocklist: state.blocklist.clone(),
+        };
+        write_json_file(&self.rules_path, &config)
+    }
+
+    /// Clean `input` and report which rule matched.
+    ///
+    /// Order of evaluation, identical to the Go `CleanText`:
+    /// 1. empty input is returned untouched;
+    /// 2. `!command` (when clipboard commands are enabled);
+    /// 3. Windows path (optionally mapped to WSL);
+    /// 4. anything that does not start with `http` is returned untouched;
+    /// 5. URL cleaning: unshorten, ignore list, tracking parameters, YouTube
+    ///    Shorts, cloud boost.
+    pub fn process(&self, input: &str) -> CleanResult {
+        let trimmed = input.trim();
+        if trimmed.is_empty() {
+            return CleanResult {
+                text: input.to_string(),
+                kind: CleanKind::Empty,
+            };
+        }
+
+        let snapshot = self.snapshot();
+
+        if snapshot.enable_clipboard_commands && trimmed.starts_with('!') {
+            if let Some(result) = self.handle_command(trimmed) {
+                return CleanResult {
+                    text: result,
+                    kind: CleanKind::SmartCommand,
+                };
+            }
+        }
+
+        if is_windows_path(trimmed) {
+            return CleanResult {
+                text: process_path(trimmed, snapshot.wsl_mode),
+                kind: CleanKind::WindowsPath,
+            };
+        }
+
+        if !trimmed.starts_with("http") {
+            return CleanResult {
+                text: input.to_string(),
+                kind: CleanKind::Unchanged,
+            };
+        }
+
+        let mut final_url = trimmed.to_string();
+        if snapshot.unshorten && is_short_link(trimmed) {
+            if let Some(resolved) = resolve_url(trimmed) {
+                if resolved != trimmed {
+                    final_url = resolved;
+                }
+            }
+        }
+
+        let mut url = match Url::parse(&final_url) {
+            Ok(url) => url,
+            Err(_) => {
+                return CleanResult {
+                    text: final_url,
+                    kind: CleanKind::Url,
+                }
+            }
+        };
+
+        let host = host_with_port(&url);
+        for ignored in &snapshot.ignore_list {
+            if !ignored.is_empty() && host.contains(ignored.as_str()) {
+                return CleanResult {
+                    text: input.to_string(),
+                    kind: CleanKind::Url,
+                };
+            }
+        }
+
+        let mut pairs = query_pairs(&url);
+        pairs.retain(|(key, _)| !snapshot.blocklist.iter().any(|blocked| blocked == key));
+
+        if snapshot.youtube_shorts
+            && host.contains("youtube.com")
+            && url.path().contains("/shorts/")
+        {
+            let video_id = url
+                .path()
+                .strip_prefix("/shorts/")
+                .unwrap_or_else(|| url.path())
+                .to_string();
+            url.set_path("/watch");
+            set_query_pair(&mut pairs, "v", &video_id);
+        }
+
+        if snapshot.cloud_boost {
+            if host.contains("dropbox.com") {
+                set_query_pair(&mut pairs, "dl", "1");
+            } else if host.contains("drive.google.com") && url.path().contains("/view") {
+                let path = url.path().to_string();
+                let parts: Vec<&str> = path.split('/').collect();
+                for (index, part) in parts.iter().enumerate() {
+                    if *part == "d" {
+                        if let Some(id) = parts.get(index + 1) {
+                            url.set_path("/uc");
+                            set_query_pair(&mut pairs, "export", "download");
+                            set_query_pair(&mut pairs, "id", id);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        let encoded = encode_query(&pairs);
+        url.set_query(if encoded.is_empty() {
+            None
+        } else {
+            Some(&encoded)
+        });
+
+        let mut result = url.to_string();
+        if has_empty_path(&final_url) {
+            strip_empty_path_slash(&mut result);
+        }
+
+        if result != input {
+            self.record_cleaned(&result);
+        }
+
+        CleanResult {
+            text: result,
+            kind: CleanKind::Url,
+        }
+    }
+
+    /// Clean `input` and return only the resulting text.
+    ///
+    /// Kept as the drop-in equivalent of the Go `CleanText` method.
+    pub fn clean_text(&self, input: &str) -> String {
+        self.process(input).text
+    }
+
+    /// Run the smart-command dispatcher.
+    ///
+    /// Returns `None` when the text is not a command or when the command's
+    /// arguments were rejected, so the caller falls through to normal cleaning.
+    pub fn handle_command(&self, input: &str) -> Option<String> {
+        let parts: Vec<&str> = input.split_whitespace().collect();
+        let command = parts.first()?.to_lowercase();
+        match command.as_str() {
+            "!wa" | "!whatsapp" => {
+                if parts.len() < 2 {
+                    return None;
+                }
+                let number: String = parts[1..].concat();
+                whatsapp_link(&number).ok()
+            }
+            "!tg" | "!telegram" => {
+                if parts.len() < 2 {
+                    return None;
+                }
+                telegram_link(parts[1]).ok()
+            }
+            "!b64e" | "!base64encode" => {
+                if parts.len() < 2 {
+                    return None;
+                }
+                Some(encode_base64(&parts[1..].join(" ")))
+            }
+            "!b64d" | "!base64decode" => {
+                if parts.len() < 2 {
+                    return None;
+                }
+                decode_base64(&parts[1..].concat()).ok()
+            }
+            "!uuid" => Some(generate_uuid()),
+            _ => None,
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    /// Download the remote blocklist and store it as `rules.json`.
+    pub fn update_rules(&self, timeout: Duration) -> Result<()> {
+        let response = http_request(Method::Get, UPDATE_URL, timeout, 10)?;
+        if response.status != 200 {
+            return Err(Error::Update(format!(
+                "server returned status: {}",
+                response.status
+            )));
+        }
+        let new_rules: RuleConfig = serde_json::from_str(&response.body)
+            .map_err(|err| Error::Update(format!("invalid rule format: {err}")))?;
+        if new_rules.blocklist.is_empty() {
+            return Err(Error::Update("downloaded rules are empty".to_string()));
+        }
+        self.set_rules(new_rules.blocklist)
+            .map_err(|err| Error::Update(format!("failed to persist rules: {err}")))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    /// Ask GitHub for the latest release.
+    ///
+    /// The engine only reports what it found; showing dialogs is the caller's
+    /// job. `force` mirrors the Go flag: when false, a release the user already
+    /// skipped comes back as [`UpdateCheck::Skipped`].
+    pub fn check_for_updates(&self, force: bool) -> Result<UpdateCheck> {
+        let response = http_request(Method::Get, GITHUB_RELEASE_URL, Duration::from_secs(15), 10)?;
+        if response.status != 200 {
+            return Err(Error::Update(format!(
+                "update server returned status {}",
+                response.status
+            )));
+        }
+        let release: GithubRelease = serde_json::from_str(&response.body)
+            .map_err(|err| Error::Update(format!("failed to parse update response: {err}")))?;
+        if release.tag_name.is_empty() {
+            return Err(Error::Update("no version information found".to_string()));
+        }
+        if !force {
+            let skipped = self.read_state().config.skipped_version.clone();
+            if release.tag_name == skipped {
+                return Ok(UpdateCheck::Skipped {
+                    latest: release.tag_name,
+                });
+            }
+        }
+        if !is_newer_version(APP_VERSION, &release.tag_name) {
+            return Ok(UpdateCheck::UpToDate {
+                current: APP_VERSION.to_string(),
+            });
+        }
+        Ok(UpdateCheck::Available {
+            current: APP_VERSION.to_string(),
+            latest: release.tag_name,
+            asset: asset_for_platform(&release.assets),
+        })
+    }
+
+    /// Remember a release the user declined, so it is not offered again.
+    pub fn skip_version(&self, version: &str) -> Result<()> {
+        self.mutate_config(|config| config.skipped_version = version.to_string())?;
+        Ok(())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    /// Download `download_url` over the running executable and swap it in.
+    ///
+    /// The previous binary is moved aside to `<exe>.old` (deleted on next
+    /// start), so a failed swap can be rolled back. Returns the path of the new
+    /// executable; the caller restarts the process.
+    pub fn download_and_install(&self, download_url: &str) -> Result<PathBuf> {
+        let exe = std::env::current_exe()
+            .map_err(|err| Error::Update(format!("cannot determine executable path: {err}")))?;
+        let tmp_path = append_suffix(&exe, ".new.tmp");
+        let old_path = append_suffix(&exe, ".old");
+
+        let response = http_request(Method::Get, download_url, Duration::from_secs(600), 10)?;
+        if response.status != 200 {
+            return Err(Error::Update(format!(
+                "download failed with status {}",
+                response.status
+            )));
+        }
+        fs::write(&tmp_path, response.body.as_bytes()).map_err(|err| {
+            if err.kind() == std::io::ErrorKind::PermissionDenied {
+                Error::Update(format!(
+                    "the folder holding purelink is not writable ({}), so it cannot update itself. Download the new build from {RELEASE_NOTES_URL}",
+                    tmp_path.display()
+                ))
+            } else {
+                Error::Update(format!("cannot write downloaded binary: {err}"))
+            }
+        })?;
+        set_executable(&tmp_path)?;
+
+        if let Err(err) = fs::rename(&exe, &old_path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(Error::Update(format!(
+                "cannot rename current executable: {err}"
+            )));
+        }
+        if let Err(err) = fs::rename(&tmp_path, &exe) {
+            let _ = fs::rename(&old_path, &exe);
+            return Err(Error::Update(format!("cannot place new executable: {err}")));
+        }
+        Ok(exe)
+    }
+
+    /// Not available on wasm32: the browser target has no HTTP client.
+    #[cfg(target_arch = "wasm32")]
+    pub fn update_rules(&self, _timeout: Duration) -> Result<()> {
+        Err(Error::Unsupported)
+    }
+
+    /// Not available on wasm32: the browser target has no HTTP client.
+    #[cfg(target_arch = "wasm32")]
+    pub fn check_for_updates(&self, _force: bool) -> Result<UpdateCheck> {
+        Err(Error::Unsupported)
+    }
+
+    /// Not available on wasm32: replacing a running binary makes no sense there.
+    #[cfg(target_arch = "wasm32")]
+    pub fn download_and_install(&self, _download_url: &str) -> Result<PathBuf> {
+        Err(Error::Unsupported)
+    }
+
+    fn snapshot(&self) -> Snapshot {
+        let state = self.read_state();
+        Snapshot {
+            enable_clipboard_commands: state.config.enable_clipboard_commands,
+            wsl_mode: state.config.wsl_mode,
+            unshorten: state.config.unshorten,
+            cloud_boost: state.config.cloud_boost,
+            youtube_shorts: state.config.youtube_shorts,
+            ignore_list: state.config.ignore_list.clone(),
+            blocklist: state.blocklist.clone(),
+        }
+    }
+
+    fn record_cleaned(&self, result: &str) {
+        let mut state = self.write_state();
+        let config = &mut state.config;
+        config.total_cleaned += 1;
+        let mut history: Vec<String> = config
+            .history
+            .iter()
+            .filter(|item| item.as_str() != result)
+            .cloned()
+            .collect();
+        history.insert(0, result.to_string());
+        history.truncate(HISTORY_LIMIT);
+        config.history = history;
+        // The Go build ignored write errors here as well: a failed save must
+        // never break cleaning.
+        let _ = write_json_file(&self.config_path, &state.config);
+    }
+
+    fn load_config(&self) -> Result<()> {
+        let text = match fs::read_to_string(&self.config_path) {
+            Ok(text) => text,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(Error::Io(err)),
+        };
+        // A malformed config file is ignored: defaults stay in place, exactly
+        // like the Go loader, which returned nil on a decode error.
+        if let Ok(patch) = serde_json::from_str::<ConfigPatch>(&text) {
+            let mut state = self.write_state();
+            let mut config = state.config.clone();
+            config.apply(patch);
+            state.config = config;
+        }
+        Ok(())
+    }
+
+    fn load_rules(&self) -> Result<()> {
+        if !self.rules_path.exists() {
+            let initial = RuleConfig {
+                blocklist: default_blocklist(),
+            };
+            self.write_state().blocklist = initial.blocklist.clone();
+            return write_json_file(&self.rules_path, &initial);
+        }
+
+        let text = match fs::read_to_string(&self.rules_path) {
+            Ok(text) => text,
+            Err(err) => {
+                self.write_state().blocklist = default_blocklist();
+                return Err(Error::Io(err));
+            }
+        };
+        match serde_json::from_str::<RuleConfig>(&text) {
+            Ok(rules) => {
+                self.write_state().blocklist = rules.blocklist;
+                Ok(())
+            }
+            Err(err) => {
+                self.write_state().blocklist = default_blocklist();
+                Err(Error::Json(err))
+            }
+        }
+    }
+
+    fn read_state(&self) -> RwLockReadGuard<'_, State> {
+        match self.state.read() {
+            Ok(guard) => guard,
+            // A poisoned lock still holds valid data; keep serving reads.
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    fn write_state(&self) -> RwLockWriteGuard<'_, State> {
+        match self.state.write() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+/// Append a suffix to a path's final component (`exe` -> `exe.old`).
+fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+/// Mark a file as executable on Unix; a no-op elsewhere.
+fn set_executable(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let permissions = fs::Permissions::from_mode(0o755);
+        fs::set_permissions(path, permissions)
+            .map_err(|err| Error::Update(format!("cannot set executable permission: {err}")))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
+
+/// Write a value as pretty JSON with a trailing newline (Go's `SetIndent("", "  ")`).
+fn write_json_file<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+    let mut text = serde_json::to_string_pretty(value)?;
+    text.push('\n');
+    fs::write(path, text)?;
+    Ok(())
+}
+
+/// `C:\...` or a `\\server\share` UNC path.
+///
+/// The Go version inspected `rune(check[0])` with `unicode.IsLetter`; here the
+/// first byte must be ASCII, which covers every real Windows drive letter.
+pub fn is_windows_path(input: &str) -> bool {
+    let check = input.trim_matches('"');
+    let bytes = check.as_bytes();
+    if bytes.len() < 2 {
+        return false;
+    }
+    if bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return true;
+    }
+    check.starts_with("\\\\")
+}
+
+/// Normalise a Windows path: strip quotes, use forward slashes, optionally map
+/// the drive to WSL, and re-quote when the result contains a space.
+pub fn process_path(input: &str, wsl_mode: bool) -> String {
+    let clean = input
+        .trim_matches('"')
+        .trim_matches('\'')
+        .replace('\\', "/");
+    let clean = if wsl_mode {
+        convert_to_wsl(&clean)
+    } else {
+        clean
+    };
+    if clean.contains(' ') {
+        format!("\"{clean}\"")
+    } else {
+        clean
+    }
+}
+
+/// Convert a Windows path to its WSL `/mnt/<drive>/...` form.
+pub fn convert_to_wsl(input: &str) -> String {
+    let clean = input
+        .trim_matches(|character| character == '"' || character == '\'')
+        .replace('\\', "/");
+    let mut characters = clean.char_indices();
+    let drive = match (characters.next(), characters.next()) {
+        (Some((_, letter)), Some((1, ':'))) => Some(letter),
+        _ => None,
+    };
+    if let Some(drive) = drive {
+        let remainder = &clean[2..];
+        let remainder = if remainder.starts_with('/') {
+            remainder.to_string()
+        } else {
+            format!("/{remainder}")
+        };
+        return format!("/mnt/{}{remainder}", drive.to_ascii_lowercase());
+    }
+    clean
+}
+
+/// Host plus port, matching Go's `url.URL.Host`.
+fn host_with_port(url: &Url) -> String {
+    match (url.host_str(), url.port()) {
+        (Some(host), Some(port)) => format!("{host}:{port}"),
+        (Some(host), None) => host.to_string(),
+        (None, _) => String::new(),
+    }
+}
+
+/// True when the URL is a known shortener, or short enough to be worth a probe.
+pub fn is_short_link(input: &str) -> bool {
+    let Ok(url) = Url::parse(input) else {
+        return false;
+    };
+    let host = host_with_port(&url);
+    if SHORTENERS
+        .iter()
+        .any(|shortener| host == *shortener || host.ends_with(&format!(".{shortener}")))
+    {
+        return true;
+    }
+    input.len() < 30 && !host.contains("localhost") && !host.contains("127.0.0.1")
+}
+
+/// Follow one redirect hop without downloading the target body.
+///
+/// Mirrors the Go resolver: a HEAD request that refuses to follow redirects,
+/// falling back to GET when HEAD fails at the transport level, and a 3 second
+/// timeout. Returns `None` when the host is unreachable.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn resolve_url(short_url: &str) -> Option<String> {
+    let timeout = Duration::from_secs(3);
+    let response = match http_request(Method::Head, short_url, timeout, 0) {
+        Ok(response) => response,
+        Err(_) => http_request(Method::Get, short_url, timeout, 0).ok()?,
+    };
+    if (300..400).contains(&response.status) {
+        if let Some(location) = response.location {
+            if let Ok(base) = Url::parse(short_url) {
+                if let Ok(target) = base.join(&location) {
+                    return Some(target.to_string());
+                }
+            }
+        }
+    }
+    Some(short_url.to_string())
+}
+
+/// Link unshortening needs an HTTP client, which the wasm32 target does not
+/// have; the URL is returned unchanged.
+#[cfg(target_arch = "wasm32")]
+pub fn resolve_url(_short_url: &str) -> Option<String> {
+    None
+}
+
+/// Decoded query pairs in their original order.
+fn query_pairs(url: &Url) -> Vec<(String, String)> {
+    url.query_pairs()
+        .map(|(key, value)| (key.into_owned(), value.into_owned()))
+        .collect()
+}
+
+/// Set a query parameter, replacing every existing value (Go's `Values.Set`).
+fn set_query_pair(pairs: &mut Vec<(String, String)>, key: &str, value: &str) {
+    match pairs.iter().position(|(existing, _)| existing == key) {
+        Some(first) => {
+            pairs[first].1 = value.to_string();
+            let mut index = pairs.len();
+            while index > first + 1 {
+                index -= 1;
+                if pairs[index].0 == key {
+                    pairs.remove(index);
+                }
+            }
+        }
+        None => pairs.push((key.to_string(), value.to_string())),
+    }
+}
+
+/// Serialise query pairs the way Go's `url.Values.Encode` does: keys sorted
+/// ascending, values kept in insertion order, everything escaped with
+/// [`query_escape`].
+fn encode_query(pairs: &[(String, String)]) -> String {
+    let mut ordered: Vec<(usize, &(String, String))> = pairs.iter().enumerate().collect();
+    ordered.sort_by(|left, right| {
+        left.1
+             .0
+            .cmp(&right.1 .0)
+            .then_with(|| left.0.cmp(&right.0))
+    });
+    let mut out = String::new();
+    for (_, (key, value)) in ordered {
+        if !out.is_empty() {
+            out.push('&');
+        }
+        out.push_str(&query_escape(key));
+        out.push('=');
+        out.push_str(&query_escape(value));
+    }
+    out
+}
+
+/// Percent-encode a string exactly like Go's `url.QueryEscape`: only
+/// alphanumerics and `-_.~` survive, and a space becomes `+`.
+pub fn query_escape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char);
+            }
+            b' ' => out.push('+'),
+            other => out.push_str(&format!("%{other:02X}")),
+        }
+    }
+    out
+}
+
+/// Decode a percent-encoded string the way Go's `url.QueryUnescape` does:
+/// `+` becomes a space and `%XX` is unescaped.
+///
+/// Go hands back raw bytes and accepts invalid UTF-8; Rust returns an error
+/// instead, because a `String` cannot hold those bytes.
+pub fn query_unescape(input: &str) -> Result<String> {
+    let bytes = input.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'%' => {
+                let hex = bytes.get(index + 1..index + 3).ok_or_else(|| {
+                    Error::Tool(format!("invalid URL escape \"{}\"", &input[index..]))
+                })?;
+                let high = hex_value(hex[0])?;
+                let low = hex_value(hex[1])?;
+                out.push(high * 16 + low);
+                index += 3;
+            }
+            b'+' => {
+                out.push(b' ');
+                index += 1;
+            }
+            other => {
+                out.push(other);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8(out).map_err(|_| Error::Tool("decoded text is not valid UTF-8".to_string()))
+}
+
+fn hex_value(byte: u8) -> Result<u8> {
+    match byte {
+        b'0'..=b'9' => Ok(byte - b'0'),
+        b'a'..=b'f' => Ok(byte - b'a' + 10),
+        b'A'..=b'F' => Ok(byte - b'A' + 10),
+        _ => Err(Error::Tool(format!("invalid URL escape byte 0x{byte:02X}"))),
+    }
+}
+
+/// Whether the URL text has no path component at all (`https://host?x=1`).
+fn has_empty_path(url: &str) -> bool {
+    let Some(scheme_end) = url.find("://") else {
+        return false;
+    };
+    let rest = &url[scheme_end + 3..];
+    match rest.find(['/', '?', '#']) {
+        None => true,
+        Some(offset) => rest.as_bytes()[offset] != b'/',
+    }
+}
+
+/// Drop the `/` the `url` crate inserts for empty paths, so output matches
+/// Go's `https://example.com` instead of `https://example.com/`.
+fn strip_empty_path_slash(url: &mut String) {
+    let Some(scheme_end) = url.find("://") else {
+        return;
+    };
+    let start = scheme_end + 3;
+    let Some(offset) = url[start..].find(['/', '?', '#']) else {
+        return;
+    };
+    let index = start + offset;
+    if url.as_bytes().get(index) == Some(&b'/') {
+        url.remove(index);
+    }
+}
+
+/// Build the WhatsApp click-to-chat link from any phone-like string.
+pub fn whatsapp_link(input: &str) -> Result<String> {
+    let number = non_digit_regex()?.replace_all(input, "").to_string();
+    if number.len() < 7 || number.len() > 18 {
+        return Err(Error::Tool("invalid phone number length".to_string()));
+    }
+    Ok(format!("https://wa.me/{number}"))
+}
+
+/// Build the Telegram profile link from a username (leading `@` optional).
+pub fn telegram_link(input: &str) -> Result<String> {
+    let trimmed = input.trim();
+    let trimmed = trimmed.strip_prefix('@').unwrap_or(trimmed);
+    if trimmed.len() < 4 || trimmed.len() > 40 || trimmed.contains(' ') {
+        return Err(Error::Tool("invalid username".to_string()));
+    }
+    if !telegram_regex()?.is_match(trimmed) {
+        return Err(Error::Tool("invalid characters in username".to_string()));
+    }
+    Ok(format!("https://t.me/{trimmed}"))
+}
+
+/// Standard Base64 encoding.
+pub fn encode_base64(input: &str) -> String {
+    BASE64_STANDARD.encode(input.as_bytes())
+}
+
+/// Standard Base64 decoding.
+pub fn decode_base64(input: &str) -> Result<String> {
+    let bytes = BASE64_STANDARD
+        .decode(input)
+        .map_err(|err| Error::Tool(err.to_string()))?;
+    String::from_utf8(bytes).map_err(|_| Error::Tool("decoded text is not valid UTF-8".to_string()))
+}
+
+/// A random version 4 UUID in canonical lowercase form.
+pub fn generate_uuid() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
+/// Percent-encode text for use in a query string.
+pub fn url_encode(input: &str) -> String {
+    query_escape(input)
+}
+
+/// Decode percent-encoded text.
+pub fn url_decode(input: &str) -> Result<String> {
+    query_unescape(input)
+}
+
+/// Pretty-print JSON with two-space indentation and sorted object keys.
+///
+/// Go's `json.MarshalIndent` sorts map keys, so the Rust version sorts them too
+/// to keep the output identical. Go also HTML-escapes `<`, `>` and `&`; that
+/// escaping is not reproduced.
+pub fn format_json(input: &str) -> Result<String> {
+    let mut value: JsonValue = serde_json::from_str(input)?;
+    sort_json_keys(&mut value);
+    serde_json::to_string_pretty(&value).map_err(Error::Json)
+}
+
+/// Current Unix time in whole seconds, as a string.
+pub fn unix_timestamp() -> String {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0)
+        .to_string()
+}
+
+/// Decode the payload segment of a JWT and pretty-print it.
+pub fn decode_jwt_payload(input: &str) -> Result<String> {
+    let parts: Vec<&str> = input.split('.').collect();
+    if parts.len() < 2 {
+        return Err(Error::Tool("invalid JWT format".to_string()));
+    }
+    let payload = parts[1];
+    let bytes = URL_SAFE_NO_PAD
+        .decode(payload)
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(payload))
+        .map_err(|err| Error::Tool(format!("cannot decode JWT payload: {err}")))?;
+    let text = String::from_utf8(bytes)
+        .map_err(|_| Error::Tool("JWT payload is not valid UTF-8".to_string()))?;
+    let mut value: JsonValue = serde_json::from_str(&text)
+        .map_err(|err| Error::Tool(format!("JWT payload is not valid JSON: {err}")))?;
+    sort_json_keys(&mut value);
+    serde_json::to_string_pretty(&value).map_err(Error::Json)
+}
+
+fn sort_json_keys(value: &mut JsonValue) {
+    match value {
+        JsonValue::Object(map) => {
+            let mut sorted: BTreeMap<String, JsonValue> = BTreeMap::new();
+            for (key, mut item) in std::mem::take(map) {
+                sort_json_keys(&mut item);
+                sorted.insert(key, item);
+            }
+            for (key, item) in sorted {
+                map.insert(key, item);
+            }
+        }
+        JsonValue::Array(items) => {
+            for item in items {
+                sort_json_keys(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn non_digit_regex() -> Result<&'static Regex> {
+    static CACHE: OnceLock<std::result::Result<Regex, String>> = OnceLock::new();
+    match CACHE.get_or_init(|| Regex::new(r"[^0-9]").map_err(|err| err.to_string())) {
+        Ok(regex) => Ok(regex),
+        Err(message) => Err(Error::Tool(format!("regex compilation failed: {message}"))),
+    }
+}
+
+fn telegram_regex() -> Result<&'static Regex> {
+    static CACHE: OnceLock<std::result::Result<Regex, String>> = OnceLock::new();
+    match CACHE.get_or_init(|| Regex::new(r"^[a-zA-Z0-9_]+$").map_err(|err| err.to_string())) {
+        Ok(regex) => Ok(regex),
+        Err(message) => Err(Error::Tool(format!("regex compilation failed: {message}"))),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+/// HTTP verb used by the engine's few outbound requests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Method {
+    Get,
+    Head,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+/// Minimal HTTP response: status, redirect target and a UTF-8 body.
+struct HttpResponse {
+    status: u16,
+    location: Option<String>,
+    body: String,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+/// Install the rustls crypto provider once per process.
+///
+/// The client is built with `rustls-no-provider` so the binary does not pull in
+/// a second TLS stack; the provider has to be registered before the first
+/// HTTPS call.
+fn ensure_crypto_provider() {
+    static INSTALLED: OnceLock<()> = OnceLock::new();
+    INSTALLED.get_or_init(|| {
+        // rustls 0.23.48 marks the *ring* provider as deprecated because it
+        // has no post-quantum key exchange. It is still the provider we want:
+        // it builds everywhere without a C toolchain of its own, which keeps
+        // the four release targets reproducible. Swapping providers is a
+        // one-line change here if that trade-off ever needs revisiting.
+        #[allow(deprecated)]
+        let provider = rustls::crypto::ring::default_provider();
+        let _ = provider.install_default();
+    });
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn build_agent(timeout: Duration, max_redirects: u32) -> ureq::Agent {
+    ensure_crypto_provider();
+    ureq::Agent::config_builder()
+        .timeout_global(Some(timeout))
+        .max_redirects(max_redirects)
+        .http_status_as_error(false)
+        .user_agent(concat!("PureLink/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .into()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn http_request(
+    method: Method,
+    url: &str,
+    timeout: Duration,
+    max_redirects: u32,
+) -> Result<HttpResponse> {
+    let agent = build_agent(timeout, max_redirects);
+    let mut response = match method {
+        Method::Get => agent.get(url).call(),
+        Method::Head => agent.head(url).call(),
+    }
+    .map_err(|err| Error::Http(err.to_string()))?;
+    let status = response.status().as_u16();
+    let location = response
+        .headers()
+        .get("location")
+        .and_then(|value| value.to_str().ok())
+        .map(|value| value.to_string());
+    let body = match method {
+        Method::Get => response
+            .body_mut()
+            .read_to_string()
+            .map_err(|err| Error::Http(err.to_string()))?,
+        Method::Head => String::new(),
+    };
+    Ok(HttpResponse {
+        status,
+        location,
+        body,
+    })
+}
+
+/// One downloadable file attached to a GitHub release.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct ReleaseAsset {
+    /// File name, e.g. `PureLink-v3.0.0-x86_64-unknown-linux-gnu`.
+    #[serde(default)]
+    pub name: String,
+    /// Direct download URL.
+    #[serde(default)]
+    pub browser_download_url: String,
+}
+
+/// Subset of the GitHub "latest release" payload the updater needs.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct GithubRelease {
+    /// Release tag, e.g. `v3.0.1`.
+    #[serde(default)]
+    pub tag_name: String,
+    /// Attached binaries.
+    #[serde(default)]
+    pub assets: Vec<ReleaseAsset>,
+}
+
+/// Outcome of an update check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateCheck {
+    /// The running version is current.
+    UpToDate {
+        /// Version reported by the binary.
+        current: String,
+    },
+    /// The user dismissed this release earlier and it was not forced.
+    Skipped {
+        /// Release tag that was skipped.
+        latest: String,
+    },
+    /// A newer release exists.
+    Available {
+        /// Version reported by the binary.
+        current: String,
+        /// Newer tag found on GitHub.
+        latest: String,
+        /// Binary matching this platform, when the release ships one.
+        asset: Option<ReleaseAsset>,
+    },
+}
+
+/// The target triple this binary was built for, matching the release asset
+/// names produced by CI.
+pub fn host_target() -> &'static str {
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    {
+        "x86_64-pc-windows-msvc"
+    }
+    #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
+    {
+        "aarch64-pc-windows-msvc"
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        "x86_64-unknown-linux-gnu"
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        "aarch64-unknown-linux-gnu"
+    }
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    {
+        "x86_64-apple-darwin"
+    }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        "aarch64-apple-darwin"
+    }
+    #[cfg(not(any(
+        all(target_os = "windows", target_arch = "x86_64"),
+        all(target_os = "windows", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "linux", target_arch = "aarch64"),
+        all(target_os = "macos", target_arch = "x86_64"),
+        all(target_os = "macos", target_arch = "aarch64")
+    )))]
+    {
+        "unknown"
+    }
+}
+
+/// Pick the release asset for this platform.
+///
+/// The Rust releases name their files after the target triple, so the triple is
+/// tried first. The Go-era `os`/`arch` naming (`linux-amd64`, `darwin-arm64`) is
+/// still accepted as a fallback so older releases stay installable.
+pub fn asset_for_platform(assets: &[ReleaseAsset]) -> Option<ReleaseAsset> {
+    // Checksum files sit next to every binary and carry the same target triple,
+    // so they must never be mistaken for the binary itself.
+    let is_binary = |asset: &&ReleaseAsset| !asset.name.ends_with(".sha256");
+    let triple = host_target();
+    if let Some(asset) = assets
+        .iter()
+        .filter(is_binary)
+        .find(|asset| asset.name.contains(triple))
+    {
+        return Some(asset.clone());
+    }
+    let os = std::env::consts::OS;
+    let goos = if os == "macos" { "darwin" } else { os };
+    let goarch = match std::env::consts::ARCH {
+        "x86_64" => "amd64",
+        "aarch64" => "arm64",
+        other => other,
+    };
+    assets
+        .iter()
+        .filter(is_binary)
+        .find(|asset| asset.name.contains(goos) && asset.name.contains(goarch))
+        .cloned()
+}
+
+/// Compare two `v`-prefixed dotted versions the way the Go updater did.
+///
+/// Non-numeric segments count as zero, which keeps tags such as `v3.1.0-beta`
+/// comparable with `v3.0.0`.
+pub fn is_newer_version(current: &str, latest: &str) -> bool {
+    let current = current.strip_prefix('v').unwrap_or(current);
+    let latest = latest.strip_prefix('v').unwrap_or(latest);
+    let current_parts: Vec<&str> = current.split('.').collect();
+    let latest_parts: Vec<&str> = latest.split('.').collect();
+    let max_len = current_parts.len().max(latest_parts.len());
+    for index in 0..max_len {
+        let left = current_parts
+            .get(index)
+            .and_then(|part| part.parse::<i64>().ok())
+            .unwrap_or(0);
+        let right = latest_parts
+            .get(index)
+            .and_then(|part| part.parse::<i64>().ok())
+            .unwrap_or(0);
+        if right > left {
+            return true;
+        }
+        if left > right {
+            return false;
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD as TEST_URL_SAFE;
+
+    /// Scratch config directory that cleans itself up.
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!("purelink-test-{}", generate_uuid()));
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn test_engine() -> (TempDir, Engine) {
+        let dir = TempDir::new();
+        let engine = Engine::with_dir(dir.path()).expect("engine should be created");
+        (dir, engine)
+    }
+
+    // ---------------------------------------------------------------- config
+
+    #[test]
+    fn default_blocklist_matches_the_go_build() {
+        let blocklist = default_blocklist();
+        assert_eq!(blocklist.len(), 20);
+        assert!(blocklist.contains(&"utm_source".to_string()));
+        assert!(blocklist.contains(&"igshid".to_string()));
+        // `igsh` only exists in the remote rules.json payload, never in code.
+        assert!(!blocklist.contains(&"igsh".to_string()));
+    }
+
+    #[test]
+    fn default_config_enables_the_documented_defaults() {
+        let config = Config::default();
+        assert!(config.cloud_boost);
+        assert!(config.youtube_shorts);
+        assert!(config.sound);
+        assert!(config.enable_clipboard_commands);
+        assert!(!config.unshorten);
+        assert!(!config.wsl_mode);
+        assert_eq!(config.total_cleaned, 0);
+        assert!(config.history.is_empty());
+        assert_eq!(config.ignore_list, vec!["localhost", "127.0.0.1"]);
+        assert!(config.skipped_version.is_empty());
+    }
+
+    #[test]
+    fn missing_config_keys_keep_their_defaults() {
+        let (dir, engine) = test_engine();
+        fs::write(
+            dir.path().join(CONFIG_FILE_NAME),
+            r#"{"unshorten": true, "total_cleaned": 4}"#,
+        )
+        .expect("config written");
+        engine.load().expect("load");
+
+        let config = engine.config();
+        assert!(config.unshorten);
+        assert_eq!(config.total_cleaned, 4);
+        // Keys absent from the file must not be reset to false.
+        assert!(config.cloud_boost);
+        assert!(config.youtube_shorts);
+        assert!(config.sound);
+        assert!(config.enable_clipboard_commands);
+    }
+
+    #[test]
+    fn config_round_trips_through_disk() {
+        let (dir, engine) = test_engine();
+        engine
+            .mutate_config(|config| {
+                config.unshorten = true;
+                config.wsl_mode = true;
+                config.history = vec!["https://a.example".to_string()];
+            })
+            .expect("saved");
+
+        let reloaded = Engine::with_dir(dir.path()).expect("engine");
+        reloaded.load().expect("load");
+        let config = reloaded.config();
+        assert!(config.unshorten);
+        assert!(config.wsl_mode);
+        assert_eq!(config.history, vec!["https://a.example".to_string()]);
+    }
+
+    #[test]
+    fn malformed_config_keeps_defaults() {
+        let (dir, engine) = test_engine();
+        fs::write(dir.path().join(CONFIG_FILE_NAME), "{not json").expect("written");
+        engine.load().expect("load ignores bad json");
+        assert!(engine.config().cloud_boost);
+    }
+
+    #[test]
+    fn first_load_creates_the_rules_file() {
+        let (dir, engine) = test_engine();
+        engine.load().expect("load");
+        assert!(dir.path().join(RULES_FILE_NAME).exists());
+        assert_eq!(engine.rules(), default_blocklist());
+    }
+
+    #[test]
+    fn rules_are_read_from_disk() {
+        let (dir, engine) = test_engine();
+        fs::write(
+            dir.path().join(RULES_FILE_NAME),
+            r#"{"blocklist": ["tracking"]}"#,
+        )
+        .expect("written");
+        engine.load().expect("load");
+        assert_eq!(engine.rules(), vec!["tracking".to_string()]);
+    }
+
+    #[test]
+    fn broken_rules_fall_back_to_defaults() {
+        let (dir, engine) = test_engine();
+        fs::write(dir.path().join(RULES_FILE_NAME), "nonsense").expect("written");
+        assert!(engine.load().is_err());
+        assert_eq!(engine.rules(), default_blocklist());
+    }
+
+    #[test]
+    fn set_rules_persists_and_updates_memory() {
+        let (dir, engine) = test_engine();
+        engine
+            .set_rules(vec!["alpha".to_string()])
+            .expect("rules saved");
+        assert_eq!(engine.rules(), vec!["alpha".to_string()]);
+        let written = fs::read_to_string(dir.path().join(RULES_FILE_NAME)).expect("read");
+        assert!(written.contains("alpha"));
+    }
+
+    // -------------------------------------------------------------- cleaning
+
+    #[test]
+    fn empty_input_is_returned_untouched() {
+        let (_dir, engine) = test_engine();
+        let result = engine.process("   ");
+        assert_eq!(result.text, "   ");
+        assert_eq!(result.kind, CleanKind::Empty);
+        assert!(!result.changed("   "));
+    }
+
+    #[test]
+    fn plain_text_is_returned_untouched() {
+        let (_dir, engine) = test_engine();
+        let result = engine.process("just some words");
+        assert_eq!(result.text, "just some words");
+        assert_eq!(result.kind, CleanKind::Unchanged);
+    }
+
+    #[test]
+    fn strips_tracking_parameters() {
+        let (_dir, engine) = test_engine();
+        assert_eq!(
+            engine.clean_text("https://example.com/article?utm_source=news&utm_medium=email&id=7"),
+            "https://example.com/article?id=7"
+        );
+    }
+
+    #[test]
+    fn strips_every_parameter_when_none_remain() {
+        let (_dir, engine) = test_engine();
+        // The input has a "/" path, so the slash survives, exactly like Go.
+        assert_eq!(
+            engine.clean_text("https://example.com/?fbclid=abc&gclid=def"),
+            "https://example.com/"
+        );
+    }
+
+    #[test]
+    fn keeps_fragments() {
+        let (_dir, engine) = test_engine();
+        assert_eq!(
+            engine.clean_text("https://example.com/page?si=123#section-2"),
+            "https://example.com/page#section-2"
+        );
+    }
+
+    #[test]
+    fn sorts_query_parameters_like_go() {
+        let (_dir, engine) = test_engine();
+        assert_eq!(
+            engine.clean_text("https://example.com/?z=1&a=2&m=3"),
+            "https://example.com/?a=2&m=3&z=1"
+        );
+    }
+
+    #[test]
+    fn keeps_duplicate_keys_in_order() {
+        let (_dir, engine) = test_engine();
+        assert_eq!(
+            engine.clean_text("https://example.com/?tag=b&tag=a"),
+            "https://example.com/?tag=b&tag=a"
+        );
+    }
+
+    #[test]
+    fn ignore_list_returns_the_original_input() {
+        let (_dir, engine) = test_engine();
+        let input = "http://localhost:8080/path?utm_source=x";
+        let result = engine.process(input);
+        assert_eq!(result.text, input);
+        assert!(!result.changed(input));
+    }
+
+    #[test]
+    fn ignore_list_matches_custom_entries() {
+        let (_dir, engine) = test_engine();
+        engine
+            .mutate_config(|config| config.ignore_list.push("corp.internal".to_string()))
+            .expect("saved");
+        let input = "https://corp.internal/wiki?utm_campaign=q4";
+        assert_eq!(engine.clean_text(input), input);
+    }
+
+    #[test]
+    fn empty_ignore_entries_never_match() {
+        let (_dir, engine) = test_engine();
+        engine
+            .mutate_config(|config| config.ignore_list = vec![String::new()])
+            .expect("saved");
+        assert_eq!(
+            engine.clean_text("https://example.com/?utm_source=x"),
+            "https://example.com/"
+        );
+    }
+
+    #[test]
+    fn bare_host_keeps_go_style_output() {
+        let (_dir, engine) = test_engine();
+        assert_eq!(
+            engine.clean_text("https://example.com?utm_source=x"),
+            "https://example.com"
+        );
+    }
+
+    #[test]
+    fn youtube_shorts_become_watch_links() {
+        let (_dir, engine) = test_engine();
+        assert_eq!(
+            engine.clean_text("https://www.youtube.com/shorts/dQw4w9WgXcQ?si=track"),
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+        );
+    }
+
+    #[test]
+    fn youtube_shorts_can_be_disabled() {
+        let (_dir, engine) = test_engine();
+        engine
+            .mutate_config(|config| config.youtube_shorts = false)
+            .expect("saved");
+        assert_eq!(
+            engine.clean_text("https://www.youtube.com/shorts/dQw4w9WgXcQ?si=track"),
+            "https://www.youtube.com/shorts/dQw4w9WgXcQ"
+        );
+    }
+
+    #[test]
+    fn dropbox_links_get_direct_download_flag() {
+        let (_dir, engine) = test_engine();
+        assert_eq!(
+            engine.clean_text("https://www.dropbox.com/s/abc/report.pdf?dl=0"),
+            "https://www.dropbox.com/s/abc/report.pdf?dl=1"
+        );
+    }
+
+    #[test]
+    fn google_drive_view_links_become_direct_downloads() {
+        let (_dir, engine) = test_engine();
+        assert_eq!(
+            engine.clean_text("https://drive.google.com/file/d/FILEID/view?usp=sharing"),
+            "https://drive.google.com/uc?export=download&id=FILEID&usp=sharing"
+        );
+    }
+
+    #[test]
+    fn cloud_boost_can_be_disabled() {
+        let (_dir, engine) = test_engine();
+        engine
+            .mutate_config(|config| config.cloud_boost = false)
+            .expect("saved");
+        assert_eq!(
+            engine.clean_text("https://www.dropbox.com/s/abc/report.pdf"),
+            "https://www.dropbox.com/s/abc/report.pdf"
+        );
+    }
+
+    #[test]
+    fn cleaning_updates_history_and_the_counter() {
+        let (_dir, engine) = test_engine();
+        engine.clean_text("https://example.com/one?utm_source=x");
+        let config = engine.config();
+        assert_eq!(config.total_cleaned, 1);
+        assert_eq!(config.history, vec!["https://example.com/one".to_string()]);
+    }
+
+    #[test]
+    fn unchanged_input_does_not_touch_the_history() {
+        let (_dir, engine) = test_engine();
+        engine.clean_text("https://example.com/clean");
+        let config = engine.config();
+        assert_eq!(config.total_cleaned, 0);
+        assert!(config.history.is_empty());
+    }
+
+    #[test]
+    fn history_is_deduplicated_and_capped() {
+        let (_dir, engine) = test_engine();
+        for index in 0..7 {
+            engine.clean_text(&format!("https://example.com/p{index}?utm_source=x"));
+        }
+        engine.clean_text("https://example.com/p3?utm_source=x");
+
+        let history = engine.config().history;
+        assert_eq!(history.len(), HISTORY_LIMIT);
+        assert_eq!(history[0], "https://example.com/p3");
+        assert_eq!(
+            history.iter().filter(|item| **item == history[0]).count(),
+            1
+        );
+    }
+
+    // ----------------------------------------------------------------- paths
+
+    #[test]
+    fn windows_paths_are_detected() {
+        assert!(is_windows_path(r"C:\Users\ahmed"));
+        assert!(is_windows_path(r"\\server\share\file"));
+        assert!(!is_windows_path("https://example.com"));
+        assert!(!is_windows_path("a"));
+    }
+
+    #[test]
+    fn windows_paths_are_normalised() {
+        let (_dir, engine) = test_engine();
+        let result = engine.process(r#"C:\Users\ahmed\file.txt"#);
+        assert_eq!(result.text, "C:/Users/ahmed/file.txt");
+        assert_eq!(result.kind, CleanKind::WindowsPath);
+    }
+
+    #[test]
+    fn wsl_mode_maps_the_drive() {
+        let (_dir, engine) = test_engine();
+        engine
+            .mutate_config(|config| config.wsl_mode = true)
+            .expect("saved");
+        assert_eq!(engine.clean_text(r"C:\Projects\app"), "/mnt/c/Projects/app");
+    }
+
+    #[test]
+    fn paths_with_spaces_are_quoted() {
+        assert_eq!(
+            process_path(r#""C:\My Files\a.txt""#, false),
+            "\"C:/My Files/a.txt\""
+        );
+    }
+
+    #[test]
+    fn convert_to_wsl_handles_edge_cases() {
+        assert_eq!(convert_to_wsl(r"D:\data"), "/mnt/d/data");
+        assert_eq!(convert_to_wsl("D:data"), "/mnt/d/data");
+        assert_eq!(convert_to_wsl(r"relative\path"), "relative/path");
+        assert_eq!(convert_to_wsl(""), "");
+    }
+
+    // -------------------------------------------------------- smart commands
+
+    #[test]
+    fn whatsapp_command_builds_a_link() {
+        let (_dir, engine) = test_engine();
+        assert_eq!(
+            engine.clean_text("!wa +20 109 824 5058"),
+            "https://wa.me/201098245058"
+        );
+        assert_eq!(
+            engine.clean_text("!whatsapp 201098245058"),
+            "https://wa.me/201098245058"
+        );
+    }
+
+    #[test]
+    fn whatsapp_command_rejects_bad_numbers() {
+        let (_dir, engine) = test_engine();
+        assert_eq!(engine.clean_text("!wa 123"), "!wa 123");
+        assert!(whatsapp_link("123").is_err());
+        assert!(whatsapp_link("1234567890123456789").is_err());
+        assert_eq!(
+            whatsapp_link("+1 (555) 010-9999").unwrap(),
+            "https://wa.me/15550109999"
+        );
+    }
+
+    #[test]
+    fn telegram_command_builds_a_link() {
+        let (_dir, engine) = test_engine();
+        assert_eq!(
+            engine.clean_text("!tg ahmed_the_best"),
+            "https://t.me/ahmed_the_best"
+        );
+        assert_eq!(engine.clean_text("!telegram @ahmed"), "https://t.me/ahmed");
+    }
+
+    #[test]
+    fn telegram_command_rejects_bad_usernames() {
+        let (_dir, engine) = test_engine();
+        assert_eq!(engine.clean_text("!tg abc"), "!tg abc");
+        assert!(telegram_link("abc").is_err());
+        assert!(telegram_link("bad name").is_err());
+        assert!(telegram_link("bad-name").is_err());
+        assert!(telegram_link("a").is_err());
+    }
+
+    #[test]
+    fn base64_commands_round_trip() {
+        let (_dir, engine) = test_engine();
+        assert_eq!(engine.clean_text("!b64e hello world"), "aGVsbG8gd29ybGQ=");
+        assert_eq!(engine.clean_text("!b64d aGVsbG8gd29ybGQ="), "hello world");
+        assert_eq!(engine.clean_text("!base64encode hi"), encode_base64("hi"));
+        assert_eq!(engine.clean_text("!b64d not-base64!"), "!b64d not-base64!");
+    }
+
+    #[test]
+    fn uuid_command_returns_a_v4_uuid() {
+        let (_dir, engine) = test_engine();
+        let uuid = engine.clean_text("!uuid");
+        assert_eq!(uuid.len(), 36);
+        assert_eq!(uuid.as_bytes()[14], b'4');
+        assert_eq!(uuid.as_bytes()[8], b'-');
+        assert_eq!(engine.process("!uuid").kind, CleanKind::SmartCommand);
+    }
+
+    #[test]
+    fn commands_can_be_switched_off() {
+        let (_dir, engine) = test_engine();
+        engine
+            .mutate_config(|config| config.enable_clipboard_commands = false)
+            .expect("saved");
+        assert_eq!(engine.clean_text("!uuid"), "!uuid");
+    }
+
+    #[test]
+    fn unknown_commands_fall_through() {
+        let (_dir, engine) = test_engine();
+        assert_eq!(engine.clean_text("!nope value"), "!nope value");
+        assert!(engine.handle_command("!nope").is_none());
+        assert!(engine.handle_command("plain").is_none());
+        assert!(engine.handle_command("").is_none());
+    }
+
+    #[test]
+    fn commands_without_arguments_are_ignored() {
+        let (_dir, engine) = test_engine();
+        assert_eq!(engine.clean_text("!wa"), "!wa");
+        assert_eq!(engine.clean_text("!b64e"), "!b64e");
+    }
+
+    // ------------------------------------------------------- developer tools
+
+    #[test]
+    fn base64_helpers_handle_unicode() {
+        let encoded = encode_base64("مرحبا");
+        assert_eq!(decode_base64(&encoded).unwrap(), "مرحبا");
+        assert!(decode_base64("@@@").is_err());
+    }
+
+    #[test]
+    fn url_encoding_matches_go() {
+        assert_eq!(url_encode("a b~c*d"), "a+b~c%2Ad");
+        assert_eq!(url_decode("a+b%2Ac").unwrap(), "a b*c");
+        assert!(url_decode("%zz").is_err());
+        assert!(url_decode("%4").is_err());
+    }
+
+    #[test]
+    fn json_is_pretty_printed_with_sorted_keys() {
+        let formatted = format_json(r#"{"b":1,"a":{"d":2,"c":[3,{"z":0,"y":1}]}}"#).unwrap();
+        assert_eq!(
+            formatted,
+            "{\n  \"a\": {\n    \"c\": [\n      3,\n      {\n        \"y\": 1,\n        \"z\": 0\n      }\n    ],\n    \"d\": 2\n  },\n  \"b\": 1\n}"
+        );
+        assert!(format_json("nope").is_err());
+    }
+
+    #[test]
+    fn unix_timestamp_is_numeric() {
+        let stamp = unix_timestamp();
+        assert!(stamp.parse::<u64>().is_ok());
+        assert!(stamp.len() >= 10);
+    }
+
+    #[test]
+    fn jwt_payload_is_decoded_and_sorted() {
+        let payload = TEST_URL_SAFE.encode(r#"{"sub":"1","name":"Ahmed"}"#);
+        let token = format!("header.{payload}.signature");
+        let decoded = decode_jwt_payload(&token).unwrap();
+        assert_eq!(decoded, "{\n  \"name\": \"Ahmed\",\n  \"sub\": \"1\"\n}");
+        assert!(decode_jwt_payload("nodots").is_err());
+        assert!(decode_jwt_payload("a.!!!.c").is_err());
+    }
+
+    // -------------------------------------------------------------- updater
+
+    #[test]
+    fn version_comparison_follows_the_go_rules() {
+        assert!(is_newer_version("v3.0.0", "v3.0.1"));
+        assert!(is_newer_version("v2.9.9", "v3.0.0"));
+        assert!(is_newer_version("v3.0.0", "v3.0.0.1"));
+        assert!(!is_newer_version("v3.0.0", "v3.0.0"));
+        assert!(!is_newer_version("v3.1.0", "v3.0.9"));
+        assert!(!is_newer_version("v3.0.0", "v3.0.0-beta"));
+    }
+
+    #[test]
+    fn release_asset_matching_prefers_the_target_triple() {
+        let assets = vec![
+            ReleaseAsset {
+                name: "PureLink-v9.9.9-windows-amd64.exe".to_string(),
+                browser_download_url: "windows".to_string(),
+            },
+            ReleaseAsset {
+                name: format!("PureLink-v9.9.9-{}", host_target()),
+                browser_download_url: "host".to_string(),
+            },
+        ];
+        assert_eq!(
+            asset_for_platform(&assets).map(|asset| asset.browser_download_url),
+            Some("host".to_string())
+        );
+        let with_checksum = vec![
+            ReleaseAsset {
+                name: format!("PureLink-v9.9.9-{}.sha256", host_target()),
+                browser_download_url: "checksum".to_string(),
+            },
+            ReleaseAsset {
+                name: format!("PureLink-v9.9.9-{}", host_target()),
+                browser_download_url: "binary".to_string(),
+            },
+        ];
+        assert_eq!(
+            asset_for_platform(&with_checksum).map(|asset| asset.browser_download_url),
+            Some("binary".to_string())
+        );
+        assert!(asset_for_platform(&[]).is_none());
+        assert!(asset_for_platform(&[ReleaseAsset {
+            name: "unrelated.txt".to_string(),
+            browser_download_url: String::new(),
+        }])
+        .is_none());
+    }
+
+    #[test]
+    fn short_links_are_detected() {
+        assert!(is_short_link("https://bit.ly/abc"));
+        assert!(is_short_link("https://www.bit.ly/abc"));
+        assert!(is_short_link("https://t.co/xyz"));
+        assert!(is_short_link("https://example.com/a"));
+        assert!(!is_short_link(
+            "https://example.com/a/very/long/path/that/is/not/short"
+        ));
+    }
+
+    #[test]
+    fn query_escape_matches_go_query_escape() {
+        assert_eq!(query_escape("a b"), "a+b");
+        assert_eq!(query_escape("~_-."), "~_-.");
+        assert_eq!(query_escape("a/b"), "a%2Fb");
+        assert_eq!(query_escape("ü"), "%C3%BC");
+        assert_eq!(query_escape(""), "");
+    }
+}
