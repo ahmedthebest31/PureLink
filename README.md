@@ -259,6 +259,8 @@ The app still runs its original Kotlin code. The Rust core in this repository is
 
 ---
 
+If PureLink saves you a click, a star helps other people find it. You can also support the project with the **Sponsor** button on this page.
+
 ## License
 
 Released under the GNU General Public License v3.0. The full text is in [LICENSE](LICENSE).
