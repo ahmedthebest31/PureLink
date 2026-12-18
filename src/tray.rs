@@ -55,6 +55,7 @@ const ID_SOUND: &str = "sound";
 const ID_UNSHORTEN: &str = "unshorten";
 const ID_STARTUP: &str = "startup";
 const ID_OPEN_CONFIG: &str = "open-config";
+const ID_OPEN_PROJECT: &str = "open-project";
 const ID_QUIT: &str = "quit";
 
 const TOOLTIP_ACTIVE: &str = "PureLink - Filtering Active";
@@ -107,6 +108,8 @@ pub enum Action {
     CheckUpdates,
     /// Open the releases page.
     ReleaseNotes,
+    /// Open the project page in the browser.
+    OpenProject,
     /// Toggle the YouTube Shorts rewrite.
     ToggleYoutubeShorts,
     /// Toggle the Dropbox/Drive rewrite.
@@ -178,6 +181,7 @@ pub fn action_for(id: &MenuId) -> Option<Action> {
         ID_UNSHORTEN => Action::ToggleUnshorten,
         ID_STARTUP => Action::ToggleStartup,
         ID_OPEN_CONFIG => Action::OpenConfig,
+        ID_OPEN_PROJECT => Action::OpenProject,
         ID_QUIT => Action::Quit,
         _ => return None,
     })
@@ -243,6 +247,8 @@ pub struct Items {
     pub startup: CheckMenuItem,
     /// Open Config File.
     pub open_config: MenuItem,
+    /// Open Project Page.
+    pub open_project: MenuItem,
     /// Quit.
     pub quit: MenuItem,
 }
@@ -347,6 +353,7 @@ impl Tray {
         );
         let startup = CheckMenuItem::with_id(ID_STARTUP, "Run on Startup", true, false, None);
         let open_config = MenuItem::with_id(ID_OPEN_CONFIG, "Open Config File", true, None);
+        let open_project = MenuItem::with_id(ID_OPEN_PROJECT, "Open Project Page", true, None);
         let quit = MenuItem::with_id(ID_QUIT, "Quit", true, None);
 
         let separator_one = PredefinedMenuItem::separator();
@@ -370,6 +377,7 @@ impl Tray {
             &unshorten,
             &startup,
             &separator_four,
+            &open_project,
             &open_config,
             &quit,
         ])?;
@@ -410,6 +418,7 @@ impl Tray {
             unshorten,
             startup,
             open_config,
+            open_project,
             quit,
         };
 

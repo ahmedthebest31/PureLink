@@ -69,6 +69,8 @@ pub const GITHUB_RELEASE_URL: &str =
     "https://api.github.com/repos/ahmedthebest31/PureLink/releases/latest";
 /// Human-facing release page.
 pub const RELEASE_NOTES_URL: &str = "https://github.com/ahmedthebest31/PureLink/releases/latest";
+/// Project page opened from the tray.
+pub const PROJECT_URL: &str = "https://github.com/ahmedthebest31/PureLink";
 /// How many cleaned links are kept in the recent-history ring.
 pub const HISTORY_LIMIT: usize = 5;
 

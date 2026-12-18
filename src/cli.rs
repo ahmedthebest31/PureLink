@@ -27,7 +27,7 @@ use fs2::FileExt;
 use purelink::{
     convert_to_wsl, decode_base64, decode_jwt_payload, encode_base64, format_json, generate_uuid,
     telegram_link, unix_timestamp, url_decode, url_encode, whatsapp_link, CleanKind, Config,
-    Engine, UpdateCheck, APP_NAME, APP_VERSION, LOCK_FILE_NAME, RELEASE_NOTES_URL,
+    Engine, UpdateCheck, APP_NAME, APP_VERSION, LOCK_FILE_NAME, PROJECT_URL, RELEASE_NOTES_URL,
 };
 
 use crate::tray::{self, Action, Tray};
@@ -1095,6 +1095,7 @@ fn handle_action(
         Action::UpdateFilters => spawn_rules_update(Arc::clone(engine), sender.clone()),
         Action::CheckUpdates => spawn_update_check(Arc::clone(engine), sender.clone(), false),
         Action::ReleaseNotes => open_target(RELEASE_NOTES_URL),
+        Action::OpenProject => open_target(PROJECT_URL),
         Action::ToggleYoutubeShorts => {
             toggle_flag(engine, |config| &mut config.youtube_shorts, false);
             tray.sync(&engine.config());
