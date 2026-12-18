@@ -725,8 +725,16 @@ impl Engine {
                 response.status
             )));
         }
-        fs::write(&tmp_path, response.body.as_bytes())
-            .map_err(|err| Error::Update(format!("cannot write downloaded binary: {err}")))?;
+        fs::write(&tmp_path, response.body.as_bytes()).map_err(|err| {
+            if err.kind() == std::io::ErrorKind::PermissionDenied {
+                Error::Update(format!(
+                    "the folder holding purelink is not writable ({}), so it cannot update itself. Download the new build from {RELEASE_NOTES_URL}",
+                    tmp_path.display()
+                ))
+            } else {
+                Error::Update(format!("cannot write downloaded binary: {err}"))
+            }
+        })?;
         set_executable(&tmp_path)?;
 
         if let Err(err) = fs::rename(&exe, &old_path) {
