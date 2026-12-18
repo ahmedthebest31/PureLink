@@ -46,6 +46,7 @@ PureLink - privacy guard and clipboard cleaner
 USAGE:
     purelink                          Start the tray daemon (default)
     purelink tray                     Start the tray daemon explicitly
+    purelink <URL>                    Clean a link (same as `clean`)
     purelink clean [TEXT...]          Clean text, stdin, or the clipboard
     purelink clean --explain          Clean and list what was removed, and why
     purelink command <TEXT...>        Run a smart command (!wa, !tg, !b64e, !b64d, !uuid)
@@ -163,6 +164,11 @@ fn parse(args: &[OsString]) -> Result<(Options, Command), String> {
     };
 
     let command = match name {
+        // A bare link is the most natural thing to paste after the binary name,
+        // so it means `clean` rather than an unknown command.
+        link if link.starts_with("http://") || link.starts_with("https://") => {
+            Command::Clean(positional.clone())
+        }
         "tray" | "daemon" => Command::Tray,
         "clean" => Command::Clean(rest),
         "command" => Command::Smart(rest),
@@ -1447,6 +1453,15 @@ mod tests {
 
     fn args(items: &[&str]) -> Vec<OsString> {
         items.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn a_bare_url_means_clean() {
+        let (_, command) = parse(&args(&["https://example.com/?utm_source=x"])).expect("parsed");
+        assert_eq!(
+            command,
+            Command::Clean(vec!["https://example.com/?utm_source=x".to_string()])
+        );
     }
 
     #[test]
