@@ -17,7 +17,7 @@ PureLink watches the clipboard, strips tracking parameters from links, rewrites 
 
 PureLink started as a Go program with the logic wired into the desktop app. Every feature then had to be written twice: once here and once in the Kotlin Android app. The core lives in `src/lib.rs` as a Rust library now, and the desktop binary is one consumer of it.
 
-- one implementation of the cleaning rules, the smart commands and the link transformers, shared by the desktop app, the Android app and a future browser extension
+- one implementation of the cleaning rules, the smart commands and the link transformers, so the desktop app, the Android app and a future browser extension can run the same code instead of three copies of it
 - the library builds as `rlib`, `cdylib` and `staticlib`, so it can be linked into Rust code, loaded as a shared library or called from C
 - it also compiles for `wasm32-unknown-unknown`, which is the path to a browser extension
 - the Linux binary talks to the tray over D-Bus, so it needs no GTK or appindicator packages
@@ -172,8 +172,9 @@ Copy any URL and PureLink strips tracking parameters, unshortens (if enabled), c
 ### Command line
 
 ```sh
+purelink "https://example.com/?utm_source=news&id=7"    # same as clean
 purelink clean "https://example.com/?utm_source=news&id=7"
-cat links.txt | purelink clean
+cat links.txt | purelink clean             # one cleaned link per line
 purelink clean --clipboard --copy          # clean the clipboard in place
 purelink clean --explain "https://x.com/?utm_source=a"   # say what was removed
 purelink command "!wa +20 109 824 5058"
@@ -207,8 +208,9 @@ Options, accepted before or after the subcommand:
 | --- | --- |
 | `--config-dir <DIR>` | Use a different config directory |
 | `--clipboard` | Read the input from the clipboard instead of arguments or stdin |
-| `--copy` | Copy the result back to the clipboard |
-| `--json` | Machine-readable output (`{"output": ..., "kind": ...}`) |
+| `--copy` | Copy the result back to the clipboard. Refused when a piped file gives more than one result |
+| `--json` | Machine-readable output (`{"output": ..., "kind": ...}`). With a piped file, one object per line |
+| `--explain` | With `clean`: print the cleaned link, then every change and the rule behind it |
 
 Exit codes: `0` success, `1` failure, `2` usage error.
 
@@ -241,6 +243,8 @@ Type one of these on the clipboard, pass it to `purelink clean`, or run it with 
 purelink config set extra_blocklist "my_token, session_id"
 purelink config set extra_prefixes "aff_, partner_"
 ```
+
+Two more keys are written by the app itself and are safe to leave alone: `acknowledged_version` (the version whose release notes you have opened, which decides whether the tray entry reads "View Release Notes (new)") and `notified_version` (the version already announced with a system notification).
 
 Booleans accept `true`/`1`/`yes`/`on`; anything else means off.
 
