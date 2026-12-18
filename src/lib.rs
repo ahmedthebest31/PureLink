@@ -2036,6 +2036,36 @@ mod tests {
     }
 
     #[test]
+    fn the_clipboard_toggle_gates_smart_commands() {
+        let (_dir, engine) = test_engine();
+        assert!(engine.config().enable_clipboard_commands);
+
+        // On: the clipboard watcher and `purelink clean` both call process().
+        assert_eq!(
+            engine.process("!wa +20 109 824 5058").kind,
+            CleanKind::SmartCommand
+        );
+        assert_eq!(engine.process("!uuid").kind, CleanKind::SmartCommand);
+        assert_eq!(engine.process("!upper hello").text, "HELLO");
+
+        engine
+            .mutate_config(|config| config.enable_clipboard_commands = false)
+            .expect("config saved");
+
+        // Off: nothing is rewritten on either path.
+        assert_eq!(
+            engine.process("!wa +20 109 824 5058").text,
+            "!wa +20 109 824 5058"
+        );
+        assert_eq!(engine.process("!uuid").text, "!uuid");
+        assert_eq!(engine.process("!upper hello").text, "!upper hello");
+        assert_ne!(engine.process("!uuid").kind, CleanKind::SmartCommand);
+
+        // `purelink command` is an explicit request, so it keeps working.
+        assert!(engine.handle_command("!uuid").is_some());
+    }
+
+    #[test]
     fn text_transforms_match_the_android_app() {
         let (_dir, engine) = test_engine();
         let run = |text: &str| engine.process(text).text;
