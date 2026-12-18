@@ -32,6 +32,7 @@ The Go implementation is not lost: it is preserved on the `legacy-go` branch and
 
 - Strips tracking parameters (`utm_source`, `utm_medium`, `utm_campaign`, `utm_term`, `utm_content`, `fbclid`, `gclid`, `gclsrc`, `dclid`, `msclkid`, `mc_eid`, `_ga`, `yclid`, `si`, `ref`, `vero_conv`, `vero_id`, `wickedid`, `share_id`, `igshid`) from copied links
 - Everything is processed locally and instantly: no data leaves the machine
+- Matching ignores case, so `UTM_Source` and `Fbclid` are stripped like their lowercase forms
 - Ignore List: hosts such as `localhost` or `127.0.0.1` are returned completely untouched, configurable in `purelink_config.json`
 
 ### Developer Tools
@@ -46,7 +47,10 @@ The Go implementation is not lost: it is preserved on the `legacy-go` branch and
 
 ### Link Utilities
 
-- **Unshorten Links**: one redirect hop for `bit.ly`, `t.co`, `tinyurl.com` and friends, without downloading the target body
+- **Unshorten Links**: one redirect hop for known shortener hosts only (`bit.ly`, `t.co`, `tinyurl.com` and 25 more), without downloading the target body. An ordinary short URL is never fetched
+- **Redirect Wrappers**: `google.com/url?q=`, `l.facebook.com/l.php?u=`, `out.reddit.com`, `youtube.com/redirect` and `l.instagram.com` links become the address they wrap, cleaned
+- **Fragments And Paths**: tracking pairs after the `#`, and Amazon-style `/ref=` path segments, are removed too
+- **Your Own Rules**: `purelink config set extra_blocklist "my_token"` and `extra_prefixes "aff_"` add parameters on top of the downloaded rules, and survive every rules update
 - **Cloud Boost**: Dropbox share links become direct `?dl=1` downloads, Google Drive `view` links become `uc?export=download`
 - **YouTube Shorts Fix**: `/shorts/<id>` becomes `/watch?v=<id>`
 
@@ -171,6 +175,7 @@ Copy any URL and PureLink strips tracking parameters, unshortens (if enabled), c
 purelink clean "https://example.com/?utm_source=news&id=7"
 cat links.txt | purelink clean
 purelink clean --clipboard --copy          # clean the clipboard in place
+purelink clean --explain "https://x.com/?utm_source=a"   # say what was removed
 purelink command "!wa +20 109 824 5058"
 purelink wa "+1 (555) 010-9999"
 purelink tg @ahmed
