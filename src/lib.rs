@@ -603,6 +603,7 @@ impl Engine {
         }
 
         let mut pairs = query_pairs(&url);
+        let before = pairs.len();
         pairs.retain(|(key, _)| {
             // `UTM_Source`, `utm_source` and `Utm_Source` are the same parameter.
             let folded = key.to_lowercase();
@@ -613,6 +614,9 @@ impl Engine {
                 .any(|prefix| !prefix.is_empty() && folded.starts_with(prefix.as_str()));
             !exact && !prefixed
         });
+        // Anything that actually alters the URL: a removed parameter, a
+        // rewrite below, or the unshortening that produced `final_url`.
+        let mut changed = pairs.len() != before || final_url != input;
 
         if snapshot.youtube_shorts
             && host.contains("youtube.com")
@@ -625,11 +629,13 @@ impl Engine {
                 .to_string();
             url.set_path("/watch");
             set_query_pair(&mut pairs, "v", &video_id);
+            changed = true;
         }
 
         if snapshot.cloud_boost {
             if host.contains("dropbox.com") {
                 set_query_pair(&mut pairs, "dl", "1");
+                changed = true;
             } else if host.contains("drive.google.com") && url.path().contains("/view") {
                 let path = url.path().to_string();
                 let parts: Vec<&str> = path.split('/').collect();
@@ -639,11 +645,21 @@ impl Engine {
                             url.set_path("/uc");
                             set_query_pair(&mut pairs, "export", "download");
                             set_query_pair(&mut pairs, "id", id);
+                            changed = true;
                             break;
                         }
                     }
                 }
             }
+        }
+
+        if !changed {
+            // Nothing was removed and nothing was rewritten: hand back exactly
+            // what came in rather than a re-serialised version of it.
+            return CleanResult {
+                text: input.to_string(),
+                kind: CleanKind::Url,
+            };
         }
 
         let encoded = encode_query(&pairs);
@@ -1128,19 +1144,16 @@ fn set_query_pair(pairs: &mut Vec<(String, String)>, key: &str, value: &str) {
     }
 }
 
-/// Serialise query pairs the way Go's `url.Values.Encode` does: keys sorted
-/// ascending, values kept in insertion order, everything escaped with
+/// Serialise query pairs in the order they appear, everything escaped with
 /// [`query_escape`].
+///
+/// The Go build sorted the keys. Keeping the original order means a URL that
+/// loses a parameter keeps the shape it arrived with, and a URL that loses
+/// nothing is returned untouched instead of being rewritten into a different
+/// string.
 fn encode_query(pairs: &[(String, String)]) -> String {
-    let mut ordered: Vec<(usize, &(String, String))> = pairs.iter().enumerate().collect();
-    ordered.sort_by(|left, right| {
-        left.1
-             .0
-            .cmp(&right.1 .0)
-            .then_with(|| left.0.cmp(&right.0))
-    });
     let mut out = String::new();
-    for (_, (key, value)) in ordered {
+    for (key, value) in pairs {
         if !out.is_empty() {
             out.push('&');
         }
@@ -1777,6 +1790,15 @@ mod tests {
     }
 
     #[test]
+    fn a_url_with_nothing_to_remove_is_returned_verbatim() {
+        let (_dir, engine) = test_engine();
+        let input = "https://example.com/a%20b?z=1&a=2";
+        assert_eq!(engine.clean_text(input), input);
+        let kept_order = engine.clean_text("https://example.com/p?z=1&utm_source=x&a=2");
+        assert_eq!(kept_order, "https://example.com/p?z=1&a=2");
+    }
+
+    #[test]
     fn parameter_names_match_regardless_of_case() {
         let (_dir, engine) = test_engine();
         let result = engine.process("https://example.com/p?UTM_Source=news&Fbclid=abc&Keep=1");
@@ -1858,8 +1880,8 @@ mod tests {
     fn sorts_query_parameters_like_go() {
         let (_dir, engine) = test_engine();
         assert_eq!(
-            engine.clean_text("https://example.com/?z=1&a=2&m=3"),
-            "https://example.com/?a=2&m=3&z=1"
+            engine.clean_text("https://example.com/?z=1&utm_source=x&a=2"),
+            "https://example.com/?z=1&a=2"
         );
     }
 
@@ -1947,7 +1969,7 @@ mod tests {
         let (_dir, engine) = test_engine();
         assert_eq!(
             engine.clean_text("https://drive.google.com/file/d/FILEID/view?usp=sharing"),
-            "https://drive.google.com/uc?export=download&id=FILEID&usp=sharing"
+            "https://drive.google.com/uc?usp=sharing&export=download&id=FILEID"
         );
     }
 
