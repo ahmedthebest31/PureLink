@@ -1425,8 +1425,15 @@ pub fn host_target() -> &'static str {
 /// tried first. The Go-era `os`/`arch` naming (`linux-amd64`, `darwin-arm64`) is
 /// still accepted as a fallback so older releases stay installable.
 pub fn asset_for_platform(assets: &[ReleaseAsset]) -> Option<ReleaseAsset> {
+    // Checksum files sit next to every binary and carry the same target triple,
+    // so they must never be mistaken for the binary itself.
+    let is_binary = |asset: &&ReleaseAsset| !asset.name.ends_with(".sha256");
     let triple = host_target();
-    if let Some(asset) = assets.iter().find(|asset| asset.name.contains(triple)) {
+    if let Some(asset) = assets
+        .iter()
+        .filter(is_binary)
+        .find(|asset| asset.name.contains(triple))
+    {
         return Some(asset.clone());
     }
     let os = std::env::consts::OS;
@@ -1438,6 +1445,7 @@ pub fn asset_for_platform(assets: &[ReleaseAsset]) -> Option<ReleaseAsset> {
     };
     assets
         .iter()
+        .filter(is_binary)
         .find(|asset| asset.name.contains(goos) && asset.name.contains(goarch))
         .cloned()
 }
@@ -2011,6 +2019,20 @@ mod tests {
         assert_eq!(
             asset_for_platform(&assets).map(|asset| asset.browser_download_url),
             Some("host".to_string())
+        );
+        let with_checksum = vec![
+            ReleaseAsset {
+                name: format!("PureLink-v9.9.9-{}.sha256", host_target()),
+                browser_download_url: "checksum".to_string(),
+            },
+            ReleaseAsset {
+                name: format!("PureLink-v9.9.9-{}", host_target()),
+                browser_download_url: "binary".to_string(),
+            },
+        ];
+        assert_eq!(
+            asset_for_platform(&with_checksum).map(|asset| asset.browser_download_url),
+            Some("binary".to_string())
         );
         assert!(asset_for_platform(&[]).is_none());
         assert!(asset_for_platform(&[ReleaseAsset {
