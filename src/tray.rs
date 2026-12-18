@@ -430,6 +430,16 @@ impl Tray {
         Ok(tray)
     }
 
+    /// Make the release-notes entry stand out for this session.
+    ///
+    /// Called once, on the first start after a self-update; the menu is rebuilt
+    /// from scratch on the next launch, so the plain label comes back by itself.
+    pub fn highlight_release_notes(&self) {
+        self.items
+            .release_notes
+            .set_text("View Release Notes (updated)");
+    }
+
     /// Apply the current engine settings to the menu labels and checkboxes.
     pub fn sync(&self, config: &Config) {
         self.items.youtube_shorts.set_checked(config.youtube_shorts);
