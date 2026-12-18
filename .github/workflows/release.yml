@@ -3,10 +3,11 @@ name: Cross-Platform Release
 on:
   # Manual runs: build every target and keep the binaries as workflow artifacts.
   workflow_dispatch:
-  # Tag pushes: same builds, attached to the GitHub Release.
+  # Version tags only: a stray tag must not build four targets and publish a
+  # release. Everything the project ships is tagged v<major>.<minor>.<patch>.
   push:
     tags:
-      - "**"
+      - "v*"
 
 permissions:
   contents: write
@@ -135,8 +136,11 @@ jobs:
       # The updater built into v3.0.0 picks its download by Go's os-arch naming
       # (windows-amd64, darwin-amd64), so those users would be told no compatible
       # binary exists. v4.0.0 therefore ships the same files a second time under
-      # the old names, with no checksum of their own. This block is for the
-      # v4.0.0 tag only.
+      # the old names, with no checksum of their own.
+      #
+      # APPLIES TO THE v4.0.0 TAG ONLY. It exists so 3.0.0 installs can upgrade
+      # themselves once. Remove this whole step in the next release; leaving it
+      # in place would keep publishing misleading duplicate assets.
       - name: Upload Go-era asset names (v4.0.0 only)
         if: github.ref_type == 'tag' && github.ref_name == 'v4.0.0'
         shell: bash
