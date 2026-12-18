@@ -142,7 +142,15 @@ Every release ships one binary per platform plus a `.sha256` checksum:
 
 Download from the [releases page](https://github.com/ahmedthebest31/PureLink/releases), verify the checksum, make it executable on Linux/macOS (`chmod +x`) and run it.
 
+macOS refuses unsigned binaries on the first launch. Right-click the file and choose **Open**, or clear the flag with `xattr -d com.apple.quarantine ./purelink`.
+
 Linux needs no GTK or appindicator packages: the tray talks to the StatusNotifierItem D-Bus interface directly.
+
+### Windows Package Manager
+
+```sh
+winget install AhmedSamy.PureLink
+```
 
 ---
 
@@ -239,13 +247,15 @@ Continuous integration runs the formatting, lint, test and wasm32 checks first, 
 
 ---
 
-## Ecosystem
+## Android app
 
-### Mobile Companion
+PureLink for Android does the same cleaning on the phone, with a share target, a Quick Settings tile, an in-place text action and full TalkBack support.
 
-For on-the-go privacy protection, see the Android version:
+- [Google Play](https://play.google.com/store/apps/details?id=com.ahmedsamy.purelink)
+- [IzzyOnDroid](https://apt.izzysoft.de/fdroid/index/apk/com.ahmedsamy.purelink)
+- Source: [PureLink-Android](https://github.com/ahmedthebest31/PureLink-Android)
 
-[PureLink-Android](https://github.com/ahmedthebest31/PureLink-Android)
+The app still runs its original Kotlin code. The Rust core in this repository is what it gets wired into next.
 
 ---
 
