@@ -568,37 +568,58 @@ impl Engine {
     /// 5. URL cleaning: unshorten, ignore list, tracking parameters, YouTube
     ///    Shorts, cloud boost.
     pub fn process(&self, input: &str) -> CleanResult {
+        self.process_explained(input).0
+    }
+
+    /// Clean `input` and report, in plain words, what was changed and why.
+    ///
+    /// The text is the same as [`Engine::process`] returns; the notes are what
+    /// `purelink clean --explain` prints.
+    pub fn process_explained(&self, input: &str) -> (CleanResult, Vec<String>) {
+        let mut notes: Vec<String> = Vec::new();
         let trimmed = input.trim();
         if trimmed.is_empty() {
-            return CleanResult {
-                text: input.to_string(),
-                kind: CleanKind::Empty,
-            };
+            return (
+                CleanResult {
+                    text: input.to_string(),
+                    kind: CleanKind::Empty,
+                },
+                notes,
+            );
         }
 
         let snapshot = self.snapshot();
 
         if snapshot.enable_clipboard_commands && trimmed.starts_with('!') {
             if let Some(result) = self.handle_command(trimmed) {
-                return CleanResult {
-                    text: result,
-                    kind: CleanKind::SmartCommand,
-                };
+                return (
+                    CleanResult {
+                        text: result,
+                        kind: CleanKind::SmartCommand,
+                    },
+                    notes,
+                );
             }
         }
 
         if is_windows_path(trimmed) {
-            return CleanResult {
-                text: process_path(trimmed, snapshot.wsl_mode),
-                kind: CleanKind::WindowsPath,
-            };
+            return (
+                CleanResult {
+                    text: process_path(trimmed, snapshot.wsl_mode),
+                    kind: CleanKind::WindowsPath,
+                },
+                notes,
+            );
         }
 
         if !trimmed.starts_with("http") {
-            return CleanResult {
-                text: input.to_string(),
-                kind: CleanKind::Unchanged,
-            };
+            return (
+                CleanResult {
+                    text: input.to_string(),
+                    kind: CleanKind::Unchanged,
+                },
+                notes,
+            );
         }
 
         let mut final_url = trimmed.to_string();
@@ -613,10 +634,13 @@ impl Engine {
         let mut url = match Url::parse(&final_url) {
             Ok(url) => url,
             Err(_) => {
-                return CleanResult {
-                    text: final_url,
-                    kind: CleanKind::Url,
-                }
+                return (
+                    CleanResult {
+                        text: final_url,
+                        kind: CleanKind::Url,
+                    },
+                    notes,
+                )
             }
         };
 
@@ -625,6 +649,11 @@ impl Engine {
         let mut unwrapped = false;
         if let Some(inner) = unwrap_redirect(&url) {
             if let Ok(inner_url) = Url::parse(&inner) {
+                notes.push(format!(
+                    "unwrapped redirect from {} to {}",
+                    host_with_port(&url),
+                    inner
+                ));
                 url = inner_url;
                 unwrapped = true;
             }
@@ -633,23 +662,40 @@ impl Engine {
         let host = host_with_port(&url);
         for ignored in &snapshot.ignore_list {
             if !ignored.is_empty() && host.contains(ignored.as_str()) {
-                return CleanResult {
-                    text: input.to_string(),
-                    kind: CleanKind::Url,
-                };
+                return (
+                    CleanResult {
+                        text: input.to_string(),
+                        kind: CleanKind::Url,
+                    },
+                    notes,
+                );
             }
         }
 
         let mut pairs = query_pairs(&url);
         let before = pairs.len();
         // `UTM_Source`, `utm_source` and `Utm_Source` are the same parameter.
-        pairs.retain(|(key, _)| !is_tracking_parameter(key, &snapshot));
+        let mut dropped: Vec<String> = Vec::new();
+        pairs.retain(|(key, _)| {
+            if is_tracking_parameter(key, &snapshot) {
+                dropped.push(key.clone());
+                false
+            } else {
+                true
+            }
+        });
+        for key in dropped {
+            notes.push(format!("removed parameter {key}"));
+        }
         // Anything that actually alters the URL: a removed parameter, a
         // rewrite below, or the unshortening that produced `final_url`.
         let mut changed = pairs.len() != before || final_url != input || unwrapped;
 
         if let Some(fragment) = url.fragment() {
-            if let Some(cleaned) = clean_fragment(fragment, &snapshot) {
+            if let Some((cleaned, dropped)) = clean_fragment(fragment, &snapshot) {
+                for key in dropped {
+                    notes.push(format!("removed fragment parameter {key}"));
+                }
                 url.set_fragment(if cleaned.is_empty() {
                     None
                 } else {
@@ -659,7 +705,10 @@ impl Engine {
             }
         }
 
-        if let Some(cleaned) = clean_path_segments(url.path()) {
+        if let Some((cleaned, removed)) = clean_path_segments(url.path()) {
+            for segment in removed {
+                notes.push(format!("removed path segment {segment}"));
+            }
             url.set_path(&cleaned);
             changed = true;
         }
@@ -675,12 +724,14 @@ impl Engine {
                 .to_string();
             url.set_path("/watch");
             set_query_pair(&mut pairs, "v", &video_id);
+            notes.push("rewrote the YouTube Shorts link".to_string());
             changed = true;
         }
 
         if snapshot.cloud_boost {
             if host.contains("dropbox.com") {
                 set_query_pair(&mut pairs, "dl", "1");
+                notes.push("rewrote the Dropbox link for a direct download".to_string());
                 changed = true;
             } else if host.contains("drive.google.com") && url.path().contains("/view") {
                 let path = url.path().to_string();
@@ -691,6 +742,7 @@ impl Engine {
                             url.set_path("/uc");
                             set_query_pair(&mut pairs, "export", "download");
                             set_query_pair(&mut pairs, "id", id);
+                            notes.push("rewrote the Drive link for a direct download".to_string());
                             changed = true;
                             break;
                         }
@@ -702,10 +754,13 @@ impl Engine {
         if !changed {
             // Nothing was removed and nothing was rewritten: hand back exactly
             // what came in rather than a re-serialised version of it.
-            return CleanResult {
-                text: input.to_string(),
-                kind: CleanKind::Url,
-            };
+            return (
+                CleanResult {
+                    text: input.to_string(),
+                    kind: CleanKind::Url,
+                },
+                notes,
+            );
         }
 
         let encoded = encode_query(&pairs);
@@ -724,10 +779,13 @@ impl Engine {
             self.record_cleaned(&result);
         }
 
-        CleanResult {
-            text: result,
-            kind: CleanKind::Url,
-        }
+        (
+            CleanResult {
+                text: result,
+                kind: CleanKind::Url,
+            },
+            notes,
+        )
     }
 
     /// Clean `input` and return only the resulting text.
@@ -1200,10 +1258,10 @@ fn unwrap_redirect(url: &Url) -> Option<String> {
 /// rewritten. `ref` on its own is a real segment on plenty of sites; only the
 /// `ref=` and `ref_=` forms, and the `/sspa/click` pair, are treated as
 /// tracking.
-fn clean_path_segments(path: &str) -> Option<String> {
+fn clean_path_segments(path: &str) -> Option<(String, Vec<String>)> {
     let segments: Vec<&str> = path.split('/').collect();
     let mut kept: Vec<&str> = Vec::new();
-    let mut removed = false;
+    let mut removed: Vec<String> = Vec::new();
     let mut index = 0;
     while index < segments.len() {
         let segment = segments[index];
@@ -1211,22 +1269,22 @@ fn clean_path_segments(path: &str) -> Option<String> {
             .iter()
             .any(|prefix| segment.starts_with(prefix))
         {
-            removed = true;
+            removed.push(segment.to_string());
             index += 1;
             continue;
         }
         if segment == "sspa" && segments.get(index + 1) == Some(&"click") {
-            removed = true;
+            removed.push("sspa/click".to_string());
             index += 2;
             continue;
         }
         kept.push(segment);
         index += 1;
     }
-    if removed {
-        Some(kept.join("/"))
-    } else {
+    if removed.is_empty() {
         None
+    } else {
+        Some((kept.join("/"), removed))
     }
 }
 
@@ -1246,7 +1304,7 @@ fn is_tracking_parameter(name: &str, snapshot: &Snapshot) -> bool {
 /// Returns `None` when the fragment is a plain anchor (`#section`) or a route
 /// (`#/inbox?x=1`), which must never be rewritten. Pieces are kept verbatim, so
 /// nothing gets escaped a second time.
-fn clean_fragment(fragment: &str, snapshot: &Snapshot) -> Option<String> {
+fn clean_fragment(fragment: &str, snapshot: &Snapshot) -> Option<(String, Vec<String>)> {
     if fragment.starts_with('/') || !fragment.contains('=') {
         return None;
     }
@@ -1257,18 +1315,20 @@ fn clean_fragment(fragment: &str, snapshot: &Snapshot) -> Option<String> {
     {
         return None;
     }
-    let kept: Vec<&str> = pieces
-        .iter()
-        .copied()
-        .filter(|piece| {
-            let key = piece.split_once('=').map(|(key, _)| key).unwrap_or(piece);
-            !is_tracking_parameter(key, snapshot)
-        })
-        .collect();
-    if kept.len() == pieces.len() {
+    let mut kept: Vec<&str> = Vec::new();
+    let mut dropped: Vec<String> = Vec::new();
+    for piece in pieces {
+        let key = piece.split_once('=').map(|(key, _)| key).unwrap_or(piece);
+        if is_tracking_parameter(key, snapshot) {
+            dropped.push(key.to_string());
+        } else {
+            kept.push(piece);
+        }
+    }
+    if dropped.is_empty() {
         return None;
     }
-    Some(kept.join("&"))
+    Some((kept.join("&"), dropped))
 }
 
 /// Decoded query pairs in their original order.
@@ -1938,6 +1998,22 @@ mod tests {
         assert!(accept_downloaded_rules(2, "not json at all").is_err());
         assert!(accept_downloaded_rules(2, r#"{"version": 3}"#).is_err());
         assert!(accept_downloaded_rules(2, r#"{"version": 3, "blocklist": []}"#).is_err());
+    }
+
+    #[test]
+    fn explain_reports_what_changed() {
+        let (_dir, engine) = test_engine();
+        let (result, notes) = engine.process_explained(
+            "https://www.google.com/url?q=https%3A%2F%2Fexample.com%2Fp%3Futm_source%3Dx%26id%3D7",
+        );
+        assert_eq!(result.text, "https://example.com/p?id=7");
+        assert!(notes.iter().any(|note| note.contains("unwrapped redirect")));
+        assert!(notes
+            .iter()
+            .any(|note| note.contains("removed parameter utm_source")));
+
+        let (_, quiet) = engine.process_explained("https://example.com/plain");
+        assert!(quiet.is_empty());
     }
 
     #[test]

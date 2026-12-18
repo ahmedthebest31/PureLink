@@ -47,6 +47,7 @@ USAGE:
     purelink                          Start the tray daemon (default)
     purelink tray                     Start the tray daemon explicitly
     purelink clean [TEXT...]          Clean text, stdin, or the clipboard
+    purelink clean --explain          Clean and list what was removed, and why
     purelink command <TEXT...>        Run a smart command (!wa, !tg, !b64e, !b64d, !uuid)
     purelink wa <NUMBER>              Build a WhatsApp link
     purelink tg <USERNAME>            Build a Telegram link
@@ -69,6 +70,7 @@ OPTIONS:
     --clipboard          Read the input from the clipboard
     --copy               Copy the result back to the clipboard
     --json               Machine-readable output where it applies
+    --explain            With clean: list every change and the rule behind it
 ";
 
 /// Global options accepted before or after the command name.
@@ -78,6 +80,7 @@ struct Options {
     clipboard: bool,
     copy: bool,
     json: bool,
+    explain: bool,
 }
 
 /// Everything the user can ask the binary to do.
@@ -143,6 +146,7 @@ fn parse(args: &[OsString]) -> Result<(Options, Command), String> {
             "--clipboard" => options.clipboard = true,
             "--copy" => options.copy = true,
             "--json" => options.json = true,
+            "--explain" => options.explain = true,
             "-h" | "--help" => positional.insert(0, "help".to_string()),
             "-V" | "--version" => positional.insert(0, "version".to_string()),
             other if other.starts_with("--") => {
@@ -306,6 +310,17 @@ fn run_once(engine: &Engine, options: &Options, command: &Command) -> Result<u8,
     match command {
         Command::Clean(words) => {
             let input = input_text(options, words)?;
+            if options.explain {
+                let (result, notes) = engine.process_explained(&input);
+                println!("{}", result.text);
+                if notes.is_empty() {
+                    println!("  nothing to change");
+                }
+                for note in &notes {
+                    println!("  {note}");
+                }
+                return Ok(0);
+            }
             let result = engine.process(&input);
             emit(options, &result.text, result.kind)
         }
