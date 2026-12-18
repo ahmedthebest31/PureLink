@@ -3,12 +3,10 @@ name: Cross-Platform Release
 on:
   # Manual runs: build every target and keep the binaries as workflow artifacts.
   workflow_dispatch:
-  # Tag pushes and published releases: same builds, attached to the GitHub Release.
+  # Tag pushes: same builds, attached to the GitHub Release.
   push:
     tags:
       - "**"
-  release:
-    types: [published]
 
 permissions:
   contents: write
@@ -91,8 +89,6 @@ jobs:
 
           if [ "${{ github.ref_type }}" = "tag" ]; then
             VERSION="${{ github.ref_name }}"
-          elif [ "${{ github.event_name }}" = "release" ]; then
-            VERSION="${{ github.event.release.tag_name }}"
           else
             VERSION="manual-${GITHUB_SHA::7}"
           fi
@@ -123,7 +119,7 @@ jobs:
           if-no-files-found: error
 
       - name: Upload to Release
-        if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'release'
+        if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
           files: |
