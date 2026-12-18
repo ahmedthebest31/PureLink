@@ -74,6 +74,16 @@ pub const PROJECT_URL: &str = "https://github.com/ahmedthebest31/PureLink";
 /// How many cleaned links are kept in the recent-history ring.
 pub const HISTORY_LIMIT: usize = 5;
 
+/// Redirect wrappers: a host, the path it uses for wrapping, and the query
+/// parameter that carries the real address.
+const REDIRECT_WRAPPERS: [(&str, &str, &str); 5] = [
+    ("google.com", "/url", "q"),
+    ("l.facebook.com", "/l.php", "u"),
+    ("out.reddit.com", "/", "url"),
+    ("youtube.com", "/redirect", "q"),
+    ("l.instagram.com", "/", "u"),
+];
+
 /// Domains that are treated as shorteners even when the URL is long.
 const SHORTENERS: [&str; 28] = [
     "amzn.to",
@@ -592,6 +602,16 @@ impl Engine {
             }
         };
 
+        // A wrapper is replaced by what it points at, then cleaned like any
+        // other link. One level only.
+        let mut unwrapped = false;
+        if let Some(inner) = unwrap_redirect(&url) {
+            if let Ok(inner_url) = Url::parse(&inner) {
+                url = inner_url;
+                unwrapped = true;
+            }
+        }
+
         let host = host_with_port(&url);
         for ignored in &snapshot.ignore_list {
             if !ignored.is_empty() && host.contains(ignored.as_str()) {
@@ -616,7 +636,7 @@ impl Engine {
         });
         // Anything that actually alters the URL: a removed parameter, a
         // rewrite below, or the unshortening that produced `final_url`.
-        let mut changed = pairs.len() != before || final_url != input;
+        let mut changed = pairs.len() != before || final_url != input || unwrapped;
 
         if snapshot.youtube_shorts
             && host.contains("youtube.com")
@@ -1117,6 +1137,30 @@ pub fn resolve_url(short_url: &str) -> Option<String> {
 /// have; the URL is returned unchanged.
 #[cfg(target_arch = "wasm32")]
 pub fn resolve_url(_short_url: &str) -> Option<String> {
+    None
+}
+
+/// Return the address a known redirect wrapper points at.
+///
+/// Only one level is unwrapped, and only when the wrapped value is itself an
+/// http(s) URL, so a wrapper around something else is left exactly as it came.
+fn unwrap_redirect(url: &Url) -> Option<String> {
+    let host = host_with_port(url);
+    let path = url.path();
+    for (wrapper, prefix, parameter) in REDIRECT_WRAPPERS {
+        let host_matches = host == wrapper || host.ends_with(&format!(".{wrapper}"));
+        if !host_matches || !path.starts_with(prefix) {
+            continue;
+        }
+        let value = url
+            .query_pairs()
+            .find(|(key, _)| key == parameter)
+            .map(|(_, value)| value.into_owned())?;
+        let inner = Url::parse(&value).ok()?;
+        if matches!(inner.scheme(), "http" | "https") {
+            return Some(inner.to_string());
+        }
+    }
     None
 }
 
@@ -1787,6 +1831,36 @@ mod tests {
         assert!(accept_downloaded_rules(2, "not json at all").is_err());
         assert!(accept_downloaded_rules(2, r#"{"version": 3}"#).is_err());
         assert!(accept_downloaded_rules(2, r#"{"version": 3, "blocklist": []}"#).is_err());
+    }
+
+    #[test]
+    fn redirect_wrappers_are_unwrapped_and_cleaned() {
+        let (_dir, engine) = test_engine();
+        assert_eq!(
+            engine.clean_text(
+                "https://www.google.com/url?q=https://example.com/p%3Futm_source%3Dnews%26id%3D7&sa=D"
+            ),
+            "https://example.com/p?id=7"
+        );
+        assert_eq!(
+            engine.clean_text(
+                "https://l.facebook.com/l.php?u=https%3A%2F%2Fexample.com%2Fa%3Ffbclid%3Dx"
+            ),
+            "https://example.com/a"
+        );
+        assert_eq!(
+            engine.clean_text("https://out.reddit.com/r?url=https%3A%2F%2Fexample.com%2Fb"),
+            "https://example.com/b"
+        );
+        // A search page is not a wrapper.
+        assert_eq!(
+            engine.clean_text("https://www.google.com/search?q=rust"),
+            "https://www.google.com/search?q=rust"
+        );
+        // A wrapper around something that is not a web address stays put.
+        assert!(engine
+            .clean_text("https://out.reddit.com/t3?url=javascript%3Aalert(1)")
+            .starts_with("https://out.reddit.com/"));
     }
 
     #[test]
