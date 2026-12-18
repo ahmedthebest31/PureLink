@@ -274,6 +274,32 @@ fn open_engine(options: &Options) -> Result<Engine, String> {
 }
 
 /// Read the text a one-shot command should work on.
+/// Split a stdin payload into the entries to clean, one per non-empty line.
+fn split_input_lines(text: &str) -> Vec<String> {
+    text.lines()
+        .map(|line| line.trim_end_matches('\r').trim().to_string())
+        .filter(|line| !line.is_empty())
+        .collect()
+}
+
+/// Everything a `clean` run should process, in order.
+fn clean_inputs(options: &Options, words: &[String]) -> Result<Vec<String>, String> {
+    if !words.is_empty() {
+        return Ok(vec![words.join(" ")]);
+    }
+    if options.clipboard {
+        return read_clipboard()
+            .map(|text| vec![text])
+            .ok_or_else(|| "cannot read the clipboard".to_string());
+    }
+    let mut text = String::new();
+    io::stdin()
+        .lock()
+        .read_to_string(&mut text)
+        .map_err(|err| format!("cannot read stdin: {err}"))?;
+    Ok(split_input_lines(&text))
+}
+
 fn input_text(options: &Options, words: &[String]) -> Result<String, String> {
     if !words.is_empty() {
         return Ok(words.join(" "));
@@ -309,20 +335,26 @@ fn emit(options: &Options, value: &str, kind: CleanKind) -> Result<u8, String> {
 fn run_once(engine: &Engine, options: &Options, command: &Command) -> Result<u8, String> {
     match command {
         Command::Clean(words) => {
-            let input = input_text(options, words)?;
-            if options.explain {
-                let (result, notes) = engine.process_explained(&input);
-                println!("{}", result.text);
-                if notes.is_empty() {
-                    println!("  nothing to change");
-                }
-                for note in &notes {
-                    println!("  {note}");
-                }
-                return Ok(0);
+            let inputs = clean_inputs(options, words)?;
+            if inputs.len() > 1 && options.copy {
+                return Err("cannot copy several results to the clipboard".to_string());
             }
-            let result = engine.process(&input);
-            emit(options, &result.text, result.kind)
+            for input in &inputs {
+                if options.explain {
+                    let (result, notes) = engine.process_explained(input);
+                    println!("{}", result.text);
+                    if notes.is_empty() {
+                        println!("  nothing to change");
+                    }
+                    for note in &notes {
+                        println!("  {note}");
+                    }
+                    continue;
+                }
+                let result = engine.process(input);
+                emit(options, &result.text, result.kind)?;
+            }
+            Ok(0)
         }
         Command::Smart(words) => {
             let input = input_text(options, words)?;
@@ -1415,6 +1447,17 @@ mod tests {
 
     fn args(items: &[&str]) -> Vec<OsString> {
         items.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn stdin_lines_are_split_into_entries() {
+        let split =
+            split_input_lines("https://a.com/?utm_source=x\n\nhttps://b.com/?utm_source=y\r\n  \n");
+        assert_eq!(
+            split,
+            vec!["https://a.com/?utm_source=x", "https://b.com/?utm_source=y"]
+        );
+        assert!(split_input_lines("\n\n").is_empty());
     }
 
     #[test]
