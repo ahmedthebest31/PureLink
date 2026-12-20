@@ -100,6 +100,14 @@ jobs:
   build:
     name: Build ${{ matrix.target }}
     needs: [checks, version-check, windows-check]
+    # A skipped dependency skips its dependents, and version-check is skipped for
+    # a manual run, so the condition is spelled out: every check that ran has to
+    # have passed, and the tag guard may be the one that was skipped.
+    if: |
+      always() &&
+      needs.checks.result == 'success' &&
+      needs.windows-check.result == 'success' &&
+      (needs.version-check.result == 'success' || needs.version-check.result == 'skipped')
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
