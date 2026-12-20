@@ -934,6 +934,10 @@ pub(crate) fn run_daemon(options: &Options) -> Result<u8, String> {
                             // so the loop stops rewriting at a clipboard that will
                             // not take it.
                             last_text = original;
+                            // And drop the result: it was computed under the rules in
+                            // force at the first attempt, and the user copying this
+                            // link again later has to get a fresh clean.
+                            refused_write = None;
                         }
                         if !clipboard_warned {
                             clipboard_warned = true;
