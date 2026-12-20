@@ -631,6 +631,21 @@ pub(crate) fn run_daemon(options: &Options) -> Result<u8, String> {
             // A failed refresh must not turn into a busy loop: an hour, then try
             // again.
             thread::sleep(Duration::from_secs(60 * 60));
+            continue;
+        }
+        // A successful refresh normally moves the stamp, so the next pass sleeps
+        // the rest of the week. It does not always: the stamp write is
+        // best-effort, so a read-only config directory, a full disk or a lock on
+        // the file leaves it where it was - and before the epoch `unix_now` is
+        // zero, which means "never refreshed". Recomputing then answered "now"
+        // again and fetched at once, over and over, limited only by the HTTP
+        // timeout: the host and the disk hammered for as long as the daemon ran.
+        let after = purelink::rules_refresh_in(
+            purelink::unix_now(),
+            ticker_engine.config().rules_updated_at,
+        );
+        if after == 0 {
+            thread::sleep(Duration::from_secs(60 * 60));
         }
     });
 

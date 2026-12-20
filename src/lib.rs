@@ -469,7 +469,9 @@ pub fn unix_now() -> u64 {
 ///
 /// `updated_at` is [`Config::rules_updated_at`], so zero - never refreshed - is
 /// due immediately. Pure, because the answer is the whole feature: the daemon
-/// sleeps for it and the README promises it.
+/// sleeps for it and the README promises it. It says "due", not "fetch now": a
+/// caller that has just refreshed has to notice when the answer is still zero and
+/// back off, or a stamp that does not advance becomes a request loop.
 pub fn rules_refresh_in(now: u64, updated_at: u64) -> u64 {
     // Zero is "never refreshed". So is a stamp further ahead than a whole period:
     // a clock that was wrong at the moment of one successful refresh and was then
@@ -2635,8 +2637,10 @@ mod tests {
         // as never refreshed, so the list is not frozen until real time catches up.
         assert_eq!(rules_refresh_in(now, now + 10 * DAY), 0);
         assert!(rules_refresh_due(now, now + 10 * DAY));
-        // Before the epoch `unix_now` is zero, which means never: due, not a spin
-        // of one-week sleeps and not an instant refresh loop.
+        // Before the epoch `unix_now` is zero, which means never: due at once. The
+        // function only says "due" - the daemon's ticker is what keeps a stamp that
+        // will not advance from becoming a request loop, by waiting an hour after a
+        // refresh that did not move it.
         assert_eq!(rules_refresh_in(0, 0), 0);
     }
     use base64::engine::general_purpose::URL_SAFE_NO_PAD as TEST_URL_SAFE;
