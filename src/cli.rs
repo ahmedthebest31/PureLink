@@ -257,8 +257,12 @@ pub fn run(args: Vec<OsString>) -> ExitCode {
         Ok(code) => ExitCode::from(code),
         Err(message) => {
             // A second copy losing the lock is normal and expected: the launch
-            // agent on macOS starts one as soon as it is loaded. Exit quietly.
+            // agent on macOS and the Run key on Windows both start one at login.
+            // Say so only when a person could be reading it.
             if daemon && message == ALREADY_RUNNING {
+                if started_from_a_terminal() {
+                    eprintln!("{ALREADY_RUNNING}");
+                }
                 return ExitCode::SUCCESS;
             }
             eprintln!("error: {message}");
@@ -736,6 +740,42 @@ fn bind_console_handles(output_missing: bool, error_missing: bool) {
 /// streams.
 #[cfg(not(target_os = "windows"))]
 fn attach_console() {}
+
+/// Whether this process was started from a terminal, so a line printed on the way
+/// out would actually be read.
+///
+/// A login item and the Run key start the daemon with no terminal at all; a person
+/// who types `purelink` does.
+#[cfg(target_os = "windows")]
+fn started_from_a_terminal() -> bool {
+    use windows_sys::Win32::System::Console::{
+        AttachConsole, GetStdHandle, ATTACH_PARENT_PROCESS, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE,
+    };
+
+    // SAFETY: no pointers cross this boundary except the ones inside
+    // bind_console_handles, which are documented there.
+    unsafe {
+        if !handle_is_missing(GetStdHandle(STD_OUTPUT_HANDLE)) {
+            // A console, or a file a shell redirected to.
+            return true;
+        }
+        if AttachConsole(ATTACH_PARENT_PROCESS) == 0 {
+            return false;
+        }
+        // Attached: give the missing handles somewhere to go before printing.
+        let output_missing = handle_is_missing(GetStdHandle(STD_OUTPUT_HANDLE));
+        let error_missing = handle_is_missing(GetStdHandle(STD_ERROR_HANDLE));
+        bind_console_handles(output_missing, error_missing);
+        true
+    }
+}
+
+/// The same question on the other platforms, where the answer is the terminal.
+#[cfg(not(target_os = "windows"))]
+fn started_from_a_terminal() -> bool {
+    use std::io::IsTerminal;
+    std::io::stdout().is_terminal() || std::io::stderr().is_terminal()
+}
 
 /// Read the clipboard, if the platform lets us.
 fn read_clipboard() -> Option<String> {
