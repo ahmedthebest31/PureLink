@@ -73,13 +73,14 @@ The Go implementation is not lost: it is preserved on the `legacy-go` branch and
 
 ## Architecture
 
-One library, one binary, eight files:
+One library, one binary, nine files:
 
 | Path | Responsibility |
 | --- | --- |
 | `src/lib.rs` | The engine: `Config`, the `Engine` struct, URL cleaning rules, smart commands, link transformers, developer tools, the rules updater, the release checker. Unit tests live in the same file. |
 | `src/cli.rs` | Argument parsing and the one-shot and piped modes |
 | `src/daemon.rs` | The tray daemon: single-instance lock, clipboard watcher, menu dispatch, updater workers |
+| `src/session.rs` | What a run needs before it does anything: the parsed options and the engine |
 | `src/platform.rs` | Console, clipboard, dialogs, notifications and the helper processes they spawn |
 | `src/autostart.rs` | The login entry: launchd agent, XDG desktop entry, Run key |
 | `src/tray.rs` | Tray icon, menu model, platform event pump |
