@@ -245,10 +245,16 @@ pub fn run(args: Vec<OsString>) -> ExitCode {
         attach_console();
     }
 
+    let daemon = matches!(command, Command::Tray);
     match dispatch(&options, &command) {
         Ok(code) => ExitCode::from(code),
         Err(message) => {
             eprintln!("error: {message}");
+            // A daemon that cannot start has no terminal to complain on: the
+            // window is the only place the user will see it.
+            if daemon {
+                message_error(APP_NAME, &message);
+            }
             ExitCode::from(EXIT_FAILURE)
         }
     }
