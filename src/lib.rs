@@ -1737,11 +1737,11 @@ fn clean_fragment(fragment: &str, snapshot: &Snapshot) -> Option<(String, Vec<St
         Some(rest) => ("?", rest),
         None => ("", fragment),
     };
-    let pieces: Vec<&str> = body.split('&').collect();
-    if pieces
-        .iter()
-        .any(|piece| piece.is_empty() || !piece.contains('='))
-    {
+    // An empty piece is a stray `&` - `#utm_source=x&` has one - and skipping it
+    // is what lets the parameter before it be stripped. A piece with no `=` is
+    // still a reason to leave the whole fragment alone.
+    let pieces: Vec<&str> = body.split('&').filter(|piece| !piece.is_empty()).collect();
+    if pieces.iter().any(|piece| !piece.contains('=')) {
         return None;
     }
     let mut kept: Vec<&str> = Vec::new();
