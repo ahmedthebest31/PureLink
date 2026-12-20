@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command as ProcessCommand;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Sender};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -157,6 +157,10 @@ fn restart_decision(
     }
 }
 
+/// How many times a stopped clipboard thread is replaced before the loop stops
+/// trying and says so.
+const WORKER_RESPAWNS: u32 = 3;
+
 /// How many good reads a replacement needs before its trial is over.
 const TRIAL_READS: u32 = 10;
 
@@ -269,6 +273,107 @@ enum CleanOutcome {
     /// or it could not be read. Nothing was written and the next poll cleans what
     /// is really there.
     Replaced,
+}
+
+/// Tells the loop the clipboard thread is gone, however it went.
+///
+/// A `Drop` guard rather than a message at the end of the thread: a panic unwinds
+/// through it just the same, and a thread that simply returns says so too. Without
+/// it the loop keeps `busy` set, never sends another read, and the tray keeps
+/// answering while nothing is ever cleaned again - a process that looks alive and
+/// does nothing.
+struct GoneOnExit(Arc<AtomicBool>);
+
+impl Drop for GoneOnExit {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+/// The clipboard thread and the channels the loop talks to it over.
+struct Workers {
+    jobs: Sender<ClipboardJob>,
+    done: Receiver<ClipboardDone>,
+    gone: Arc<AtomicBool>,
+}
+
+impl Workers {
+    /// Start the clipboard thread over `engine`.
+    fn spawn(engine: Arc<Engine>) -> Self {
+        Self::spawn_with(move |job| {
+            Some(match job {
+                ClipboardJob::Read => ClipboardDone::Read(read_clipboard_state()),
+                ClipboardJob::Clean(text) => {
+                    let result = engine.clean(&text);
+                    // Confirm and write here, not in the loop: the loop must never
+                    // block on arboard, and the answer the user cares about is
+                    // whether the clipboard still holds what was cleaned.
+                    let outcome = if result.text == text {
+                        CleanOutcome::Unchanged
+                    } else {
+                        match read_clipboard_state() {
+                            ClipboardRead::Text(current) if current == text => {
+                                if write_clipboard(&result.text) {
+                                    CleanOutcome::Written
+                                } else {
+                                    CleanOutcome::Refused
+                                }
+                            }
+                            _ => CleanOutcome::Replaced,
+                        }
+                    };
+                    ClipboardDone::Cleaned {
+                        original: text,
+                        result,
+                        outcome,
+                    }
+                }
+            })
+        })
+    }
+
+    /// Start a thread whose handler is given, so a test can make it stop.
+    fn spawn_with<F>(mut handle: F) -> Self
+    where
+        F: FnMut(ClipboardJob) -> Option<ClipboardDone> + Send + 'static,
+    {
+        let (jobs, job_rx) = mpsc::channel::<ClipboardJob>();
+        let (done, done_rx) = mpsc::channel::<ClipboardDone>();
+        let gone = Arc::new(AtomicBool::new(false));
+        let thread_gone = Arc::clone(&gone);
+        thread::spawn(move || {
+            let _gone = GoneOnExit(thread_gone);
+            for job in job_rx {
+                let Some(answer) = handle(job) else {
+                    continue;
+                };
+                if done.send(answer).is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            jobs,
+            done: done_rx,
+            gone,
+        }
+    }
+
+    /// Hand a job over. False means the thread is no longer there.
+    fn send(&self, job: ClipboardJob) -> bool {
+        self.jobs.send(job).is_ok()
+    }
+
+    /// What the thread finished since the last pass.
+    fn next_answer(&self) -> Option<ClipboardDone> {
+        self.done.try_recv().ok()
+    }
+
+    /// Whether the thread has stopped. Answering twice gives the same answer: the
+    /// loop asks on every pass.
+    fn is_gone(&self) -> bool {
+        self.gone.load(Ordering::Relaxed)
+    }
 }
 
 /// Notices the daemon main loop shows on behalf of worker threads.
@@ -453,44 +558,11 @@ pub(crate) fn run_daemon(options: &Options) -> Result<u8, String> {
     // timeout at all, so reading from this loop meant one frozen clipboard owner
     // could hold the daemon - tray and menu included - for half a minute per
     // poll. Requests go out one at a time and the ticks in between are skipped.
-    let (jobs, job_rx) = mpsc::channel::<ClipboardJob>();
-    let (done, done_rx) = mpsc::channel::<ClipboardDone>();
-    let worker_engine = Arc::clone(&engine);
-    thread::spawn(move || {
-        for job in job_rx {
-            let answer = match job {
-                ClipboardJob::Read => ClipboardDone::Read(read_clipboard_state()),
-                ClipboardJob::Clean(text) => {
-                    let result = worker_engine.clean(&text);
-                    // Confirm and write here, not in the loop: the loop must never
-                    // block on arboard, and the answer the user cares about is
-                    // whether the clipboard still holds what was cleaned.
-                    let outcome = if result.text == text {
-                        CleanOutcome::Unchanged
-                    } else {
-                        match read_clipboard_state() {
-                            ClipboardRead::Text(current) if current == text => {
-                                if write_clipboard(&result.text) {
-                                    CleanOutcome::Written
-                                } else {
-                                    CleanOutcome::Refused
-                                }
-                            }
-                            _ => CleanOutcome::Replaced,
-                        }
-                    };
-                    ClipboardDone::Cleaned {
-                        original: text,
-                        result,
-                        outcome,
-                    }
-                }
-            };
-            if done.send(answer).is_err() {
-                break;
-            }
-        }
-    });
+    let mut workers = Workers::spawn(Arc::clone(&engine));
+    // How many times the thread has been replaced, so a panic that repeats does
+    // not become a restart loop of its own.
+    let mut respawns = 0u32;
+    let mut worker_warned = false;
     // One job in flight at a time: the thread is busy until it answers, so a
     // frozen clipboard owner costs a poll instead of the loop.
     let mut busy = false;
@@ -559,8 +631,25 @@ pub(crate) fn run_daemon(options: &Options) -> Result<u8, String> {
             }
         }
 
+        // A clipboard thread that stopped would otherwise leave `busy` set for
+        // ever: no read is sent again, so no answer arrives, so nothing notices.
+        if workers.is_gone() {
+            busy = false;
+            if respawns < WORKER_RESPAWNS {
+                respawns += 1;
+                warn("the clipboard thread stopped; starting a new one");
+                workers = Workers::spawn(Arc::clone(&engine));
+            } else if !worker_warned {
+                worker_warned = true;
+                message_error(
+                    "Clipboard",
+                    "PureLink's clipboard thread kept stopping. Restart PureLink.",
+                );
+            }
+        }
+
         // What the clipboard thread finished since the last pass.
-        if let Ok(answer) = done_rx.try_recv() {
+        if let Some(answer) = workers.next_answer() {
             busy = false;
             match answer {
                 ClipboardDone::Read(read) => {
@@ -625,7 +714,7 @@ pub(crate) fn run_daemon(options: &Options) -> Result<u8, String> {
                                 // reads again while it runs and answers with the
                                 // text the clean is about to replace.
                                 job_writes = clipboard_writes();
-                                if jobs.send(ClipboardJob::Clean(text.clone())).is_ok() {
+                                if workers.send(ClipboardJob::Clean(text.clone())) {
                                     busy = true;
                                 } else {
                                     last_text = text;
@@ -691,7 +780,7 @@ pub(crate) fn run_daemon(options: &Options) -> Result<u8, String> {
             // written where a job is handed over: overwriting it while a clean
             // was out made the clean look fresh after a tool had written.
             job_writes = clipboard_writes();
-            busy = jobs.send(ClipboardJob::Read).is_ok();
+            busy = workers.send(ClipboardJob::Read);
         }
 
         // A display restart takes the clipboard connection with it, and arboard
@@ -1282,6 +1371,36 @@ mod tests {
         );
         // No address at all: nothing to pass on.
         assert_eq!(handoff_bus_address(None, Some(login)), None);
+    }
+
+    #[test]
+    fn a_clipboard_thread_that_panics_is_noticed_and_can_be_replaced() {
+        // The thread stops the way a panic stops it: nothing is sent back, and the
+        // loop has to find out on its own. Before this it kept `busy` set, sent no
+        // read ever again, and the tray answered while nothing was cleaned.
+        let workers = Workers::spawn_with(|_job| panic!("the clipboard thread died"));
+        assert!(workers.send(ClipboardJob::Read));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !workers.is_gone() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(workers.is_gone());
+        assert!(!workers.send(ClipboardJob::Read));
+
+        // And the replacement the loop starts is a working one.
+        let replacement =
+            Workers::spawn_with(|_job| Some(ClipboardDone::Read(ClipboardRead::Empty)));
+        assert!(replacement.send(ClipboardJob::Read));
+        let mut answer = None;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while answer.is_none() && Instant::now() < deadline {
+            answer = replacement.next_answer();
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(matches!(
+            answer,
+            Some(ClipboardDone::Read(ClipboardRead::Empty))
+        ));
     }
 
     #[test]
