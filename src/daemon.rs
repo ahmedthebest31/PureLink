@@ -227,6 +227,9 @@ pub(crate) fn run_daemon(options: &Options) -> Result<u8, String> {
     let mut paused = false;
     let mut last_text = read_clipboard().unwrap_or_default();
     let mut next_clipboard = Instant::now();
+    // A clipboard another program is holding refuses the write; say so once
+    // rather than rewriting and beeping at it every tick.
+    let mut clipboard_warned = false;
     let mut next_sync = Instant::now() + Duration::from_millis(250);
 
     loop {
@@ -263,11 +266,26 @@ pub(crate) fn run_daemon(options: &Options) -> Result<u8, String> {
                 if !text.is_empty() && text != last_text {
                     let result = engine.clean(&text);
                     if result.text != text {
-                        write_clipboard(&result.text);
-                        last_text = result.text.clone();
-                        tray.sync_history(&engine.config().history);
-                        if engine.config().sound {
-                            beep();
+                        if write_clipboard(&result.text) {
+                            last_text = result.text.clone();
+                            clipboard_warned = false;
+                            tray.sync_history(&engine.config().history);
+                            if engine.config().sound {
+                                beep();
+                            }
+                        } else {
+                            // The write was refused, so the raw link is still
+                            // there. Record that, or every tick would clean,
+                            // rewrite and beep at a clipboard that cannot take
+                            // it.
+                            last_text = text;
+                            if !clipboard_warned {
+                                clipboard_warned = true;
+                                message_error(
+                                    "Clipboard",
+                                    "The cleaned link could not be written back: another program is holding the clipboard.",
+                                );
+                            }
                         }
                     } else {
                         last_text = text;
