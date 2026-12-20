@@ -35,6 +35,10 @@ const RESTART_ENV: &str = "PURELINK_RESTART";
 /// that keeps dropping the connection cannot turn into a restart loop.
 const CLIPBOARD_RESTART_ENV: &str = "PURELINK_CLIPBOARD_RESTART";
 
+/// Carries the pause state into a replacement, which would otherwise come back
+/// unpaused and reset the status line.
+const PAUSED_ENV: &str = "PURELINK_PAUSED";
+
 /// Whether this process is a replacement that has not yet read the clipboard.
 ///
 /// A process started by the daemon to get its clipboard back may restart itself
@@ -306,7 +310,15 @@ pub(crate) fn run_daemon(options: &Options) -> Result<u8, String> {
         REPLACEMENT_ON_TRIAL.store(true, Ordering::Relaxed);
     }
 
-    let mut paused = false;
+    // A replacement comes back the way it went: pause is not something a recovery
+    // may quietly undo, and the status line has to say which state it is in.
+    let mut paused = std::env::var_os(PAUSED_ENV).is_some_and(|value| value == "1");
+    tray.set_paused(paused);
+    tray.set_status_text(if paused {
+        "Status: Paused"
+    } else {
+        "Status: Active"
+    });
     let mut last_text = read_clipboard().unwrap_or_default();
     let mut next_clipboard = Instant::now();
     // A clipboard another program is holding refuses the write; say so once
@@ -431,7 +443,7 @@ pub(crate) fn run_daemon(options: &Options) -> Result<u8, String> {
         // rebuilds the tray as well - the same restart broke that too.
         if clipboard_lost && clipboard_worked && !restart_tried && display_ready() {
             restart_tried = true;
-            if restart_for_clipboard() {
+            if restart_for_clipboard(paused) {
                 return Ok(0);
             }
         }
@@ -475,7 +487,7 @@ fn build_tray(engine: &Engine, attempts: u32) -> Result<Tray, String> {
 /// replacement does not start another one: it says what happened and keeps
 /// running, so a display that keeps dropping the connection cannot turn into a
 /// restart loop.
-fn restart_for_clipboard() -> bool {
+fn restart_for_clipboard(paused: bool) -> bool {
     if REPLACEMENT_ON_TRIAL.load(Ordering::Relaxed) {
         message_error(
             "Clipboard",
@@ -490,7 +502,8 @@ fn restart_for_clipboard() -> bool {
     command
         .args(std::env::args_os().skip(1))
         .env(RESTART_ENV, "1")
-        .env(CLIPBOARD_RESTART_ENV, "1");
+        .env(CLIPBOARD_RESTART_ENV, "1")
+        .env(PAUSED_ENV, if paused { "1" } else { "0" });
     // A session bus in an abstract socket belongs to whatever launched this
     // process and dies with it, so passing it on hands the replacement a bus that
     // is already gone. The login session's bus has a path under XDG_RUNTIME_DIR,
