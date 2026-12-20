@@ -113,6 +113,8 @@ enum Notice {
         silent: bool,
     },
     Installed(Result<PathBuf, String>),
+    /// "Clear Data & History" was confirmed on a worker and the reset is done.
+    Cleared,
 }
 
 /// Run `work` on its own thread and report the notice back to the daemon loop.
@@ -159,18 +161,40 @@ fn spawn_update_check(engine: Arc<Engine>, sender: Sender<Notice>, silent: bool,
     });
 }
 
-/// Spawn a worker that downloads and swaps in a release binary.
-fn spawn_install(
+/// Ask whether to install the waiting release, then do it.
+///
+/// The question and the download both happen off the daemon loop, so the watcher
+/// keeps watching and the menu keeps answering while the box is on screen.
+fn spawn_update_offer(
     engine: Arc<Engine>,
     sender: Sender<Notice>,
-    url: String,
+    current: String,
+    latest: String,
+    url: Option<String>,
     checksum: Option<String>,
 ) {
-    spawn_worker(engine, sender, move |engine| {
+    thread::spawn(move || {
+        let body = format!(
+            "You are on {current}. Update {latest} is available.\nDo you want to download and install it now?"
+        );
+        if !confirm("Update Available", &body) {
+            let _ = engine.skip_version(&latest);
+            return;
+        }
+        let Some(url) = url else {
+            let _ = sender.send(Notice::Error {
+                title: "Update Error".to_string(),
+                body: format!(
+                    "No compatible binary found for {} in this release.",
+                    purelink::host_target()
+                ),
+            });
+            return;
+        };
         let result = engine
             .download_and_install(&url, checksum.as_deref())
             .map_err(|err| err.to_string());
-        Notice::Installed(result)
+        let _ = sender.send(Notice::Installed(result));
     });
 }
 
@@ -564,30 +588,21 @@ fn show_notice(
                         tray.set_update_available(&latest);
                         return None;
                     }
-                    let body = format!(
-                        "You are on {current}. Update {latest} is available.\nDo you want to download and install it now?"
+                    // Asked on a worker: a modal box on this thread stops the
+                    // watcher and the menu until it is dismissed.
+                    spawn_update_offer(
+                        Arc::clone(engine),
+                        sender.clone(),
+                        current,
+                        latest,
+                        asset.map(|asset| asset.browser_download_url),
+                        checksum,
                     );
-                    if !confirm("Update Available", &body) {
-                        let _ = engine.skip_version(&latest);
-                        return None;
-                    }
-                    match asset {
-                        Some(asset) => spawn_install(
-                            Arc::clone(engine),
-                            sender.clone(),
-                            asset.browser_download_url,
-                            checksum,
-                        ),
-                        None => message_error(
-                            "Update Error",
-                            &format!(
-                                "No compatible binary found for {} in this release.",
-                                purelink::host_target()
-                            ),
-                        ),
-                    }
                 }
             }
+        }
+        Notice::Cleared => {
+            message("Data Cleared", "Cleaned count and history have been reset.");
         }
         Notice::Installed(result) => match result {
             Ok(exe) => {
@@ -679,17 +694,25 @@ fn handle_action(
         Action::ClearData => {
             // The counter and the history are gone for good, so ask first - the
             // updater asks before it changes anything, and this destroys more.
-            if confirm(
-                "Clear Data & History",
-                "This resets the cleaned count and the recent history. The settings and the filter rules are kept. Continue?",
-            ) {
+            // Asked on a worker, like the update offer: the loop is the only
+            // thread that pumps the tray and watches the clipboard.
+            let engine = Arc::clone(engine);
+            let sender = sender.clone();
+            thread::spawn(move || {
+                if !confirm(
+                    "Clear Data & History",
+                    "This resets the cleaned count and the recent history. The settings and the filter rules are kept. Continue?",
+                ) {
+                    return;
+                }
                 let _ = engine.mutate_config(|config| {
                     config.total_cleaned = 0;
                     config.history.clear();
                 });
-                tray.sync(&engine.config());
-                message("Data Cleared", "Cleaned count and history have been reset.");
-            }
+                // The menu follows from the next sync, which compares the history
+                // it shows with the one in the config.
+                let _ = sender.send(Notice::Cleared);
+            });
         }
         Action::ToggleWslMode => {
             toggle_flag(engine, |config| &mut config.wsl_mode, true);
