@@ -545,7 +545,10 @@ fn show_unix_message(title: &str, body: &str) {
         let status = quiet_command("zenity")
             .args(["--info", "--title", title, "--text", body])
             .status();
-        if status.is_err() {
+        // Only a spawn failure used to fall back to the console, so a zenity that
+        // started and exited non-zero - no display, no session bus, which is
+        // exactly when the message matters - dropped it silently.
+        if !matches!(status, Ok(status) if status.success()) {
             warn(&format!("{title}: {body}"));
         }
     }
