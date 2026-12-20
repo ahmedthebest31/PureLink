@@ -669,11 +669,11 @@ pub(crate) fn run_daemon(options: &Options) -> Result<u8, String> {
                     );
                 }
             }
-            Restart::Spawn => {
-                if restart_for_clipboard(&engine, &mut lock, paused) {
-                    return Ok(0);
-                }
-            }
+            Restart::Spawn => match restart_for_clipboard(&engine, &mut lock, paused) {
+                Ok(true) => return Ok(0),
+                Ok(false) => {}
+                Err(err) => return Err(err),
+            },
         }
 
         if Instant::now() >= next_sync {
@@ -715,9 +715,16 @@ fn build_tray(engine: &Engine, attempts: u32) -> Result<Tray, String> {
 /// replacement does not start another one: it says what happened and keeps
 /// running, so a display that keeps dropping the connection cannot turn into a
 /// restart loop.
-fn restart_for_clipboard(engine: &Engine, lock: &mut Option<InstanceLock>, paused: bool) -> bool {
+///
+/// An error means this process no longer holds the lock and cannot take it back:
+/// the caller stops with it rather than watching a clipboard it cannot protect.
+fn restart_for_clipboard(
+    engine: &Engine,
+    lock: &mut Option<InstanceLock>,
+    paused: bool,
+) -> Result<bool, String> {
     let Ok(exe) = std::env::current_exe() else {
-        return false;
+        return Ok(false);
     };
     let mut command = ProcessCommand::new(exe);
     command
@@ -741,7 +748,7 @@ fn restart_for_clipboard(engine: &Engine, lock: &mut Option<InstanceLock>, pause
     let _ = std::fs::remove_file(&ready);
     command.env(READY_ENV, &ready);
     let Ok(mut child) = command.spawn() else {
-        return false;
+        return Ok(false);
     };
     // The lock has to go before the replacement can take it, and it can only
     // report that it is up after taking it.
@@ -761,16 +768,32 @@ fn restart_for_clipboard(engine: &Engine, lock: &mut Option<InstanceLock>, pause
     }
     let _ = std::fs::remove_file(&ready);
     if handed_over {
-        return true;
+        return Ok(true);
     }
-    // It never said it was up. Take the lock back and carry on: a restart that
-    // leaves nothing running is worse than a watcher that has stopped watching.
-    *lock = acquire_lock(engine).ok();
-    message_error(
-        "PureLink",
-        "PureLink could not restart to reconnect to the clipboard. Quit it and start it again.",
-    );
-    false
+    // It never said it was up. Kill it before taking the lock back: a live child
+    // that still holds the lock would leave this process watching with no lock at
+    // all, so a later launch would be told "already running" by a process nobody
+    // can see, and the tray could never come back.
+    let _ = child.kill();
+    let _ = child.wait();
+    // Take the lock back and carry on: a restart that leaves nothing running is
+    // worse than a watcher that has stopped watching.
+    match acquire_lock(engine) {
+        Ok(instance) => {
+            *lock = Some(instance);
+            message_error(
+                "PureLink",
+                "PureLink could not restart to reconnect to the clipboard. Quit it and start it again.",
+            );
+            Ok(false)
+        }
+        // Something else took it while the replacement was being killed. Running
+        // without it would put two watchers on one clipboard, and the visible one
+        // would be the one a later launch reports as already running.
+        Err(err) => Err(format!(
+            "the clipboard connection was lost, and the lock could not be taken back: {err}"
+        )),
+    }
 }
 
 /// Whether the display this process talks to is up again.
