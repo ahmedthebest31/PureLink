@@ -787,8 +787,11 @@ impl Engine {
         // state that was installed but not yet on disk, and both of them wrote the
         // same temp file.
         let mut state = self.write_state();
-        state.install(rules.clone());
+        // Installed only once the write worked: a failed write used to leave the
+        // list in memory ahead of the file until the next restart, so the daemon
+        // cleaned with rules it could not reload.
         write_json_file(&self.rules_path, &rules)?;
+        state.install(rules);
         // This process wrote the file, so it is not a change to pick up.
         state.rules_signature = file_signature(&self.rules_path);
         Ok(())
@@ -1151,9 +1154,12 @@ impl Engine {
         self.set_rules(incoming)
             .map_err(|err| Error::Message(format!("failed to persist rules: {err}")))?;
         // Recorded only once the list is on disk: this is what the next start
-        // reads to decide whether a refresh is due.
+        // reads to decide whether a refresh is due. A failure to record it is not
+        // a failed refresh - the list is in force and on disk - so it is not
+        // reported as one: the cost is a refresh a week from the old stamp, not a
+        // tray that says "Update failed" for an update that worked.
         let now = unix_now();
-        self.mutate_config(|config| config.rules_updated_at = now)?;
+        let _ = self.mutate_config(|config| config.rules_updated_at = now);
         Ok(())
     }
 
