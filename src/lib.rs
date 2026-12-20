@@ -1288,12 +1288,17 @@ fn set_executable(path: &Path) -> Result<()> {
 ///
 /// The bytes go to a sibling file that is renamed into place, so a crash or a
 /// full disk mid-write leaves the previous file intact instead of a truncated
-/// one that the next start would have to throw away.
+/// one that the next start would have to throw away. The sibling is per process,
+/// so two writers cannot share it.
 fn write_json_file<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     let mut text = serde_json::to_string_pretty(value)?;
     text.push('\n');
+    // The temp name carries the pid: two processes can write the same config -
+    // a `purelink config set` beside a running daemon is the normal case - and a
+    // shared name would let one of them write into the other's half-written
+    // file and then rename it into place.
     let mut temp = path.as_os_str().to_os_string();
-    temp.push(".tmp");
+    temp.push(format!(".{}.tmp", std::process::id()));
     let temp = PathBuf::from(temp);
     if let Err(err) = fs::write(&temp, &text) {
         let _ = fs::remove_file(&temp);
