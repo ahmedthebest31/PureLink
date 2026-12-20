@@ -940,6 +940,11 @@ pub(crate) fn run_daemon(options: &Options) -> Result<u8, String> {
             // file by hand, and a new ignore entry used to arrive one link late
             // because the file was only read at startup.
             engine.refresh_config();
+            // A `purelink rules update` beside this process writes the same file:
+            // the blocklist it installs has to reach this daemon too, or the menu
+            // entry the README presents as an immediate refresh does nothing until
+            // the next start.
+            engine.refresh_rules();
             tray.sync(&engine.config());
         }
 

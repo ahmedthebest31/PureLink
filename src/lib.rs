@@ -420,6 +420,9 @@ struct State {
     /// What the settings file looked like when it was last read or written, so
     /// a hand edit can be noticed without parsing the file on every poll.
     config_signature: Option<FileSignature>,
+    /// The same for `rules.json`: `purelink rules update` beside a running daemon
+    /// used to leave it on the old blocklist until it restarted.
+    rules_signature: Option<FileSignature>,
 }
 
 /// What a file looked like the last time this engine read or wrote it.
@@ -545,6 +548,7 @@ impl State {
                 prefixes: Vec::new(),
             }),
             config_signature: None,
+            rules_signature: None,
         };
         state.install(bundled_rules());
         state
@@ -711,6 +715,41 @@ impl Engine {
         installed
     }
 
+    /// Re-read the rule file when another process has written it.
+    ///
+    /// The list was read once, in [`Engine::load`], so `purelink rules update` -
+    /// which the README presents as an immediate refresh - changed the file and
+    /// left a running daemon on the old blocklist until it restarted. The daemon
+    /// calls this on the same quarter-second pass as [`Engine::refresh_config`].
+    pub fn refresh_rules(&self) -> bool {
+        let signature = file_signature(&self.rules_path);
+        if self.read_state().rules_signature == signature {
+            return false;
+        }
+        let text = match fs::read_to_string(&self.rules_path) {
+            Ok(text) => text,
+            // Gone or unreadable: keep the list in force and wait for the next
+            // change rather than falling back under the user.
+            Err(_) => {
+                self.write_state().rules_signature = signature;
+                return false;
+            }
+        };
+        let installed = match serde_json::from_str::<RuleConfig>(&text) {
+            Ok(rules) if !rules.blocklist.is_empty() => {
+                let mut state = self.write_state();
+                state.install(rules);
+                true
+            }
+            // A file that does not parse is left where it is, like the settings
+            // file: it is being written, and the signature is recorded so the parse
+            // is not repeated until it changes again.
+            _ => false,
+        };
+        self.write_state().rules_signature = signature;
+        installed
+    }
+
     /// Mutate the settings through `f`, persist them, and return the new
     /// snapshot. Used by every tray toggle.
     pub fn mutate_config<F>(&self, f: F) -> Result<Config>
@@ -743,7 +782,10 @@ impl Engine {
         // same temp file.
         let mut state = self.write_state();
         state.install(rules.clone());
-        write_json_file(&self.rules_path, &rules)
+        write_json_file(&self.rules_path, &rules)?;
+        // This process wrote the file, so it is not a change to pick up.
+        state.rules_signature = file_signature(&self.rules_path);
+        Ok(())
     }
 
     /// Clean `input` and report which rule matched.
@@ -1351,7 +1393,9 @@ impl Engine {
         if !self.rules_path.exists() {
             let initial = bundled_rules();
             self.write_state().install(initial.clone());
-            return write_json_file(&self.rules_path, &initial);
+            write_json_file(&self.rules_path, &initial)?;
+            self.write_state().rules_signature = file_signature(&self.rules_path);
+            return Ok(());
         }
 
         let text = match fs::read_to_string(&self.rules_path) {
@@ -1363,7 +1407,9 @@ impl Engine {
         };
         match serde_json::from_str::<RuleConfig>(&text) {
             Ok(rules) if !rules.blocklist.is_empty() => {
-                self.write_state().install(rules);
+                let mut state = self.write_state();
+                state.install(rules);
+                state.rules_signature = file_signature(&self.rules_path);
                 Ok(())
             }
             Ok(_) => {
@@ -1381,7 +1427,11 @@ impl Engine {
 
     /// Fall back to the rules compiled into this build.
     fn use_bundled_rules(&self) {
-        self.write_state().install(bundled_rules());
+        let mut state = self.write_state();
+        state.install(bundled_rules());
+        // The file is recorded as seen even though it was not used: otherwise every
+        // quarter-second pass would read and parse it again.
+        state.rules_signature = file_signature(&self.rules_path);
     }
 
     fn read_state(&self) -> RwLockReadGuard<'_, State> {
@@ -2508,6 +2558,36 @@ pub fn is_newer_version(current: &str, latest: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_rule_file_written_by_another_process_is_picked_up() {
+        let dir = TempDir::new();
+        let engine = Engine::with_dir(&dir.0).expect("engine");
+        engine.load().expect("load");
+        // A parameter the bundled list does not know.
+        assert_eq!(
+            engine.clean("https://example.com/?mytoken=1").text,
+            "https://example.com/?mytoken=1"
+        );
+        // Another process - `purelink rules update`, in practice - appends it.
+        let mut rules: RuleConfig =
+            serde_json::from_str(&std::fs::read_to_string(engine.rules_path()).expect("rules"))
+                .expect("parsed");
+        rules.blocklist.push("mytoken".to_string());
+        std::fs::write(
+            engine.rules_path(),
+            serde_json::to_string_pretty(&rules).expect("json"),
+        )
+        .expect("write");
+        // The daemon's quarter-second pass picks it up.
+        assert!(engine.refresh_rules());
+        assert_eq!(
+            engine.clean("https://example.com/?mytoken=1").text,
+            "https://example.com/"
+        );
+        // Nothing has changed since, so there is nothing to do.
+        assert!(!engine.refresh_rules());
+    }
 
     #[test]
     fn the_rule_refresh_is_due_seven_days_after_the_last_one() {
