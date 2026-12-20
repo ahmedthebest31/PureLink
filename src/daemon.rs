@@ -649,14 +649,14 @@ pub(crate) fn run_daemon(options: &Options) -> Result<u8, String> {
     #[cfg(target_os = "windows")]
     set_dialog_parent(tray.window_handle());
     // The login entry belongs beside the settings it starts: `--config-dir`
-    // used to move the config and leave the autostart entry on the default one.
+    // moves both.
     let autostart = Autostart::new(engine.config_path().parent());
     let startup_enabled = autostart.is_enabled();
     tray.set_startup_checked(startup_enabled);
-    // A winget upgrade or a download from the releases page leaves the old
-    // startup entry pointing at the copy that used to be installed. That copy
-    // then starts with Windows, the new one exits with "already running", and
-    // the tray the user sees is the old build. Point the entry at this binary.
+    // A winget upgrade or a download from the releases page leaves the startup
+    // entry pointing at the previous install. That copy then starts with Windows,
+    // the new one exits with "already running", and the tray the user sees is the
+    // old build. Point the entry at this binary.
     if startup_enabled {
         if let Err(err) = autostart.enable() {
             warn(&format!("could not refresh the startup entry: {err}"));
@@ -744,7 +744,7 @@ pub(crate) fn run_daemon(options: &Options) -> Result<u8, String> {
 
 /// Everything the clipboard watcher remembers between passes.
 ///
-/// One field per thing the loop used to keep as a local, each with what it guards, so
+/// One field per thing the pass keeps between calls, each with what it guards, so
 /// the watcher can be read without scrolling through the loop body.
 struct Watcher {
     engine: Arc<Engine>,
@@ -938,7 +938,7 @@ impl Watcher {
                             if !text.is_empty() && text != self.last_text {
                                 // The cleaning runs on the worker too: with
                                 // Unshorten on it is a HEAD plus a GET fallback,
-                                // seconds each, and a short link used to freeze the
+                                // seconds each, so a short link must not freeze the
                                 // tray for all of them.
                                 // One job in flight: the clean counts, or the loop
                                 // reads again while it runs and answers with the
@@ -1158,8 +1158,8 @@ impl Watcher {
             self.next_sync = now + Duration::from_millis(250);
             // A setting edited in the file while the daemon runs is read here,
             // before the menu is synced: the README tells the user to edit the
-            // file by hand, and a new ignore entry used to arrive one link late
-            // because the file was only read at startup.
+            // file by hand, and a new ignore entry has to take effect on the next
+            // pass, not the next start.
             self.engine.refresh_config();
             // A `purelink rules update` beside this process writes the same file:
             // the blocklist it installs has to reach this daemon too, or the menu
@@ -1474,12 +1474,12 @@ fn handle_action(
             });
         }
         // The same delivery as every other clipboard tool: a history entry that
-        // could not be copied used to ring as if it had been, because the result
-        // of the write was dropped on the floor.
+        // could not be copied must not ring as if it had been, so the result of
+        // the write is delivered, not dropped.
         Action::HistoryItem(entry) => deliver_to_clipboard(Ok(entry), sound),
         // Both go through the same delivery as the developer tools: a clipboard
-        // that is not a number or a username used to produce nothing at all, so
-        // the click looked broken.
+        // that is not a number or a username still delivers its text, so the click
+        // never looks broken.
         Action::WhatsApp => deliver_to_clipboard(
             clipboard_text_within(CLICK_WAIT)
                 .and_then(|text| whatsapp_link(&text).map_err(|err| err.to_string())),
@@ -1552,8 +1552,8 @@ fn handle_action(
                 if converted != text {
                     return Ok(converted);
                 }
-                // Only claim it is already converted when it really is: every word
-                // on the clipboard used to be told it was a WSL path.
+                // Only claim it is already converted when it really is: a word that
+                // is not a WSL path gets converted.
                 if is_wsl_path(&text) {
                     Err("That text is already a WSL path.".to_string())
                 } else {

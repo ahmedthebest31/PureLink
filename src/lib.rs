@@ -24,13 +24,14 @@
 //!
 //! ## Behaviour contract
 //!
-//! The engine began as a port of the Go implementation of PureLink (v3.0.0) and
-//! still shares its config layout, its tracking-parameter list, its smart-command
-//! grammar and its rules endpoint. It is not a line-for-line copy any more: the
-//! cleaning rules have been fixed since (query fragments, host matching, the
-//! spelling of kept parameters), the updater verifies checksums, and the network
-//! paths answer [`Error::Unsupported`] on wasm32. Where behaviour deliberately
-//! differs from the Go build, the function says so.
+//! The engine shares its config layout, its tracking-parameter list, its
+//! smart-command grammar and its rules endpoint with PureLink's Go
+//! implementation (v3.0.0), so a config or a rules file moves between them
+//! untouched. It is not a
+//! line-for-line copy: the cleaning rules are fixed (query fragments, host
+//! matching, the spelling of kept parameters), the updater verifies checksums,
+//! and the network paths answer [`Error::Unsupported`] on wasm32. Where behaviour
+//! deliberately departs from that release, the function says so.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -295,8 +296,8 @@ pub struct Config {
     /// means it never was, and the list in force is the one compiled in.
     ///
     /// Kept in the file rather than in memory: the refresh is due seven days
-    /// after the last one, and a machine that restarts every day used to restart
-    /// the seven-day wait with it, so the list never refreshed at all.
+    /// after the last one, and the clock that counts it has to survive a restart,
+    /// or a machine that reboots daily never reaches the deadline.
     pub rules_updated_at: u64,
 }
 
@@ -467,7 +468,7 @@ struct State {
     /// a hand edit can be noticed without parsing the file on every poll.
     config_signature: Option<FileSignature>,
     /// The same for `rules.json`: `purelink rules update` beside a running daemon
-    /// used to leave it on the old blocklist until it restarted.
+    /// has to take effect without a restart.
     rules_signature: Option<FileSignature>,
     /// A hash of the rule file's bytes as they were last read.
     ///
@@ -653,12 +654,11 @@ pub fn rules_refresh_due(now: u64, updated_at: u64) -> bool {
 
 /// Whether a finished run belongs in the recent history and the counter.
 ///
-/// One rule for every caller, because there used to be two: a single run
-/// recorded only cleaned links, while a batch recorded any line that came out
-/// different, so piping a script counted converted Windows paths and smart
-/// command output as cleaned links. The `history` key is documented as the last
-/// cleaned *links*, and the tray menu that shows it is called "Recent History",
-/// so a link the cleaner changed is the only thing that goes in.
+/// One rule for every caller, whether a run came in alone or as one line of a
+/// batch: the `history` key is documented as the last cleaned *links*, and the
+/// tray menu that shows it is called "Recent History", so a link the cleaner
+/// changed is the only thing that goes in. A converted Windows path or a smart
+/// command's output is neither, so it stays out.
 fn belongs_in_history(result: &CleanResult, original: &str) -> bool {
     result.kind == CleanKind::Url && result.changed(original)
 }
@@ -937,8 +937,8 @@ impl Engine {
             // A file that does not load is not a reason to lose the list in force:
             // the read told us nothing, it did not tell us the rules are wrong. A
             // sync client writing in place, an editor's save or a filesystem error
-            // used to replace eighty names with the sixty-six bundled ones, silently,
-            // while the menu said the list was in force. The bundled rules come back
+            // must not swap the list in force for the sixty-six bundled ones behind
+            // the menu's back. The bundled rules come back
             // only when they are already what is in force, where there is nothing to
             // lose - which is what `load_rules` does at startup, when nothing is.
             Ok(_) => {
@@ -989,9 +989,9 @@ impl Engine {
         // state that was installed but not yet on disk, and both of them wrote the
         // same temp file.
         let mut state = self.write_state();
-        // Installed only once the write worked: a failed write used to leave the
-        // list in memory ahead of the file until the next restart, so the daemon
-        // cleaned with rules it could not reload.
+        // Installed only once the write worked: the list in memory never runs
+        // ahead of the file, so the daemon never cleans with rules it could not
+        // reload.
         write_json_file(&self.rules_path, &rules)?;
         state.install(rules);
         state.rules_are_bundled = false;
@@ -1028,7 +1028,7 @@ impl Engine {
     /// Clean several inputs without recording them.
     ///
     /// The one-shot `--copy` path records once the copy has happened: a refused
-    /// copy used to leave the link in Recent History anyway.
+    /// copy leaves nothing in Recent History.
     pub fn clean_batch_unrecorded(&self, inputs: &[String]) -> Vec<(CleanResult, Vec<String>)> {
         inputs.iter().map(|input| self.clean_once(input)).collect()
     }
@@ -1279,9 +1279,8 @@ impl Engine {
         }
 
         if snapshot.cloud_boost {
-            // Only a share link can be turned into a direct download. Every
-            // dropbox.com URL used to get `?dl=1`, so a pricing page came back
-            // with a parameter that means nothing on it.
+            // Only a share link can be turned into a direct download: `?dl=1` on
+            // any other dropbox.com page is a parameter that means nothing there.
             let dropbox_path = target.url.path();
             // `/scl/fi/` and `/scl/fo/` are the share-link shapes Dropbox has handed
             // out by default for years - a file and a folder - and `dl=1` works on
@@ -1669,9 +1668,9 @@ pub(crate) fn process_path(input: &str, wsl_mode: bool) -> String {
 /// Strip the quotes a shell leaves on a pasted path and use forward slashes.
 ///
 /// Both kinds are stripped in one pass, so a path a shell wrapped twice comes
-/// back bare. This is the one place either of those happens: `process_path` and
-/// `convert_to_wsl` used to spell it differently, and a path wrapped in both
-/// quotes came back with one pair still on it.
+/// back bare. This is the one place either of those happens, so `process_path`
+/// and `convert_to_wsl` cannot disagree about it, and a path wrapped in both
+/// quotes cannot come back with one pair still on it.
 fn unquote_path(input: &str) -> String {
     input
         .trim_matches(|character| character == '"' || character == '\'')

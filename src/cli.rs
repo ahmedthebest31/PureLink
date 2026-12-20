@@ -1,14 +1,13 @@
 //! Command line surface: argument parsing and the one-shot commands.
 //!
-//! The Go build had no command line at all: it only ran as a tray daemon. The
-//! migration spec asks for "interactive/one-shot modes" alongside the daemon, so
-//! this module adds a small, dependency-free argument parser on top of the same
-//! engine. Every cleaning rule, smart command and developer tool exposed here is
+//! PureLink v3.0.0 had no command line: it only ran as a tray daemon. This
+//! module adds a small, dependency-free argument parser on top of the same
+//! engine, for interactive and one-shot use beside the daemon. Every cleaning rule, smart command and developer tool exposed here is
 //! the one the tray uses, so a one-shot run and a clipboard run cannot drift
 //! apart.
 //!
 //! ```text
-//! purelink                       # tray daemon (the Go behaviour)
+//! purelink                       # tray daemon
 //! purelink clean "https://x/?utm_source=a"
 //! purelink command "!wa +201098245058"
 //! purelink config set unshorten true
@@ -473,13 +472,13 @@ fn run_once(engine: &Engine, options: &Options, command: &Command) -> Result<u8,
                 return Err("cannot copy several results to the clipboard".to_string());
             }
             // `--copy` with nothing to copy is a failure, and the tray says so
-            // too: an empty pipe used to exit 0 having printed and copied
+            // too: an empty pipe must not exit 0 having printed and copied
             // nothing.
             if inputs.is_empty() && options.copy {
                 return Err("there was nothing to copy".to_string());
             }
             // `--copy` records the link only once the copy worked, like the daemon:
-            // a refused copy used to leave it in Recent History anyway.
+            // a refused copy leaves nothing in Recent History.
             let copy = options.copy;
             let original = inputs.first().cloned().unwrap_or_default();
             let results = if copy {
@@ -572,8 +571,8 @@ fn run_once(engine: &Engine, options: &Options, command: &Command) -> Result<u8,
         }
         Command::Timestamp => print_result(options, &unix_timestamp(), CleanKind::SmartCommand),
         // Both take their input the way every other tool does, so `--clipboard`
-        // and a pipe reach them too. They used to read the positional words
-        // only, and `--clipboard jwt` printed an empty line and exited 0.
+        // and a pipe reach them too: `--clipboard jwt` prints the token, not an
+        // empty line.
         Command::Jwt(words) => {
             let token = input_text(options, words)?;
             let payload = decode_jwt_payload(&token).map_err(|err| err.to_string())?;
@@ -758,8 +757,8 @@ fn config_value(config: &Config, key: &str) -> Result<String, String> {
 /// Apply one `config set`.
 ///
 /// Returns whether anything actually changed, and refuses keys that do not
-/// exist and keys the application owns: `config set` used to accept any word and
-/// print "updated" even when nothing had been written.
+/// exist and keys the application owns, so `config set` cannot print "updated"
+/// for something it did not write.
 fn apply_config_value(config: &mut Config, key: &str, value: &str) -> Result<bool, String> {
     let before = config.clone();
     let flag = matches!(value, "true" | "1" | "yes" | "on");

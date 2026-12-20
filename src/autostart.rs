@@ -387,8 +387,7 @@ mod tests {
         assert_eq!(xdg_quote("a`b"), r#""a\\`b""#);
         assert_eq!(xdg_quote(r"a\b"), r#""a\\\\b""#);
         // A single percent starts a field code, and the spec escapes a literal one
-        // by doubling it - a config directory called `50%` used to become `50` plus
-        // an invalid code.
+        // by doubling it: a config directory called `50%` has to stay `50%`.
         assert_eq!(xdg_quote("50%"), r#""50%%""#);
     }
 

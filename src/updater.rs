@@ -100,9 +100,9 @@ impl Engine {
     ) -> Result<PathBuf> {
         let exe = std::env::current_exe()
             .map_err(|err| Error::Message(format!("cannot determine executable path: {err}")))?;
-        // One download, one temporary name: two update offers overlapping used to
-        // write the same `<exe>.new.tmp`, so the file renamed into place could be
-        // the other download's - whose checksum was never checked.
+        // One download, one temporary name: two update offers overlapping must not
+        // write the same `<exe>.new.tmp`, or the file renamed into place could be
+        // the other download's, whose checksum was never checked.
         static DOWNLOADS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let number = DOWNLOADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let tmp_path = append_suffix(&exe, &format!(".new.{}.{number}.tmp", std::process::id()));
@@ -338,10 +338,10 @@ pub fn host_target() -> &'static str {
 
 /// Pick the release asset for this platform.
 ///
-/// The name has to match exactly. A `contains` test picked up anything that
+/// The name has to match exactly. A `contains` test would pick up anything that
 /// carried the target triple, a `.tar.gz` next to the binary included, and the
-/// Go-era words were even weaker: any file with "windows" and "amd64" in it
-/// would do.
+/// Go-era `os`/`arch` words are weaker still: any file with "windows" and
+/// "amd64" in it would do.
 ///
 /// The Rust releases name their files `PureLink-<tag>-<target>`, with `.exe` on
 /// Windows. The Go-era `os`/`arch` names are still accepted, so an older release
