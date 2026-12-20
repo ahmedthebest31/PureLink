@@ -1124,7 +1124,12 @@ impl Engine {
     ) -> Result<PathBuf> {
         let exe = std::env::current_exe()
             .map_err(|err| Error::Message(format!("cannot determine executable path: {err}")))?;
-        let tmp_path = append_suffix(&exe, ".new.tmp");
+        // One download, one temporary name: two update offers overlapping used to
+        // write the same `<exe>.new.tmp`, so the file renamed into place could be
+        // the other download's - whose checksum was never checked.
+        static DOWNLOADS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let number = DOWNLOADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp_path = append_suffix(&exe, &format!(".new.{}.{number}.tmp", std::process::id()));
         let old_path = append_suffix(&exe, ".old");
 
         let response = http_request(Method::Get, download_url, Duration::from_secs(600), 10)?;
