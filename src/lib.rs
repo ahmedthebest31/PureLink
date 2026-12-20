@@ -135,22 +135,36 @@ const SHORTENERS: [&str; 28] = [
 pub const BUNDLED_RULES: &str = include_str!("../rules.json");
 
 /// Every failure the engine can report.
+///
+/// Three of them carry something a caller can act on: the real cause of an I/O
+/// or JSON failure, and the one capability a target may not have. Everything
+/// else is a message - a network failure, an update that could not be applied, a
+/// tool that rejected its input - and there is no point pretending otherwise
+/// with a variant per kind: no caller ever branched on those, they were all
+/// printed. The seven variants this replaces were four kinds of string wearing
+/// different hats.
 #[derive(Debug)]
 pub enum Error {
     /// Filesystem failure while reading or writing config, rules or a binary.
     Io(std::io::Error),
     /// Malformed JSON in the config, rules file or an update payload.
     Json(serde_json::Error),
-    /// Transport-level HTTP failure (DNS, TLS, timeout, connection reset).
-    Http(String),
-    /// The update endpoint answered with something unusable.
-    Update(String),
-    /// A developer tool rejected its input.
-    Tool(String),
-    /// Configuration directory could not be resolved or created.
-    Config(String),
     /// The capability is not available on this target (HTTP on wasm32, for example).
     Unsupported,
+    /// A failure whose whole content is what to tell the user.
+    Message(String),
+}
+
+impl Error {
+    /// Put what was being attempted in front of the message.
+    ///
+    /// The cause becomes text here. That is what the two callers that add
+    /// context want - `load` reports "config load: ..." and "rules load: ..." -
+    /// and keeping it as a cause would need an error-context crate this
+    /// dependency-free build does not carry.
+    fn context(self, what: &str) -> Self {
+        Self::Message(format!("{what}: {self}"))
+    }
 }
 
 impl fmt::Display for Error {
@@ -158,11 +172,8 @@ impl fmt::Display for Error {
         match self {
             Self::Io(e) => write!(f, "i/o error: {e}"),
             Self::Json(e) => write!(f, "invalid json: {e}"),
-            Self::Http(e) => write!(f, "network error: {e}"),
-            Self::Update(e) => write!(f, "{e}"),
-            Self::Tool(e) => write!(f, "{e}"),
-            Self::Config(e) => write!(f, "{e}"),
             Self::Unsupported => f.write_str("this operation is not available on this target"),
+            Self::Message(text) => f.write_str(text),
         }
     }
 }
@@ -277,12 +288,12 @@ fn parse_config(text: &str) -> std::result::Result<Config, serde_json::Error> {
 /// or older download leaves it untouched.
 pub fn accept_downloaded_rules(current_version: u64, body: &str) -> Result<RuleConfig> {
     let incoming: RuleConfig = serde_json::from_str(body)
-        .map_err(|err| Error::Update(format!("invalid rule format: {err}")))?;
+        .map_err(|err| Error::Message(format!("invalid rule format: {err}")))?;
     if incoming.blocklist.is_empty() {
-        return Err(Error::Update("downloaded rules are empty".to_string()));
+        return Err(Error::Message("downloaded rules are empty".to_string()));
     }
     if incoming.version < current_version {
-        return Err(Error::Update(format!(
+        return Err(Error::Message(format!(
             "downloaded rules are version {} and the local copy is version {}; keeping the local copy",
             incoming.version, current_version
         )));
@@ -525,7 +536,7 @@ impl Engine {
     /// here; call [`Engine::load`] for that, exactly like the Go constructor.
     pub fn new() -> Result<Self> {
         let base = user_config_dir()
-            .ok_or_else(|| Error::Config("cannot resolve user config directory".to_string()))?;
+            .ok_or_else(|| Error::Message("cannot resolve user config directory".to_string()))?;
         Self::with_dir(base.join(CONFIG_DIR_NAME))
     }
 
@@ -534,7 +545,7 @@ impl Engine {
     pub fn with_dir(dir: impl Into<PathBuf>) -> Result<Self> {
         let dir = dir.into();
         fs::create_dir_all(&dir).map_err(|err| {
-            Error::Config(format!(
+            Error::Message(format!(
                 "cannot create config directory {}: {err}",
                 dir.display()
             ))
@@ -583,9 +594,8 @@ impl Engine {
     /// loader's early return.
     pub fn load(&self) -> Result<()> {
         self.load_config()
-            .map_err(|err| Error::Config(format!("config load: {err}")))?;
-        self.load_rules()
-            .map_err(|err| Error::Config(format!("rules load: {err}")))
+            .map_err(|err| err.context("config load"))?;
+        self.load_rules().map_err(|err| err.context("rules load"))
     }
 
     /// Persist the current settings to `purelink_config.json`.
@@ -934,14 +944,14 @@ impl Engine {
     pub fn update_rules(&self, timeout: Duration) -> Result<()> {
         let response = http_request(Method::Get, UPDATE_URL, timeout, 10)?;
         if response.status != 200 {
-            return Err(Error::Update(format!(
+            return Err(Error::Message(format!(
                 "server returned status: {}",
                 response.status
             )));
         }
         let incoming = accept_downloaded_rules(self.rules_version(), response.text()?)?;
         self.set_rules(incoming)
-            .map_err(|err| Error::Update(format!("failed to persist rules: {err}")))
+            .map_err(|err| Error::Message(format!("failed to persist rules: {err}")))
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -953,15 +963,15 @@ impl Engine {
     pub fn check_for_updates(&self, force: bool) -> Result<UpdateCheck> {
         let response = http_request(Method::Get, GITHUB_RELEASE_URL, Duration::from_secs(15), 10)?;
         if response.status != 200 {
-            return Err(Error::Update(format!(
+            return Err(Error::Message(format!(
                 "update server returned status {}",
                 response.status
             )));
         }
         let release: GithubRelease = serde_json::from_str(response.text()?)
-            .map_err(|err| Error::Update(format!("failed to parse update response: {err}")))?;
+            .map_err(|err| Error::Message(format!("failed to parse update response: {err}")))?;
         if release.tag_name.is_empty() {
-            return Err(Error::Update("no version information found".to_string()));
+            return Err(Error::Message("no version information found".to_string()));
         }
         if !force {
             let skipped = self.read_state().config.skipped_version.clone();
@@ -988,7 +998,7 @@ impl Engine {
                 .iter()
                 .any(|candidate| candidate.name.ends_with(".sha256"));
             if publishes_checksums && checksum.is_none() {
-                return Err(Error::Update(format!(
+                return Err(Error::Message(format!(
                     "release {} publishes checksums but none for {}",
                     release.tag_name, chosen.name
                 )));
@@ -1023,13 +1033,13 @@ impl Engine {
         checksum_url: Option<&str>,
     ) -> Result<PathBuf> {
         let exe = std::env::current_exe()
-            .map_err(|err| Error::Update(format!("cannot determine executable path: {err}")))?;
+            .map_err(|err| Error::Message(format!("cannot determine executable path: {err}")))?;
         let tmp_path = append_suffix(&exe, ".new.tmp");
         let old_path = append_suffix(&exe, ".old");
 
         let response = http_request(Method::Get, download_url, Duration::from_secs(600), 10)?;
         if response.status != 200 {
-            return Err(Error::Update(format!(
+            return Err(Error::Message(format!(
                 "download failed with status {}",
                 response.status
             )));
@@ -1039,25 +1049,27 @@ impl Engine {
 
         fs::write(&tmp_path, &bytes).map_err(|err| {
             if err.kind() == std::io::ErrorKind::PermissionDenied {
-                Error::Update(format!(
+                Error::Message(format!(
                     "the folder holding purelink is not writable ({}), so it cannot update itself. Download the new build from {RELEASE_NOTES_URL}",
                     tmp_path.display()
                 ))
             } else {
-                Error::Update(format!("cannot write downloaded binary: {err}"))
+                Error::Message(format!("cannot write downloaded binary: {err}"))
             }
         })?;
         set_executable(&tmp_path)?;
 
         if let Err(err) = fs::rename(&exe, &old_path) {
             let _ = fs::remove_file(&tmp_path);
-            return Err(Error::Update(format!(
+            return Err(Error::Message(format!(
                 "cannot rename current executable: {err}"
             )));
         }
         if let Err(err) = fs::rename(&tmp_path, &exe) {
             let _ = fs::rename(&old_path, &exe);
-            return Err(Error::Update(format!("cannot place new executable: {err}")));
+            return Err(Error::Message(format!(
+                "cannot place new executable: {err}"
+            )));
         }
         Ok(exe)
     }
@@ -1156,7 +1168,7 @@ impl Engine {
                     // dialog points at the file instead of only complaining.
                     format!(" It is still at {}", self.config_path.display())
                 };
-                Err(Error::Config(format!(
+                Err(Error::Message(format!(
                     "the config file is not valid JSON ({err}), so defaults are in use.{where_it_went}"
                 )))
             }
@@ -1184,7 +1196,7 @@ impl Engine {
             }
             Ok(_) => {
                 self.use_bundled_rules();
-                Err(Error::Update(
+                Err(Error::Message(
                     "rules file has an empty blocklist".to_string(),
                 ))
             }
@@ -1232,7 +1244,7 @@ fn set_executable(path: &Path) -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
         let permissions = fs::Permissions::from_mode(0o755);
         fs::set_permissions(path, permissions)
-            .map_err(|err| Error::Update(format!("cannot set executable permission: {err}")))?;
+            .map_err(|err| Error::Message(format!("cannot set executable permission: {err}")))?;
     }
     #[cfg(not(unix))]
     {
@@ -1742,7 +1754,7 @@ pub fn query_unescape(input: &str) -> Result<String> {
         match bytes[index] {
             b'%' => {
                 let hex = bytes.get(index + 1..index + 3).ok_or_else(|| {
-                    Error::Tool(format!("invalid URL escape \"{}\"", &input[index..]))
+                    Error::Message(format!("invalid URL escape \"{}\"", &input[index..]))
                 })?;
                 let high = hex_value(hex[0])?;
                 let low = hex_value(hex[1])?;
@@ -1759,7 +1771,8 @@ pub fn query_unescape(input: &str) -> Result<String> {
             }
         }
     }
-    String::from_utf8(out).map_err(|_| Error::Tool("decoded text is not valid UTF-8".to_string()))
+    String::from_utf8(out)
+        .map_err(|_| Error::Message("decoded text is not valid UTF-8".to_string()))
 }
 
 fn hex_value(byte: u8) -> Result<u8> {
@@ -1767,7 +1780,9 @@ fn hex_value(byte: u8) -> Result<u8> {
         b'0'..=b'9' => Ok(byte - b'0'),
         b'a'..=b'f' => Ok(byte - b'a' + 10),
         b'A'..=b'F' => Ok(byte - b'A' + 10),
-        _ => Err(Error::Tool(format!("invalid URL escape byte 0x{byte:02X}"))),
+        _ => Err(Error::Message(format!(
+            "invalid URL escape byte 0x{byte:02X}"
+        ))),
     }
 }
 
@@ -1803,7 +1818,7 @@ fn strip_empty_path_slash(url: &mut String) {
 pub fn whatsapp_link(input: &str) -> Result<String> {
     let number: String = input.chars().filter(char::is_ascii_digit).collect();
     if number.len() < 7 || number.len() > 18 {
-        return Err(Error::Tool("invalid phone number length".to_string()));
+        return Err(Error::Message("invalid phone number length".to_string()));
     }
     Ok(format!("https://wa.me/{number}"))
 }
@@ -1813,13 +1828,13 @@ pub fn telegram_link(input: &str) -> Result<String> {
     let trimmed = input.trim();
     let trimmed = trimmed.strip_prefix('@').unwrap_or(trimmed);
     if trimmed.len() < 4 || trimmed.len() > 40 || trimmed.contains(' ') {
-        return Err(Error::Tool("invalid username".to_string()));
+        return Err(Error::Message("invalid username".to_string()));
     }
     if !trimmed
         .chars()
         .all(|character| character.is_ascii_alphanumeric() || character == '_')
     {
-        return Err(Error::Tool("invalid characters in username".to_string()));
+        return Err(Error::Message("invalid characters in username".to_string()));
     }
     Ok(format!("https://t.me/{trimmed}"))
 }
@@ -1833,8 +1848,9 @@ pub fn encode_base64(input: &str) -> String {
 pub fn decode_base64(input: &str) -> Result<String> {
     let bytes = BASE64_STANDARD
         .decode(input)
-        .map_err(|err| Error::Tool(err.to_string()))?;
-    String::from_utf8(bytes).map_err(|_| Error::Tool("decoded text is not valid UTF-8".to_string()))
+        .map_err(|err| Error::Message(err.to_string()))?;
+    String::from_utf8(bytes)
+        .map_err(|_| Error::Message("decoded text is not valid UTF-8".to_string()))
 }
 
 /// A random version 4 UUID in canonical lowercase form.
@@ -1882,17 +1898,17 @@ pub fn unix_timestamp() -> String {
 pub fn decode_jwt_payload(input: &str) -> Result<String> {
     let parts: Vec<&str> = input.split('.').collect();
     if parts.len() < 2 {
-        return Err(Error::Tool("invalid JWT format".to_string()));
+        return Err(Error::Message("invalid JWT format".to_string()));
     }
     let payload = parts[1];
     let bytes = URL_SAFE_NO_PAD
         .decode(payload)
         .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(payload))
-        .map_err(|err| Error::Tool(format!("cannot decode JWT payload: {err}")))?;
+        .map_err(|err| Error::Message(format!("cannot decode JWT payload: {err}")))?;
     let text = String::from_utf8(bytes)
-        .map_err(|_| Error::Tool("JWT payload is not valid UTF-8".to_string()))?;
+        .map_err(|_| Error::Message("JWT payload is not valid UTF-8".to_string()))?;
     let value: JsonValue = serde_json::from_str(&text)
-        .map_err(|err| Error::Tool(format!("JWT payload is not valid JSON: {err}")))?;
+        .map_err(|err| Error::Message(format!("JWT payload is not valid JSON: {err}")))?;
     pretty_sorted(value)
 }
 
@@ -1943,8 +1959,11 @@ impl HttpResponse {
     ///
     /// A downloaded binary never goes through here.
     fn text(&self) -> Result<&str> {
-        std::str::from_utf8(&self.body)
-            .map_err(|err| Error::Http(format!("response was not valid UTF-8: {err}")))
+        std::str::from_utf8(&self.body).map_err(|err| {
+            Error::Message(format!(
+                "network error: response was not valid UTF-8: {err}"
+            ))
+        })
     }
 }
 
@@ -1992,7 +2011,7 @@ fn http_request(
         Method::Get => agent.get(url).call(),
         Method::Head => agent.head(url).call(),
     }
-    .map_err(|err| Error::Http(err.to_string()))?;
+    .map_err(|err| Error::Message(format!("network error: {err}")))?;
     let status = response.status().as_u16();
     let location = response
         .headers()
@@ -2005,7 +2024,7 @@ fn http_request(
             .with_config()
             .limit(MAX_RESPONSE_BYTES)
             .read_to_vec()
-            .map_err(|err| Error::Http(err.to_string()))?,
+            .map_err(|err| Error::Message(format!("network error: {err}")))?,
         Method::Head => Vec::new(),
     };
     Ok(HttpResponse {
@@ -2026,10 +2045,10 @@ fn http_request(
 #[cfg(not(target_arch = "wasm32"))]
 fn verify_download(bytes: &[u8], checksum_url: Option<&str>) -> Result<()> {
     if bytes.is_empty() {
-        return Err(Error::Update("the downloaded file is empty".to_string()));
+        return Err(Error::Message("the downloaded file is empty".to_string()));
     }
     if !looks_like_executable(bytes) {
-        return Err(Error::Update(
+        return Err(Error::Message(
             "the download is not a native executable, so a redirect or error page was served instead"
                 .to_string(),
         ));
@@ -2039,17 +2058,17 @@ fn verify_download(bytes: &[u8], checksum_url: Option<&str>) -> Result<()> {
     };
     let response = http_request(Method::Get, url, Duration::from_secs(30), 10)?;
     if response.status != 200 {
-        return Err(Error::Update(format!(
+        return Err(Error::Message(format!(
             "checksum download failed with status {}",
             response.status
         )));
     }
     let expected = parse_checksum(response.text()?).ok_or_else(|| {
-        Error::Update("the published checksum file has no sha256 line".to_string())
+        Error::Message("the published checksum file has no sha256 line".to_string())
     })?;
     let actual = sha256_hex(bytes);
     if actual != expected {
-        return Err(Error::Update(format!(
+        return Err(Error::Message(format!(
             "checksum mismatch: the release publishes {expected}, the downloaded file is {actual}"
         )));
     }
@@ -2316,6 +2335,32 @@ mod tests {
         let dir = TempDir::new();
         let engine = Engine::with_dir(dir.path()).expect("engine should be created");
         (dir, engine)
+    }
+
+    // ----------------------------------------------------------------- error
+
+    #[test]
+    fn errors_describe_themselves() {
+        assert_eq!(Error::Message("boom".to_string()).to_string(), "boom");
+        assert_eq!(
+            Error::Unsupported.to_string(),
+            "this operation is not available on this target"
+        );
+        // The two variants that keep a real cause keep it, and the cause is
+        // still reachable as one.
+        let io = Error::from(std::io::Error::new(std::io::ErrorKind::NotFound, "gone"));
+        assert_eq!(io.to_string(), "i/o error: gone");
+        assert!(std::error::Error::source(&io).is_some());
+        let json = Error::from(serde_json::from_str::<JsonValue>("nope").expect_err("invalid"));
+        assert!(json.to_string().starts_with("invalid json: "));
+        assert!(std::error::Error::source(&json).is_some());
+        // Context goes in front and keeps the text.
+        assert_eq!(
+            Error::Message("bad".to_string())
+                .context("rules load")
+                .to_string(),
+            "rules load: bad"
+        );
     }
 
     // ---------------------------------------------------------------- config
