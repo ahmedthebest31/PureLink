@@ -667,6 +667,8 @@ pub(crate) fn run_daemon(options: &Options) -> Result<u8, String> {
     let mut gave_up = false;
     // The same for a restart that could not even be started.
     let mut restart_failed = false;
+    // How many starts in a row failed before a child existed.
+    let mut spawn_failures = 0u32;
 
     if std::env::var_os(CLIPBOARD_RESTART_ENV).is_some() {
         REPLACEMENT_ON_TRIAL.store(true, Ordering::Relaxed);
@@ -909,6 +911,15 @@ pub(crate) fn run_daemon(options: &Options) -> Result<u8, String> {
                 // once, because a spawn that keeps failing would otherwise open a
                 // dialog every twenty-five milliseconds.
                 Ok(Handoff::NotStarted) => {
+                    // A spawn that keeps failing - the binary removed or replaced
+                    // under this process, a noexec mount - would otherwise be
+                    // retried on every pass, forty times a second for as long as the
+                    // clipboard stays lost. Three tries, then the loss counts as
+                    // answered and the message stands.
+                    spawn_failures += 1;
+                    if spawn_failures >= 3 {
+                        recovery.record_attempt();
+                    }
                     if !restart_failed {
                         restart_failed = true;
                         message_error(
