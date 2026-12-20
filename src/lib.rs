@@ -469,7 +469,13 @@ pub fn unix_now() -> u64 {
 /// due immediately. Pure, because the answer is the whole feature: the daemon
 /// sleeps for it and the README promises it.
 pub fn rules_refresh_in(now: u64, updated_at: u64) -> u64 {
-    if updated_at == 0 {
+    // Zero is "never refreshed". So is a stamp further ahead than a whole period:
+    // a clock that was wrong at the moment of one successful refresh and was then
+    // corrected - a dead CMOS battery, a restored VM, a container RTC - would
+    // otherwise freeze the blocklist until real time passed the bad stamp, and
+    // `unix_now` returning zero before the epoch would otherwise stamp zero and
+    // refresh in a loop with no sleep at all.
+    if updated_at == 0 || updated_at > now.saturating_add(RULES_REFRESH_SECONDS) {
         return 0;
     }
     RULES_REFRESH_SECONDS.saturating_sub(now.saturating_sub(updated_at))
@@ -2606,8 +2612,16 @@ mod tests {
         );
         // Exactly seven days: due.
         assert!(rules_refresh_due(now, now - RULES_REFRESH_SECONDS));
-        // A clock that went backwards waits the whole week rather than for ever.
-        assert_eq!(rules_refresh_in(now, now + 10 * DAY), RULES_REFRESH_SECONDS);
+        // A stamp slightly ahead - the clock was corrected by minutes - waits one
+        // period and then refreshes, which is harmless.
+        assert_eq!(rules_refresh_in(now, now + 3600), RULES_REFRESH_SECONDS);
+        // A stamp more than a period ahead is a clock that was badly wrong: treated
+        // as never refreshed, so the list is not frozen until real time catches up.
+        assert_eq!(rules_refresh_in(now, now + 10 * DAY), 0);
+        assert!(rules_refresh_due(now, now + 10 * DAY));
+        // Before the epoch `unix_now` is zero, which means never: due, not a spin
+        // of one-week sleeps and not an instant refresh loop.
+        assert_eq!(rules_refresh_in(0, 0), 0);
     }
     use base64::engine::general_purpose::URL_SAFE_NO_PAD as TEST_URL_SAFE;
 
