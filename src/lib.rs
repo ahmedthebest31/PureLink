@@ -41,7 +41,6 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::engine::general_purpose::{STANDARD as BASE64_STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine as _;
-use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use url::Url;
@@ -1289,15 +1288,8 @@ pub fn is_windows_path(input: &str) -> bool {
 /// Normalise a Windows path: strip quotes, use forward slashes, optionally map
 /// the drive to WSL, and re-quote when the result contains a space.
 pub fn process_path(input: &str, wsl_mode: bool) -> String {
-    let clean = input
-        .trim_matches('"')
-        .trim_matches('\'')
-        .replace('\\', "/");
-    let clean = if wsl_mode {
-        convert_to_wsl(&clean)
-    } else {
-        clean
-    };
+    let clean = unquote_path(input);
+    let clean = if wsl_mode { to_wsl_drive(clean) } else { clean };
     if clean.contains(' ') {
         format!("\"{clean}\"")
     } else {
@@ -1305,11 +1297,25 @@ pub fn process_path(input: &str, wsl_mode: bool) -> String {
     }
 }
 
+/// Strip the quotes a shell leaves on a pasted path and use forward slashes.
+///
+/// Both kinds are stripped in one pass, so a path a shell wrapped twice comes
+/// back bare. This is the one place either of those happens: `process_path` and
+/// `convert_to_wsl` used to spell it differently, and a path wrapped in both
+/// quotes came back with one pair still on it.
+fn unquote_path(input: &str) -> String {
+    input
+        .trim_matches(|character| character == '"' || character == '\'')
+        .replace('\\', "/")
+}
+
 /// Convert a Windows path to its WSL `/mnt/<drive>/...` form.
 pub fn convert_to_wsl(input: &str) -> String {
-    let clean = input
-        .trim_matches(|character| character == '"' || character == '\'')
-        .replace('\\', "/");
+    to_wsl_drive(unquote_path(input))
+}
+
+/// Map a `C:/...` path to `/mnt/c/...`, leaving anything else alone.
+fn to_wsl_drive(clean: String) -> String {
     let mut characters = clean.char_indices();
     let drive = match (characters.next(), characters.next()) {
         (Some((_, letter)), Some((1, ':'))) => Some(letter),
@@ -1795,7 +1801,7 @@ fn strip_empty_path_slash(url: &mut String) {
 
 /// Build the WhatsApp click-to-chat link from any phone-like string.
 pub fn whatsapp_link(input: &str) -> Result<String> {
-    let number = non_digit_regex()?.replace_all(input, "").to_string();
+    let number: String = input.chars().filter(char::is_ascii_digit).collect();
     if number.len() < 7 || number.len() > 18 {
         return Err(Error::Tool("invalid phone number length".to_string()));
     }
@@ -1809,7 +1815,10 @@ pub fn telegram_link(input: &str) -> Result<String> {
     if trimmed.len() < 4 || trimmed.len() > 40 || trimmed.contains(' ') {
         return Err(Error::Tool("invalid username".to_string()));
     }
-    if !telegram_regex()?.is_match(trimmed) {
+    if !trimmed
+        .chars()
+        .all(|character| character.is_ascii_alphanumeric() || character == '_')
+    {
         return Err(Error::Tool("invalid characters in username".to_string()));
     }
     Ok(format!("https://t.me/{trimmed}"))
@@ -1849,7 +1858,13 @@ pub fn url_decode(input: &str) -> Result<String> {
 /// to keep the output identical. Go also HTML-escapes `<`, `>` and `&`; that
 /// escaping is not reproduced.
 pub fn format_json(input: &str) -> Result<String> {
-    let mut value: JsonValue = serde_json::from_str(input)?;
+    let value: JsonValue = serde_json::from_str(input)?;
+    pretty_sorted(value)
+}
+
+/// Pretty-print a JSON value the way the Go build did: two-space indent, keys
+/// sorted, recursively.
+fn pretty_sorted(mut value: JsonValue) -> Result<String> {
     sort_json_keys(&mut value);
     serde_json::to_string_pretty(&value).map_err(Error::Json)
 }
@@ -1876,10 +1891,9 @@ pub fn decode_jwt_payload(input: &str) -> Result<String> {
         .map_err(|err| Error::Tool(format!("cannot decode JWT payload: {err}")))?;
     let text = String::from_utf8(bytes)
         .map_err(|_| Error::Tool("JWT payload is not valid UTF-8".to_string()))?;
-    let mut value: JsonValue = serde_json::from_str(&text)
+    let value: JsonValue = serde_json::from_str(&text)
         .map_err(|err| Error::Tool(format!("JWT payload is not valid JSON: {err}")))?;
-    sort_json_keys(&mut value);
-    serde_json::to_string_pretty(&value).map_err(Error::Json)
+    pretty_sorted(value)
 }
 
 fn sort_json_keys(value: &mut JsonValue) {
@@ -1900,22 +1914,6 @@ fn sort_json_keys(value: &mut JsonValue) {
             }
         }
         _ => {}
-    }
-}
-
-fn non_digit_regex() -> Result<&'static Regex> {
-    static CACHE: OnceLock<std::result::Result<Regex, String>> = OnceLock::new();
-    match CACHE.get_or_init(|| Regex::new(r"[^0-9]").map_err(|err| err.to_string())) {
-        Ok(regex) => Ok(regex),
-        Err(message) => Err(Error::Tool(format!("regex compilation failed: {message}"))),
-    }
-}
-
-fn telegram_regex() -> Result<&'static Regex> {
-    static CACHE: OnceLock<std::result::Result<Regex, String>> = OnceLock::new();
-    match CACHE.get_or_init(|| Regex::new(r"^[a-zA-Z0-9_]+$").map_err(|err| err.to_string())) {
-        Ok(regex) => Ok(regex),
-        Err(message) => Err(Error::Tool(format!("regex compilation failed: {message}"))),
     }
 }
 
@@ -3006,6 +3004,14 @@ mod tests {
         assert_eq!(convert_to_wsl("D:data"), "/mnt/d/data");
         assert_eq!(convert_to_wsl(r"relative\path"), "relative/path");
         assert_eq!(convert_to_wsl(""), "");
+        // Quotes of either kind come off in one pass, the same way for the WSL
+        // conversion and for a cleaned path.
+        assert_eq!(convert_to_wsl(r#""D:\data""#), "/mnt/d/data");
+        assert_eq!(convert_to_wsl("'D:\\data'"), "/mnt/d/data");
+        assert_eq!(
+            process_path(r#"'"C:\My Files\a.txt"'"#, false),
+            "\"C:/My Files/a.txt\""
+        );
     }
 
     // -------------------------------------------------------- smart commands
