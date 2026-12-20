@@ -1202,6 +1202,11 @@ impl Engine {
         // changed from the command line survives the next clean.
         if let Some(fresh) = read_config_file(&self.config_path) {
             state.config = fresh;
+            // The file can carry extra names, and this is the only place a
+            // running process picks them up: without the fold the setting is
+            // loaded into the config and never reaches the matcher, so it does
+            // nothing while the state says it is in force.
+            state.refold();
         }
         let config = &mut state.config;
         let mut any = false;
@@ -2441,6 +2446,41 @@ mod tests {
         let dir = TempDir::new();
         let engine = Engine::with_dir(dir.path()).expect("engine should be created");
         (dir, engine)
+    }
+
+    /// A hand-edited extra name reaches the matcher on the clean that reads it.
+    ///
+    /// `record_many` takes the file as its base so a `config set` beside a
+    /// running daemon survives the next clean, and that read has to fold the
+    /// names it brings in: otherwise the setting is loaded, the state says it is
+    /// in force, and nothing is matched.
+    #[test]
+    fn a_hand_edited_extra_name_is_folded_by_the_clean_that_reads_it() {
+        let (dir, engine) = test_engine();
+        let path = dir.path().join(CONFIG_FILE_NAME);
+        engine.load().expect("config loaded");
+        fs::write(&path, r#"{"extra_blocklist": ["mytoken"]}"#).expect("config written");
+        // This clean is the one that re-reads the file, because it records.
+        assert_eq!(
+            engine.clean("https://example.com/a?utm_source=x").text,
+            "https://example.com/a"
+        );
+        assert_eq!(engine.config().extra_blocklist, vec!["mytoken".to_string()]);
+        assert_eq!(
+            engine.clean("https://example.com/a?mytoken=1").text,
+            "https://example.com/a"
+        );
+
+        fs::write(&path, r#"{"extra_prefixes": ["aff_"]}"#).expect("config rewritten");
+        assert_eq!(
+            engine.clean("https://example.com/a?utm_source=x").text,
+            "https://example.com/a"
+        );
+        assert_eq!(engine.config().extra_prefixes, vec!["aff_".to_string()]);
+        assert_eq!(
+            engine.clean("https://example.com/a?aff_id=7").text,
+            "https://example.com/a"
+        );
     }
 
     /// A hand edit of the settings file is noticed while the daemon runs.
