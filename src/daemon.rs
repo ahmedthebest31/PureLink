@@ -1,0 +1,563 @@
+//! The tray daemon: the single-instance lock, the clipboard watcher, the menu
+//! dispatch, the updater and the notices its workers report back.
+
+use std::path::PathBuf;
+use std::process::Command as ProcessCommand;
+use std::sync::mpsc::{self, Sender};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use fs2::FileExt;
+use purelink::{
+    convert_to_wsl, decode_base64, decode_jwt_payload, encode_base64, format_json, generate_uuid,
+    telegram_link, unix_timestamp, url_decode, url_encode, whatsapp_link, Config, Engine,
+    UpdateCheck, APP_VERSION, LOCK_FILE_NAME, PROJECT_URL, RELEASE_NOTES_URL,
+};
+
+use crate::autostart::Autostart;
+use crate::cli::{open_engine, Options, ALREADY_RUNNING};
+#[cfg(target_os = "windows")]
+use crate::platform::set_dialog_parent;
+use crate::platform::{
+    beep, clipboard_text, confirm, deliver, message, message_error, notify_update, open_target,
+    read_clipboard, write_clipboard,
+};
+use crate::tray::{self, Action, Tray};
+
+/// Set on the process a self-update starts, so it waits for the old one to let
+/// go of the single-instance lock instead of losing the race and quitting.
+const RESTART_ENV: &str = "PURELINK_RESTART";
+
+/// Single-instance lock held for the lifetime of the daemon.
+struct InstanceLock {
+    #[allow(dead_code)]
+    file: std::fs::File,
+}
+
+fn acquire_lock(engine: &Engine) -> Result<InstanceLock, String> {
+    let path = engine
+        .config_path()
+        .parent()
+        .map(|dir| dir.join(LOCK_FILE_NAME))
+        .ok_or_else(|| "cannot resolve the lock file path".to_string())?;
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(&path)
+        .map_err(|err| format!("cannot open the lock file: {err}"))?;
+
+    let already_running = || ALREADY_RUNNING.to_string();
+    if std::env::var_os(RESTART_ENV).is_none() {
+        file.try_lock_exclusive().map_err(|_| already_running())?;
+        return Ok(InstanceLock { file });
+    }
+
+    // The restart after a self-update is spawned before this process has
+    // finished exiting, so give it a few seconds to take the lock.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        match file.try_lock_exclusive() {
+            Ok(()) => return Ok(InstanceLock { file }),
+            Err(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(100)),
+            Err(_) => return Err(already_running()),
+        }
+    }
+}
+
+/// Remove the `<exe>.old` backup from a previous self-update.
+fn cleanup_old_binaries() {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let mut backup = exe.into_os_string();
+    backup.push(".old");
+    let _ = std::fs::remove_file(PathBuf::from(backup));
+}
+
+/// Notices the daemon main loop shows on behalf of worker threads.
+enum Notice {
+    Info {
+        title: String,
+        body: String,
+    },
+    Error {
+        title: String,
+        body: String,
+    },
+    UpdateCheck {
+        result: Result<UpdateCheck, String>,
+        silent: bool,
+    },
+    Installed(Result<PathBuf, String>),
+}
+
+/// Spawn a worker that refreshes the tracking rules.
+fn spawn_rules_update(engine: Arc<Engine>, sender: Sender<Notice>) {
+    thread::spawn(move || {
+        let notice = match engine.update_rules(Duration::from_secs(10)) {
+            Ok(()) => Notice::Info {
+                title: "Success".to_string(),
+                body: "Filters updated successfully!".to_string(),
+            },
+            Err(err) => Notice::Error {
+                title: "Error".to_string(),
+                body: format!("Update failed: {err}"),
+            },
+        };
+        let _ = sender.send(notice);
+    });
+}
+
+/// Spawn a worker that asks GitHub for a new release.
+///
+/// `silent` keeps the answer off the screen (that is the startup check), and
+/// `force` decides whether a release the user already declined may be offered
+/// again.
+fn spawn_update_check(engine: Arc<Engine>, sender: Sender<Notice>, silent: bool, force: bool) {
+    thread::spawn(move || {
+        let result = engine
+            .check_for_updates(force)
+            .map_err(|err| err.to_string());
+        let _ = sender.send(Notice::UpdateCheck { result, silent });
+    });
+}
+
+/// Spawn a worker that downloads and swaps in a release binary.
+fn spawn_install(
+    engine: Arc<Engine>,
+    sender: Sender<Notice>,
+    url: String,
+    checksum: Option<String>,
+) {
+    thread::spawn(move || {
+        let result = engine
+            .download_and_install(&url, checksum.as_deref())
+            .map_err(|err| err.to_string());
+        let _ = sender.send(Notice::Installed(result));
+    });
+}
+
+/// The tray daemon: tray icon, clipboard watcher, menu dispatch, updater.
+pub(crate) fn run_daemon(options: &Options) -> Result<u8, String> {
+    cleanup_old_binaries();
+    let (engine, config_warning, upgraded) = open_engine(options)?;
+    let engine = Arc::new(engine);
+    let _lock = acquire_lock(&engine)?;
+
+    // macOS needs AppKit initialised before the tray icon exists, so the run
+    // loop gets one slice first. Other platforms have nothing to pump yet.
+    #[cfg(target_os = "macos")]
+    tray::pump();
+
+    let tray = Tray::build(&engine).map_err(|err| err.to_string())?;
+    #[cfg(target_os = "windows")]
+    set_dialog_parent(tray.window_handle());
+    let autostart = Autostart::new();
+    let startup_enabled = autostart.is_enabled();
+    tray.set_startup_checked(startup_enabled);
+    // A winget upgrade or a download from the releases page leaves the old
+    // startup entry pointing at the copy that used to be installed. That copy
+    // then starts with Windows, the new one exits with "already running", and
+    // the tray the user sees is the old build. Point the entry at this binary.
+    if startup_enabled {
+        if let Err(err) = autostart.enable() {
+            eprintln!("warning: could not refresh the startup entry: {err}");
+        }
+    }
+
+    // A config file that could not be read is reported once, in a dialog: on
+    // Windows there is no console to print to, and silently running on defaults
+    // would look like the user's settings vanished.
+    if let Some(warning) = config_warning {
+        message("Configuration", &warning);
+    }
+
+    // One system notification for a new version: never on a first install, and
+    // never twice for the same version.
+    let notified = engine.config().notified_version;
+    if purelink::should_announce_update(&notified, upgraded, APP_VERSION) {
+        #[cfg(target_os = "windows")]
+        let handle: Option<isize> = Some(tray.window_handle());
+        #[cfg(not(target_os = "windows"))]
+        let handle: Option<isize> = None;
+        notify_update(handle);
+    }
+    if notified != APP_VERSION {
+        let _ = engine.mutate_config(|config| config.notified_version = APP_VERSION.to_string());
+    }
+
+    let (sender, receiver) = mpsc::channel::<Notice>();
+    // Silent and not forced: a new release never interrupts a launch, and one
+    // the user already declined is not offered again until they ask.
+    spawn_update_check(Arc::clone(&engine), sender.clone(), true, false);
+
+    let ticker_engine = Arc::clone(&engine);
+    thread::spawn(move || loop {
+        thread::sleep(Duration::from_secs(7 * 24 * 60 * 60));
+        if let Err(err) = ticker_engine.update_rules(Duration::from_secs(10)) {
+            eprintln!("rules update failed: {err}");
+        }
+    });
+
+    let mut paused = false;
+    let mut last_text = read_clipboard().unwrap_or_default();
+    let mut last_seen = Instant::now();
+    let mut next_clipboard = Instant::now();
+    let mut next_sync = Instant::now() + Duration::from_millis(250);
+
+    loop {
+        tray::pump();
+
+        while let Some(action) = Tray::next_action() {
+            if let Some(code) = handle_action(
+                action,
+                &engine,
+                &tray,
+                &autostart,
+                &sender,
+                &mut paused,
+                &mut last_text,
+            ) {
+                return Ok(code);
+            }
+        }
+
+        while let Ok(notice) = receiver.try_recv() {
+            if let Some(code) = show_notice(notice, &engine, &tray, &sender) {
+                return Ok(code);
+            }
+        }
+
+        let now = Instant::now();
+        if !paused && now >= next_clipboard {
+            next_clipboard = now + Duration::from_millis(500);
+            if let Some(text) = read_clipboard() {
+                let now = Instant::now();
+                if !text.is_empty()
+                    && (text != last_text || now - last_seen >= Duration::from_secs(1))
+                {
+                    last_seen = now;
+                    let result = engine.process(&text);
+                    if result.text != text {
+                        write_clipboard(&result.text);
+                        last_text = result.text.clone();
+                        tray.sync_history(&engine.config().history);
+                        if engine.config().sound {
+                            beep();
+                        }
+                    } else {
+                        last_text = text;
+                    }
+                }
+            }
+        }
+
+        if Instant::now() >= next_sync {
+            next_sync = Instant::now() + Duration::from_millis(250);
+            tray.sync(&engine.config());
+        }
+
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
+/// Show a worker notice, returning an exit code when the daemon must stop.
+fn show_notice(
+    notice: Notice,
+    engine: &Arc<Engine>,
+    tray: &Tray,
+    sender: &Sender<Notice>,
+) -> Option<u8> {
+    match notice {
+        Notice::Info { title, body } => {
+            message(&title, &body);
+            beep();
+        }
+        Notice::Error { title, body } => message(&title, &body),
+        Notice::UpdateCheck { result, silent } => {
+            match result {
+                Err(err) => {
+                    if !silent {
+                        message_error(
+                            "Update Error",
+                            &format!("Failed to check for updates: {err}"),
+                        );
+                    }
+                }
+                Ok(UpdateCheck::UpToDate { current }) => {
+                    if !silent {
+                        message(
+                            "Up to Date",
+                            &format!("You are on the latest version ({current})."),
+                        );
+                    }
+                }
+                Ok(UpdateCheck::Skipped { latest }) => {
+                    if !silent {
+                        message_error("Update Error", &format!("Release {latest} was skipped."));
+                    }
+                }
+                Ok(UpdateCheck::Available {
+                    current,
+                    latest,
+                    asset,
+                    checksum,
+                }) => {
+                    // The startup check only records what it found. Asking the
+                    // question is the job of the explicit menu entry, so a
+                    // freshly installed build is never greeted by a dialog.
+                    if silent {
+                        // No dialog at startup, but the user has to be able to
+                        // find out: the tray tooltip carries the notice until
+                        // "Check for App Updates" is used.
+                        eprintln!("update available: {current} -> {latest}");
+                        tray.set_update_available(&latest);
+                        return None;
+                    }
+                    let body = format!(
+                        "You are on {current}. Update {latest} is available.\nDo you want to download and install it now?"
+                    );
+                    if !confirm("Update Available", &body) {
+                        let _ = engine.skip_version(&latest);
+                        return None;
+                    }
+                    match asset {
+                        Some(asset) => spawn_install(
+                            Arc::clone(engine),
+                            sender.clone(),
+                            asset.browser_download_url,
+                            checksum,
+                        ),
+                        None => message_error(
+                            "Update Error",
+                            &format!(
+                                "No compatible binary found for {} in this release.",
+                                purelink::host_target()
+                            ),
+                        ),
+                    }
+                }
+            }
+        }
+        Notice::Installed(result) => match result {
+            Ok(exe) => {
+                let _ = ProcessCommand::new(&exe)
+                    .args(std::env::args_os().skip(1))
+                    .env(RESTART_ENV, "1")
+                    .spawn();
+                return Some(0);
+            }
+            Err(err) => message_error("Update Error", &format!("Failed to install update: {err}")),
+        },
+    }
+    None
+}
+
+/// Apply one menu action.
+fn handle_action(
+    action: Action,
+    engine: &Arc<Engine>,
+    tray: &Tray,
+    autostart: &Autostart,
+    sender: &Sender<Notice>,
+    paused: &mut bool,
+    last_text: &mut String,
+) -> Option<u8> {
+    match action {
+        Action::TogglePause => {
+            *paused = !*paused;
+            tray.set_paused(*paused);
+            tray.set_status_text(if *paused {
+                "Status: Paused"
+            } else {
+                "Status: Active"
+            });
+        }
+        Action::HistoryItem(index) => {
+            let config = engine.config();
+            if let Some(entry) = config.history.get(index) {
+                write_clipboard(entry);
+                if config.sound {
+                    beep();
+                }
+            }
+        }
+        Action::WhatsApp => {
+            if let Some(text) = read_clipboard() {
+                if let Ok(link) = whatsapp_link(&text) {
+                    write_clipboard(&link);
+                    beep();
+                }
+            }
+        }
+        Action::Telegram => {
+            if let Some(text) = read_clipboard() {
+                if let Ok(link) = telegram_link(&text) {
+                    write_clipboard(&link);
+                    beep();
+                }
+            }
+        }
+        Action::UpdateFilters => spawn_rules_update(Arc::clone(engine), sender.clone()),
+        Action::CheckUpdates => spawn_update_check(Arc::clone(engine), sender.clone(), false, true),
+        Action::ReleaseNotes => {
+            open_target(RELEASE_NOTES_URL);
+            // Opening the notes is the acknowledgement, so the marker clears
+            // here and stays cleared for this version.
+            if engine.config().acknowledged_version != APP_VERSION {
+                let _ = engine
+                    .mutate_config(|config| config.acknowledged_version = APP_VERSION.to_string());
+                tray.sync(&engine.config());
+            }
+        }
+        Action::OpenProject => open_target(PROJECT_URL),
+        Action::ToggleYoutubeShorts => {
+            toggle_flag(engine, |config| &mut config.youtube_shorts, false);
+            tray.sync(&engine.config());
+        }
+        Action::ToggleCloudBoost => {
+            toggle_flag(engine, |config| &mut config.cloud_boost, true);
+            tray.sync(&engine.config());
+        }
+        Action::ToggleCommands => {
+            toggle_flag(
+                engine,
+                |config| &mut config.enable_clipboard_commands,
+                false,
+            );
+            tray.sync(&engine.config());
+        }
+        Action::ClearData => {
+            let _ = engine.mutate_config(|config| {
+                config.total_cleaned = 0;
+                config.history.clear();
+            });
+            tray.sync(&engine.config());
+            message("Data Cleared", "Cleaned count and history have been reset.");
+        }
+        Action::ToggleWslMode => {
+            toggle_flag(engine, |config| &mut config.wsl_mode, true);
+            tray.sync(&engine.config());
+        }
+        Action::ConvertWsl => deliver(clipboard_text().and_then(|text| {
+            let converted = convert_to_wsl(&text);
+            if converted != text {
+                return Ok(converted);
+            }
+            // Only claim it is already converted when it really is: every word
+            // on the clipboard used to be told it was a WSL path.
+            if is_wsl_path(&text) {
+                Err("That text is already a WSL path.".to_string())
+            } else {
+                Err("That text is not a Windows path, so there is nothing to convert.".to_string())
+            }
+        })),
+        Action::Base64Encode => deliver(clipboard_text().map(|text| encode_base64(&text))),
+        Action::Base64Decode => deliver(
+            clipboard_text().and_then(|text| decode_base64(&text).map_err(|err| err.to_string())),
+        ),
+        Action::GenerateUuid => deliver(Ok(generate_uuid())),
+        Action::UrlEncode => deliver(clipboard_text().map(|text| url_encode(&text))),
+        Action::UrlDecode => deliver(
+            clipboard_text().and_then(|text| url_decode(&text).map_err(|err| err.to_string())),
+        ),
+        Action::FormatJson => deliver(
+            clipboard_text().and_then(|text| format_json(&text).map_err(|err| err.to_string())),
+        ),
+        Action::UnixTimestamp => deliver(Ok(unix_timestamp())),
+        Action::DecodeJwt => deliver(
+            clipboard_text()
+                .and_then(|text| decode_jwt_payload(&text).map_err(|err| err.to_string())),
+        ),
+        Action::ToggleSound => {
+            toggle_flag(engine, |config| &mut config.sound, true);
+            tray.sync(&engine.config());
+        }
+        Action::ToggleUnshorten => {
+            toggle_flag(engine, |config| &mut config.unshorten, true);
+            tray.sync(&engine.config());
+        }
+        Action::ToggleStartup => {
+            if autostart.is_enabled() {
+                match autostart.disable() {
+                    Ok(()) => {
+                        tray.set_startup_checked(false);
+                        message(
+                            "Startup Disabled",
+                            "PureLink will no longer run on startup.",
+                        );
+                        beep();
+                    }
+                    Err(err) => message("Error", &format!("Failed to disable startup: {err}")),
+                }
+            } else {
+                match autostart.enable() {
+                    Ok(()) => {
+                        tray.set_startup_checked(true);
+                        message(
+                            "Startup Enabled",
+                            "PureLink will now run automatically when you log in.",
+                        );
+                        beep();
+                    }
+                    Err(err) => message("Error", &format!("Failed to enable startup: {err}")),
+                }
+            }
+        }
+        Action::OpenConfig => open_target(&engine.config_path().display().to_string()),
+        Action::Quit => {
+            let _ = engine.save();
+            return Some(0);
+        }
+    }
+    // Keep the watcher from re-cleaning what the tray just wrote.
+    if let Some(text) = read_clipboard() {
+        *last_text = text;
+    }
+    None
+}
+
+/// Flip a boolean setting, beeping when it is switched on.
+fn toggle_flag<F>(engine: &Engine, field: F, beep_on_enable: bool)
+where
+    F: Fn(&mut Config) -> &mut bool,
+{
+    let mut enabled = false;
+    let _ = engine.mutate_config(|config| {
+        let slot = field(config);
+        *slot = !*slot;
+        enabled = *slot;
+    });
+    if enabled && beep_on_enable {
+        beep();
+    }
+}
+
+/// Whether the text is already a `/mnt/<drive>` path, with or without the rest.
+fn is_wsl_path(text: &str) -> bool {
+    let trimmed = text.trim();
+    let Some(rest) = trimmed.strip_prefix("/mnt/") else {
+        return false;
+    };
+    let mut characters = rest.chars();
+    matches!(characters.next(), Some(letter) if letter.is_ascii_alphabetic())
+        && matches!(characters.next(), None | Some('/'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_bare_mnt_drive_is_a_wsl_path() {
+        assert!(is_wsl_path("/mnt/c"));
+        assert!(is_wsl_path("/mnt/c/Users/ahmed"));
+        assert!(is_wsl_path("  /mnt/d  "));
+        assert!(!is_wsl_path("/mnt/"));
+        assert!(!is_wsl_path("/mnt/1/x"));
+        assert!(!is_wsl_path("/media/c"));
+        assert!(!is_wsl_path("C:/Users/ahmed"));
+    }
+}

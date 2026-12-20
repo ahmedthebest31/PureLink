@@ -1,0 +1,453 @@
+//! Everything that talks to the desktop: the Windows console, the dialogs, the
+//! clipboard, the system notification and the helper processes they spawn.
+//!
+//! Each platform picks its own tool behind the same function, so the command
+//! line and the daemon never carry a `cfg` block of their own.
+
+use std::io;
+use std::process::Command as ProcessCommand;
+#[cfg(target_os = "windows")]
+use std::thread;
+#[cfg(target_os = "windows")]
+use std::time::Duration;
+
+use purelink::APP_VERSION;
+
+/// Give a one-shot command a console to print on.
+///
+/// The binary is built for the Windows GUI subsystem so the tray never opens a
+/// console window, which also means a command started from a terminal has no
+/// console attached and every println! goes nowhere. Attaching to the parent's
+/// console (or creating one when there is no parent) and rebinding the standard
+/// handles is what makes the documented CLI exist on Windows at all.
+#[cfg(target_os = "windows")]
+pub(crate) fn attach_console() {
+    use std::sync::Once;
+    use windows_sys::Win32::System::Console::{
+        AllocConsole, AttachConsole, GetStdHandle, ATTACH_PARENT_PROCESS, STD_ERROR_HANDLE,
+        STD_OUTPUT_HANDLE,
+    };
+
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        // SAFETY: no pointers cross this boundary except the ones inside
+        // bind_console_handles, which are documented there.
+        unsafe {
+            // Each handle is judged on its own: stdout can be a file someone
+            // redirected to while stderr still has nowhere to go, and a lost
+            // stderr is a lost error message.
+            let output_missing = handle_is_missing(GetStdHandle(STD_OUTPUT_HANDLE));
+            let error_missing = handle_is_missing(GetStdHandle(STD_ERROR_HANDLE));
+            if !output_missing && !error_missing {
+                return;
+            }
+            // AttachConsole fails when the process already has a console, which
+            // is the normal case for one handle missing and one working.
+            if AttachConsole(ATTACH_PARENT_PROCESS) == 0 && output_missing && error_missing {
+                AllocConsole();
+            }
+            bind_console_handles(output_missing, error_missing);
+        }
+    });
+}
+
+/// Whether a standard handle points at nothing.
+#[cfg(target_os = "windows")]
+fn handle_is_missing(handle: windows_sys::Win32::Foundation::HANDLE) -> bool {
+    handle.is_null() || handle == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE
+}
+
+/// Point the missing standard handles at the console, and leave the others alone.
+///
+/// A handle that already works is a console, or a file the caller redirected to:
+/// replacing it would send `purelink clean url > out.txt` to the screen instead of
+/// the file, and create a window for a process that had none.
+#[cfg(target_os = "windows")]
+fn bind_console_handles(output_missing: bool, error_missing: bool) {
+    use std::ptr;
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        OPEN_EXISTING,
+    };
+    use windows_sys::Win32::System::Console::{SetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE};
+
+    // SAFETY: the name is a NUL-terminated buffer that outlives the call, and the
+    // handle is only installed as a standard handle.
+    unsafe {
+        let name = wide("CONOUT$");
+        let handle = CreateFileW(
+            name.as_ptr(),
+            FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            ptr::null(),
+            OPEN_EXISTING,
+            0,
+            ptr::null_mut(),
+        );
+        if handle_is_missing(handle) {
+            return;
+        }
+        if output_missing {
+            SetStdHandle(STD_OUTPUT_HANDLE, handle);
+        }
+        if error_missing {
+            SetStdHandle(STD_ERROR_HANDLE, handle);
+        }
+    }
+}
+
+/// Nothing to do on the other platforms: they always have their standard
+/// streams.
+#[cfg(not(target_os = "windows"))]
+pub(crate) fn attach_console() {}
+
+/// Whether this process was started from a terminal, so a line printed on the way
+/// out would actually be read.
+///
+/// A login item and the Run key start the daemon with no terminal at all; a person
+/// who types `purelink` does.
+#[cfg(target_os = "windows")]
+pub(crate) fn started_from_a_terminal() -> bool {
+    use windows_sys::Win32::System::Console::{
+        AttachConsole, GetStdHandle, ATTACH_PARENT_PROCESS, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE,
+    };
+
+    // SAFETY: no pointers cross this boundary except the ones inside
+    // bind_console_handles, which are documented there.
+    unsafe {
+        if !handle_is_missing(GetStdHandle(STD_OUTPUT_HANDLE)) {
+            // A console, or a file a shell redirected to.
+            return true;
+        }
+        if AttachConsole(ATTACH_PARENT_PROCESS) == 0 {
+            return false;
+        }
+        // Attached: give the missing handles somewhere to go before printing.
+        let output_missing = handle_is_missing(GetStdHandle(STD_OUTPUT_HANDLE));
+        let error_missing = handle_is_missing(GetStdHandle(STD_ERROR_HANDLE));
+        bind_console_handles(output_missing, error_missing);
+        true
+    }
+}
+
+/// The same question on the other platforms, where the answer is the terminal.
+#[cfg(not(target_os = "windows"))]
+pub(crate) fn started_from_a_terminal() -> bool {
+    use std::io::IsTerminal;
+    std::io::stdout().is_terminal() || std::io::stderr().is_terminal()
+}
+
+/// Read the clipboard, if the platform lets us.
+pub(crate) fn read_clipboard() -> Option<String> {
+    arboard::Clipboard::new().ok()?.get_text().ok()
+}
+
+/// The clipboard text, or the reason there is none.
+pub(crate) fn clipboard_text() -> Result<String, String> {
+    match read_clipboard() {
+        Some(text) if !text.is_empty() => Ok(text),
+        Some(_) => Err("The clipboard is empty.".to_string()),
+        None => Err("The clipboard could not be read.".to_string()),
+    }
+}
+
+/// Put a tool's result on the clipboard and say what happened.
+///
+/// Every one of these tools beeped whether or not anything had been copied, so a
+/// decode that failed looked exactly like one that worked. Success beeps now; a
+/// failure shows the tool's own message.
+pub(crate) fn deliver(outcome: Result<String, String>) {
+    match outcome {
+        Ok(text) if !text.is_empty() => {
+            if write_clipboard(&text) {
+                beep();
+            } else {
+                message_error(
+                    "Clipboard",
+                    "The result could not be copied to the clipboard.",
+                );
+            }
+        }
+        Ok(_) => message_error("Clipboard", "There was nothing to copy."),
+        Err(err) => message_error("Clipboard", &err),
+    }
+}
+
+/// Write the clipboard, reporting whether it worked.
+pub(crate) fn write_clipboard(text: &str) -> bool {
+    match arboard::Clipboard::new() {
+        Ok(mut clipboard) => clipboard.set_text(text.to_string()).is_ok(),
+        Err(_) => false,
+    }
+}
+
+/// Short audible confirmation.
+pub(crate) fn beep() {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::System::Diagnostics::Debug::MessageBeep;
+        // SAFETY: MessageBeep only needs the predefined system sound id.
+        unsafe {
+            MessageBeep(0xFFFF_FFFF);
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        use std::io::Write;
+        let _ = io::stderr().write_all(&[0x07]);
+        let _ = io::stderr().flush();
+    }
+}
+
+/// Spawn a helper process without flashing a console window on Windows.
+pub(crate) fn quiet_command(program: &str) -> ProcessCommand {
+    #[allow(unused_mut)]
+    let mut command = ProcessCommand::new(program);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+}
+
+/// Open a file or URL with the platform handler.
+pub(crate) fn open_target(target: &str) {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = quiet_command("cmd")
+            .args(["/c", "start", "", target])
+            .spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = quiet_command("open").arg(target).spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = quiet_command("xdg-open").arg(target).spawn();
+    }
+}
+
+/// Modal information dialog.
+pub(crate) fn message(title: &str, body: &str) {
+    #[cfg(target_os = "windows")]
+    {
+        show_windows_message(title, body, Dialog::Info);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let script = format!(
+            "display dialog {} with title {} buttons {{\"OK\"}} default button \"OK\"",
+            applescript_string(body),
+            applescript_string(title)
+        );
+        let _ = quiet_command("osascript").args(["-e", &script]).status();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let status = quiet_command("zenity")
+            .args(["--info", "--title", title, "--text", body])
+            .status();
+        if status.is_err() {
+            eprintln!("{title}: {body}");
+        }
+    }
+}
+
+/// Modal error dialog: the same box with the error icon.
+pub(crate) fn message_error(title: &str, body: &str) {
+    #[cfg(target_os = "windows")]
+    {
+        show_windows_message(title, body, Dialog::Error);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        // The other platforms pick their icon from the call itself, so the same
+        // dialog carries the error text.
+        message(title, body);
+    }
+}
+
+/// Modal yes/no dialog, defaulting to "no" when no dialog tool exists.
+pub(crate) fn confirm(title: &str, body: &str) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        return show_windows_message(title, body, Dialog::Question);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let script = format!(
+            "display dialog {} with title {} buttons {{\"No\", \"Yes\"}} default button \"No\"",
+            applescript_string(body),
+            applescript_string(title)
+        );
+        return match quiet_command("osascript").args(["-e", &script]).output() {
+            Ok(output) => String::from_utf8_lossy(&output.stdout).contains("Yes"),
+            Err(_) => false,
+        };
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        match quiet_command("zenity")
+            .args(["--question", "--title", title, "--text", body])
+            .status()
+        {
+            Ok(status) => status.success(),
+            Err(_) => {
+                eprintln!("{title}: {body} (no dialog tool available, assuming no)");
+                false
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn applescript_string(value: &str) -> String {
+    let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
+    format!("\"{escaped}\"")
+}
+
+/// What a Windows message box is for. The icon follows from it, so a plain
+/// notice no longer arrives with the error icon.
+#[cfg(target_os = "windows")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Dialog {
+    Info,
+    Error,
+    Question,
+}
+
+/// Window handle of the tray, so a dialog belongs to the app instead of
+/// floating over whatever else is on screen.
+#[cfg(target_os = "windows")]
+static DIALOG_PARENT: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+#[cfg(target_os = "windows")]
+pub(crate) fn set_dialog_parent(handle: isize) {
+    DIALOG_PARENT.store(handle, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(target_os = "windows")]
+fn show_windows_message(title: &str, body: &str, kind: Dialog) -> bool {
+    use std::ptr;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        MessageBoxW, IDYES, MB_DEFBUTTON2, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONQUESTION,
+        MB_OK, MB_YESNO,
+    };
+
+    let wide_title = wide(title);
+    let wide_body = wide(body);
+    let style = match kind {
+        Dialog::Info => MB_OK | MB_ICONINFORMATION,
+        Dialog::Error => MB_OK | MB_ICONERROR,
+        // The safe answer is the one that changes nothing, so it is the default.
+        Dialog::Question => MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
+    };
+    let parent = DIALOG_PARENT.load(std::sync::atomic::Ordering::Relaxed) as *mut _;
+    // SAFETY: both strings are NUL-terminated UTF-16 buffers that outlive the
+    // call, and the parent is the tray window handle or a null one.
+    let answer = unsafe { MessageBoxW(parent, wide_body.as_ptr(), wide_title.as_ptr(), style) };
+    kind == Dialog::Question && answer == IDYES
+}
+
+#[cfg(target_os = "windows")]
+fn wide(value: &str) -> Vec<u16> {
+    value.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+// ----------------------------------------------------------- notification
+
+/// Announce a completed update with one system notification.
+///
+/// Best effort by design: it runs on a background thread, every failure is
+/// swallowed, and a platform without a notification service simply stays quiet.
+/// The (new) marker on the release-notes entry is independent of this and is
+/// cleared only by opening the entry.
+pub(crate) fn notify_update(tray_handle: Option<isize>) {
+    let title = format!("PureLink updated to {APP_VERSION}");
+    let body = "Open the tray menu and View Release Notes to see what changed.";
+
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(handle) = tray_handle {
+            thread::spawn(move || windows_balloon(handle, &title, &body));
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = tray_handle;
+        let script = format!(
+            "display notification {} with title {}",
+            applescript_string(body),
+            applescript_string(&title)
+        );
+        let _ = quiet_command("osascript").args(["-e", &script]).spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = tray_handle;
+        let _ = quiet_command("notify-send")
+            .args([title.as_str(), body])
+            .spawn();
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn windows_balloon(tray_handle: isize, title: &str, body: &str) {
+    use windows_sys::Win32::UI::Shell::{
+        Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE,
+        NOTIFYICONDATAW,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{LoadIconW, IDI_APPLICATION};
+
+    // A private icon id, so the balloon never collides with the real tray icon.
+    const BALLOON_ID: u32 = 0x504C_0001;
+
+    let build = |flags: u32| -> NOTIFYICONDATAW {
+        let mut data: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
+        data.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+        data.hWnd = tray_handle as *mut core::ffi::c_void;
+        data.uID = BALLOON_ID;
+        data.uFlags = flags;
+        if flags & NIF_INFO != 0 {
+            data.dwInfoFlags = NIIF_INFO;
+            // SAFETY: the destination arrays are fixed-size UTF-16 buffers that
+            // belong to `data`, and copy_wide never writes past their end.
+            unsafe {
+                data.hIcon = LoadIconW(std::ptr::null_mut(), IDI_APPLICATION);
+                copy_wide(&mut data.szTip, "PureLink");
+                copy_wide(&mut data.szInfoTitle, title);
+                copy_wide(&mut data.szInfo, body);
+            }
+        }
+        data
+    };
+
+    let added = build(NIF_ICON | NIF_TIP | NIF_INFO);
+    // SAFETY: `added` is a fully initialised NOTIFYICONDATAW for this process.
+    if unsafe { Shell_NotifyIconW(NIM_ADD, &added) } == 0 {
+        return;
+    }
+
+    // The icon only exists to carry the balloon; take it away once the balloon
+    // has had time to be seen.
+    thread::sleep(Duration::from_secs(15));
+    let removed = build(0);
+    // SAFETY: same window handle and icon id that NIM_ADD just accepted.
+    unsafe {
+        Shell_NotifyIconW(NIM_DELETE, &removed);
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn copy_wide(destination: &mut [u16], value: &str) {
+    let encoded: Vec<u16> = value.encode_utf16().collect();
+    let count = encoded.len().min(destination.len().saturating_sub(1));
+    destination[..count].copy_from_slice(&encoded[..count]);
+    if let Some(end) = destination.get_mut(count) {
+        *end = 0;
+    }
+}
