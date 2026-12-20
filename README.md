@@ -243,7 +243,7 @@ Type one of these on the clipboard, pass it to `purelink clean`, or run it with 
 
 ### Configuration keys
 
-`purelink config get` reads `unshorten`, `wsl_mode`, `cloud_boost`, `youtube_shorts`, `sound`, `enable_clipboard_commands`, `skipped_version`, `ignore_list`, `extra_blocklist`, `extra_prefixes` (the last three comma separated), `total_cleaned` and `history`.
+`purelink config get` reads `unshorten`, `wsl_mode`, `cloud_boost`, `youtube_shorts`, `sound`, `enable_clipboard_commands`, `skipped_version`, `ignore_list`, `extra_blocklist`, `extra_prefixes` (the last three comma separated), `total_cleaned`, `history` and `rules_updated_at`.
 
 `purelink config set` writes the same keys except `total_cleaned` and `history`, which are read-only: PureLink keeps them up to date and setting them is an error. An unknown key is an error too, and setting a key to the value it already has reports `unchanged` instead of rewriting the file.
 
@@ -254,7 +254,7 @@ purelink config set extra_blocklist "my_token, session_id"
 purelink config set extra_prefixes "aff_, partner_"
 ```
 
-Two more keys are written by the app itself and are safe to leave alone: `acknowledged_version` (the version whose release notes you have opened, which decides whether the tray entry reads "View Release Notes (new)") and `notified_version` (the version already announced with a system notification).
+Three more keys are written by the app itself and are safe to leave alone: `acknowledged_version` (the version whose release notes you have opened, which decides whether the tray entry reads "View Release Notes (new)"), `notified_version` (the version already announced with a system notification) and `rules_updated_at` (when the tracking-rule list was last refreshed, in Unix seconds; `0` means never, and the daemon refreshes it when it is a week old).
 
 Booleans accept `true`/`1`/`yes`/`on`; anything else means off.
 

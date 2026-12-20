@@ -732,6 +732,7 @@ fn config_value(config: &Config, key: &str) -> Result<String, String> {
         "extra_prefixes" => config.extra_prefixes.join(","),
         "skipped_version" => config.skipped_version.clone(),
         "enable_clipboard_commands" => config.enable_clipboard_commands.to_string(),
+        "rules_updated_at" => config.rules_updated_at.to_string(),
         other => return Err(format!("unknown config key: {other}")),
     };
     Ok(value)
