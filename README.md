@@ -146,7 +146,9 @@ Every release ships one binary per platform plus a `.sha256` checksum:
 
 Download from the [releases page](https://github.com/ahmedthebest31/PureLink/releases), verify the checksum, make it executable on Linux/macOS (`chmod +x`) and run it.
 
-macOS refuses unsigned binaries on the first launch. Right-click the file and choose **Open**, or clear the flag with `xattr -d com.apple.quarantine ./purelink`.
+macOS refuses an unsigned binary on the first launch, and the old workaround no longer works: macOS 15 (Sequoia) removed the right-click **Open** shortcut. Double-click the file, let macOS block it, then open **System Settings → Privacy & Security**, scroll to the Security section and press **Open Anyway**, and confirm. From a terminal, `xattr -d com.apple.quarantine ./purelink` still clears the flag.
+
+These builds are not signed and not notarised, which needs a paid Apple Developer account; until then every macOS user goes through that dialog once per download.
 
 Linux needs no GTK or appindicator packages: the tray talks to the StatusNotifierItem D-Bus interface directly.
 
