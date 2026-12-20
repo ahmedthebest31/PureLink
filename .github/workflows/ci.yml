@@ -1,0 +1,92 @@
+name: CI
+
+# Development feedback, deliberately separate from release.yml: a red CI run must
+# never be able to block or publish a release, and release.yml stays the only
+# workflow that publishes anything.
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux:
+    name: Linux checks
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ci-linux
+
+      - name: Formatting
+        run: cargo fmt --all --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Tests
+        run: cargo test --all-targets --locked
+
+      # A doc link that no longer resolves, or one that resolves twice, fails
+      # nothing else in this job: `cargo test` runs the doc test, not the doc
+      # build, and a broken link is a warning there. Both builds are here so the
+      # docs cannot rot the way they did after the module split.
+      - name: Docs
+        run: RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --locked
+
+      # The wasm32 half of the library is compiled out of the host build, so a
+      # link to an item that does not exist on that target - or a link on a
+      # private item - only fails here. --document-private-items is what makes
+      # the private ones visible to the check at all.
+      - name: Docs (wasm32)
+        run: RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --document-private-items --locked --target wasm32-unknown-unknown
+
+      # check passes with warnings, and the wasm32-only imports a module split
+      # leaves behind are exactly that: warnings on a target nothing else builds.
+      # Clippy with -D warnings is what makes them fail.
+      - name: Library clippy (wasm32)
+        run: cargo clippy --lib --locked --target wasm32-unknown-unknown -- -D warnings
+
+  windows:
+    name: Windows compile check
+    runs-on: windows-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ci-windows
+
+      # Everything under cfg(windows) is only compiled on a Windows host: a Linux
+      # run cannot even cross-check it, because ring needs a C toolchain for the
+      # target. This job is the only place that code is compiled before a tag.
+      - name: Check the Windows build
+        run: cargo check --all-targets --locked
+
+      # The unused imports this branch left behind were invisible on Linux and
+      # in the compile check, which warns but does not fail. Clippy here is what
+      # makes them fail.
+      - name: Clippy (Windows)
+        run: cargo clippy --all-targets --locked -- -D warnings

@@ -1,0 +1,23 @@
+[package]
+name = "cross-target"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# A check tool, not part of the crate: its own workspace, so `cargo` at the root
+# never builds it and this never publishes anything.
+[workspace]
+
+[dependencies]
+arboard = { version = "3.7", default-features = false, features = ["wayland-data-control"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
