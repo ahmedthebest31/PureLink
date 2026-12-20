@@ -657,51 +657,79 @@ fn apply_config_value(config: &mut Config, key: &str, value: &str) -> Result<boo
 /// handles is what makes the documented CLI exist on Windows at all.
 #[cfg(target_os = "windows")]
 fn attach_console() {
-    use std::ptr;
     use std::sync::Once;
+    use windows_sys::Win32::System::Console::{
+        AllocConsole, AttachConsole, GetStdHandle, ATTACH_PARENT_PROCESS, STD_ERROR_HANDLE,
+        STD_OUTPUT_HANDLE,
+    };
+
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        // SAFETY: no pointers cross this boundary except the ones inside
+        // bind_console_handles, which are documented there.
+        unsafe {
+            // Each handle is judged on its own: stdout can be a file someone
+            // redirected to while stderr still has nowhere to go, and a lost
+            // stderr is a lost error message.
+            let output_missing = handle_is_missing(GetStdHandle(STD_OUTPUT_HANDLE));
+            let error_missing = handle_is_missing(GetStdHandle(STD_ERROR_HANDLE));
+            if !output_missing && !error_missing {
+                return;
+            }
+            // AttachConsole fails when the process already has a console, which
+            // is the normal case for one handle missing and one working.
+            if AttachConsole(ATTACH_PARENT_PROCESS) == 0 && output_missing && error_missing {
+                AllocConsole();
+            }
+            bind_console_handles(output_missing, error_missing);
+        }
+    });
+}
+
+/// Whether a standard handle points at nothing.
+#[cfg(target_os = "windows")]
+fn handle_is_missing(handle: windows_sys::Win32::Foundation::HANDLE) -> bool {
+    handle.is_null() || handle == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE
+}
+
+/// Point the missing standard handles at the console, and leave the others alone.
+///
+/// A handle that already works is a console, or a file the caller redirected to:
+/// replacing it would send `purelink clean url > out.txt` to the screen instead of
+/// the file, and create a window for a process that had none.
+#[cfg(target_os = "windows")]
+fn bind_console_handles(output_missing: bool, error_missing: bool) {
+    use std::ptr;
     use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_READ, FILE_SHARE_WRITE,
         OPEN_EXISTING,
     };
-    use windows_sys::Win32::System::Console::{
-        AllocConsole, AttachConsole, GetStdHandle, SetStdHandle, ATTACH_PARENT_PROCESS,
-        STD_ERROR_HANDLE, STD_OUTPUT_HANDLE,
-    };
+    use windows_sys::Win32::System::Console::{SetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE};
 
-    static ONCE: Once = Once::new();
-    ONCE.call_once(|| {
-        // SAFETY: every call here takes plain values or a NUL-terminated name
-        // that outlives the call, and the handle is only installed as the
-        // process's standard handle.
-        unsafe {
-            // A handle that is already there means a console, or a file someone
-            // redirected to: `purelink clean url > out.txt` has to land in the
-            // file, and rebinding would send it to the console instead (and pop
-            // a window for a process that had none).
-            let existing = GetStdHandle(STD_OUTPUT_HANDLE);
-            if !existing.is_null() && existing != INVALID_HANDLE_VALUE {
-                return;
-            }
-            if AttachConsole(ATTACH_PARENT_PROCESS) == 0 {
-                AllocConsole();
-            }
-            let name = wide("CONOUT$");
-            let handle = CreateFileW(
-                name.as_ptr(),
-                FILE_GENERIC_READ | FILE_GENERIC_WRITE,
-                FILE_SHARE_READ | FILE_SHARE_WRITE,
-                ptr::null(),
-                OPEN_EXISTING,
-                0,
-                ptr::null_mut(),
-            );
-            if handle != INVALID_HANDLE_VALUE && !handle.is_null() {
-                SetStdHandle(STD_OUTPUT_HANDLE, handle);
-                SetStdHandle(STD_ERROR_HANDLE, handle);
-            }
+    // SAFETY: the name is a NUL-terminated buffer that outlives the call, and the
+    // handle is only installed as a standard handle.
+    unsafe {
+        let name = wide("CONOUT$");
+        let handle = CreateFileW(
+            name.as_ptr(),
+            FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            ptr::null(),
+            OPEN_EXISTING,
+            0,
+            ptr::null_mut(),
+        );
+        if handle_is_missing(handle) {
+            return;
         }
-    });
+        if output_missing {
+            SetStdHandle(STD_OUTPUT_HANDLE, handle);
+        }
+        if error_missing {
+            SetStdHandle(STD_ERROR_HANDLE, handle);
+        }
+    }
 }
 
 /// Nothing to do on the other platforms: they always have their standard
