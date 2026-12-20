@@ -152,9 +152,7 @@ fn parse(args: &[OsString]) -> Result<(Options, Command), String> {
     let command = match name {
         // A bare link is the most natural thing to paste after the binary name,
         // so it means `clean` rather than an unknown command.
-        link if link.starts_with("http://") || link.starts_with("https://") => {
-            Command::Clean(positional.clone())
-        }
+        link if has_http_scheme(link) => Command::Clean(positional.clone()),
         "tray" | "daemon" => Command::Tray,
         "clean" => Command::Clean(rest),
         "command" => Command::Smart(rest),
@@ -176,6 +174,14 @@ fn parse(args: &[OsString]) -> Result<(Options, Command), String> {
         other => return Err(format!("unknown command: {other}")),
     };
     Ok((options, command))
+}
+
+/// Whether the word starts with an http or https scheme, in any case.
+fn has_http_scheme(word: &str) -> bool {
+    ["http://", "https://"].iter().any(|scheme| {
+        word.get(..scheme.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(scheme))
+    })
 }
 
 fn parse_config(rest: &[String]) -> Result<ConfigCommand, String> {
@@ -665,6 +671,14 @@ mod tests {
             command,
             Command::Clean(vec!["https://example.com/?utm_source=x".to_string()])
         );
+        // The scheme is case-insensitive here too, or the parser refuses a link
+        // the engine would clean.
+        let (_, command) = parse(&args(&["HTTPS://EXAMPLE.COM/A?UTM_SOURCE=X"])).expect("parsed");
+        assert_eq!(
+            command,
+            Command::Clean(vec!["HTTPS://EXAMPLE.COM/A?UTM_SOURCE=X".to_string()])
+        );
+        assert!(parse(&args(&["Http://example.com"])).is_ok());
     }
 
     #[test]
