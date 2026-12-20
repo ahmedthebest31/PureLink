@@ -15,6 +15,7 @@ mod autostart;
 mod cli;
 mod daemon;
 mod platform;
+mod session;
 mod tray;
 
 use std::process::ExitCode;

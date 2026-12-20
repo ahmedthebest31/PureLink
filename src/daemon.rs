@@ -16,18 +16,25 @@ use purelink::{
 };
 
 use crate::autostart::Autostart;
-use crate::cli::{open_engine, Options, ALREADY_RUNNING};
 #[cfg(target_os = "windows")]
 use crate::platform::set_dialog_parent;
 use crate::platform::{
     beep, clipboard_text, confirm, deliver_to_clipboard, message, message_error, notify_update,
     open_target, read_clipboard, write_clipboard,
 };
+use crate::session::{open_engine, Options};
 use crate::tray::{self, Action, Tray};
 
 /// Set on the process a self-update starts, so it waits for the old one to let
 /// go of the single-instance lock instead of losing the race and quitting.
 const RESTART_ENV: &str = "PURELINK_RESTART";
+
+/// Reported when a second copy loses the single-instance lock.
+///
+/// It is not a failure: the Run key and the macOS launch agent both start a copy
+/// at login, and a launch agent that is loaded while PureLink is already running
+/// starts another one immediately. `cli::run` reads it to pick the exit code.
+pub(crate) const ALREADY_RUNNING: &str = "PureLink is already running!";
 
 /// Single-instance lock held for the lifetime of the daemon.
 struct InstanceLock {

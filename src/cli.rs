@@ -26,21 +26,15 @@ use purelink::{
     APP_NAME, APP_VERSION,
 };
 
-use crate::daemon::run_daemon;
+use crate::daemon::{run_daemon, ALREADY_RUNNING};
 use crate::platform::{
     attach_console, message_error, read_clipboard, started_from_a_terminal, write_clipboard,
 };
+use crate::session::{open_engine, Options};
 
 const EXIT_FAILURE: u8 = 1;
 
 const EXIT_USAGE: u8 = 2;
-
-/// Reported when a second copy loses the single-instance lock.
-///
-/// It is not a failure: the Run key and the macOS launch agent both start a copy
-/// at login, and a launch agent that is loaded while PureLink is already running
-/// starts another one immediately.
-pub(crate) const ALREADY_RUNNING: &str = "PureLink is already running!";
 
 const USAGE: &str = "\
 PureLink - privacy guard and clipboard cleaner
@@ -75,16 +69,6 @@ OPTIONS:
     --json               Machine-readable output where it applies
     --explain            With clean: list every change and the rule behind it
 ";
-
-/// Global options accepted before or after the command name.
-#[derive(Debug, Default, Clone)]
-pub(crate) struct Options {
-    config_dir: Option<PathBuf>,
-    clipboard: bool,
-    copy: bool,
-    json: bool,
-    explain: bool,
-}
 
 /// Everything the user can ask the binary to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -290,29 +274,6 @@ fn dispatch(options: &Options, command: &Command) -> Result<u8, String> {
             run_once(&engine, options, command)
         }
     }
-}
-
-/// Open the engine, and report a config file that had to be set aside.
-///
-/// A malformed config is a warning, never a hard failure: the engine falls back
-/// to defaults. The message is returned so the caller can show it once, in a
-/// dialog for the tray and on stderr for a one-shot command.
-/// Returns the engine, a config problem worth reporting, and whether a config
-/// file was already there before loading.
-///
-/// That last flag is what tells an upgrade from a first install, so it has to be
-/// read before `load`: a config that had to be set aside is moved during the
-/// load, and a first install would then look like an upgrade and announce
-/// "updated to vX" on a machine that just installed it.
-pub(crate) fn open_engine(options: &Options) -> Result<(Engine, Option<String>, bool), String> {
-    let engine = match &options.config_dir {
-        Some(dir) => Engine::with_dir(dir.clone()),
-        None => Engine::new(),
-    }
-    .map_err(|err| err.to_string())?;
-    let existed = engine.config_path().exists();
-    let warning = engine.load().err().map(|err| err.to_string());
-    Ok((engine, warning, existed))
 }
 
 /// Split a stdin payload into the entries to clean, one per non-empty line.
