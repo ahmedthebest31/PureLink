@@ -229,7 +229,7 @@ pub(crate) fn run_daemon(options: &Options) -> Result<u8, String> {
     // the tray the user sees is the old build. Point the entry at this binary.
     if startup_enabled {
         if let Err(err) = autostart.enable() {
-            eprintln!("warning: could not refresh the startup entry: {err}");
+            warn(&format!("could not refresh the startup entry: {err}"));
         }
     }
 
