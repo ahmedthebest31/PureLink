@@ -353,7 +353,7 @@ impl Widget {
 /// Every entry from [`ENTRIES`] is created once and kept here in the same order,
 /// so the settings sync can walk the table and the widgets together. The entries
 /// whose label or state changes on their own are reached by id.
-pub struct MenuHandles {
+struct MenuHandles {
     /// Recent history submenu.
     pub history: Submenu,
     history_items: RefCell<Vec<MenuItem>>,
