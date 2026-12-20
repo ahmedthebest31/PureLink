@@ -1825,12 +1825,6 @@ where
     }
 }
 
-/// Human-readable description of the current platform, for diagnostics.
-#[allow(dead_code)]
-fn platform_label() -> String {
-    format!("{}/{}", std::env::consts::OS, purelink::host_target())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

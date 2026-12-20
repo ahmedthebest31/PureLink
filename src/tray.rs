@@ -197,24 +197,17 @@ pub fn action_for(id: &MenuId) -> Option<Action> {
     })
 }
 
-/// Handles to every menu entry, so the daemon loop can update them in place.
+/// Handles to the menu entries the daemon changes after the menu is built.
 ///
-/// Entries that are only ever read through a menu event (the one-shot tools,
-/// for example) still keep their handle here: the tray owns them for its whole
-/// lifetime, and holding the handle is what keeps that ownership obvious.
-#[allow(dead_code)]
+/// Only these: an entry that is created, put in the menu and then read through
+/// its menu event needs no handle kept for it, and keeping one meant a field no
+/// code touched.
 pub struct Items {
     /// "Status: Active" label.
     pub status: MenuItem,
     /// Recent history submenu.
     pub history: Submenu,
     history_items: RefCell<Vec<MenuItem>>,
-    /// Convert to WhatsApp.
-    pub whatsapp: MenuItem,
-    /// Convert to Telegram.
-    pub telegram: MenuItem,
-    /// Update Filters Now.
-    pub update_filters: MenuItem,
     /// Check for App Updates.
     pub check_updates: MenuItem,
     /// View Release Notes.
@@ -225,28 +218,8 @@ pub struct Items {
     pub cloud_boost: CheckMenuItem,
     /// Clipboard Commands.
     pub clipboard_commands: CheckMenuItem,
-    /// Clear Data and History.
-    pub clear_data: MenuItem,
     /// WSL Path Mode.
     pub wsl_mode: CheckMenuItem,
-    /// Convert Clipboard to WSL Path.
-    pub convert_wsl: MenuItem,
-    /// Base64 Encode.
-    pub base64_encode: MenuItem,
-    /// Base64 Decode.
-    pub base64_decode: MenuItem,
-    /// Generate UUID.
-    pub uuid: MenuItem,
-    /// URL Encode.
-    pub url_encode: MenuItem,
-    /// URL Decode.
-    pub url_decode: MenuItem,
-    /// Format JSON.
-    pub format_json: MenuItem,
-    /// Unix Timestamp.
-    pub unix_timestamp: MenuItem,
-    /// Decode JWT Payload.
-    pub decode_jwt: MenuItem,
     /// Pause/Resume Protection.
     pub pause: MenuItem,
     /// Play Sound.
@@ -255,12 +228,6 @@ pub struct Items {
     pub unshorten: CheckMenuItem,
     /// Run on Startup.
     pub startup: CheckMenuItem,
-    /// Open Config File.
-    pub open_config: MenuItem,
-    /// Open Project Page.
-    pub open_project: MenuItem,
-    /// Quit.
-    pub quit: MenuItem,
 }
 
 /// The live tray icon plus its menu handles.
@@ -414,32 +381,16 @@ impl Tray {
             status,
             history,
             history_items: RefCell::new(Vec::new()),
-            whatsapp,
-            telegram,
-            update_filters,
             check_updates,
             release_notes,
             youtube_shorts,
             cloud_boost,
             clipboard_commands,
-            clear_data,
             wsl_mode,
-            convert_wsl,
-            base64_encode,
-            base64_decode,
-            uuid,
-            url_encode,
-            url_decode,
-            format_json,
-            unix_timestamp,
-            decode_jwt,
             pause,
             sound,
             unshorten,
             startup,
-            open_config,
-            open_project,
-            quit,
         };
 
         let tray = Self {
