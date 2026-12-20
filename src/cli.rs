@@ -448,16 +448,23 @@ fn run_config(engine: &Engine, options: &Options, action: &ConfigCommand) -> Res
             Ok(0)
         }
         ConfigCommand::Set(key, value) => {
-            let key = key.clone();
-            let closure_key = key.clone();
-            let closure_value = value.clone();
-            engine
-                .mutate_config(move |config| {
-                    apply_config_value(config, &closure_key, &closure_value)
-                })
-                .map_err(|err| err.to_string())?;
+            // Validate against a copy first: a rejected key must not touch the
+            // file, and an unchanged value must not either.
+            let mut probe = engine.config();
+            let changed = apply_config_value(&mut probe, key, value)?;
+            if changed {
+                engine
+                    .mutate_config(|config| {
+                        let _ = apply_config_value(config, key, value);
+                    })
+                    .map_err(|err| err.to_string())?;
+            }
             if !options.json {
-                println!("{key} updated");
+                if changed {
+                    println!("{key} updated");
+                } else {
+                    println!("{key} unchanged");
+                }
             }
             Ok(0)
         }
@@ -561,7 +568,13 @@ fn config_value(config: &Config, key: &str) -> Result<String, String> {
     Ok(value)
 }
 
-fn apply_config_value(config: &mut Config, key: &str, value: &str) {
+/// Apply one `config set`.
+///
+/// Returns whether anything actually changed, and refuses keys that do not
+/// exist and keys the application owns: `config set` used to accept any word and
+/// print "updated" even when nothing had been written.
+fn apply_config_value(config: &mut Config, key: &str, value: &str) -> Result<bool, String> {
+    let before = config.clone();
     let flag = matches!(value, "true" | "1" | "yes" | "on");
     match key {
         "unshorten" => config.unshorten = flag,
@@ -592,8 +605,14 @@ fn apply_config_value(config: &mut Config, key: &str, value: &str) {
                 .filter(|item| !item.is_empty())
                 .collect()
         }
-        _ => {}
+        "total_cleaned" | "history" => {
+            return Err(format!(
+                "{key} is read-only: PureLink keeps it up to date itself"
+            ))
+        }
+        other => return Err(format!("unknown config key: {other}")),
     }
+    Ok(*config != before)
 }
 
 // ------------------------------------------------------------- system glue
@@ -1641,10 +1660,16 @@ mod tests {
     fn config_values_can_be_read_and_written() {
         let mut config = Config::default();
         assert_eq!(config_value(&config, "cloud_boost").unwrap(), "true");
-        apply_config_value(&mut config, "cloud_boost", "false");
+        assert!(apply_config_value(&mut config, "cloud_boost", "false").unwrap());
         assert!(!config.cloud_boost);
-        apply_config_value(&mut config, "ignore_list", "a, b");
+        assert!(apply_config_value(&mut config, "ignore_list", "a, b").unwrap());
         assert_eq!(config.ignore_list, vec!["a".to_string(), "b".to_string()]);
         assert!(config_value(&config, "nope").is_err());
+        // Setting the value it already has changes nothing and says so.
+        assert!(!apply_config_value(&mut config, "cloud_boost", "false").unwrap());
+        // Unknown and application-owned keys are refused instead of ignored.
+        assert!(apply_config_value(&mut config, "nope", "1").is_err());
+        assert!(apply_config_value(&mut config, "total_cleaned", "0").is_err());
+        assert!(apply_config_value(&mut config, "history", "x").is_err());
     }
 }
