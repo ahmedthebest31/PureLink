@@ -71,61 +71,6 @@ The Go implementation is not lost: it is preserved on the `legacy-go` branch and
 
 ---
 
-## Architecture
-
-One library, one binary, eighteen files: ten in the library, seven in the binary, and the Windows resource script.
-
-| Path | Responsibility |
-| --- | --- |
-| `src/lib.rs` | Constants, the error type, and the re-exports that make up the crate's public surface |
-| `src/engine.rs` | `Engine`: the object that owns the state, the rules and the pipeline, and the cleaning rules it applies |
-| `src/clean.rs` | The pipeline itself: one link in, one result out, and the steps that get there |
-| `src/rules.rs` | The tracking-rule set, the bundled copy, and when the next refresh is due |
-| `src/config.rs` | `Config` and the files it lives in: reading, parsing and writing them, and the OS config directory |
-| `src/state.rs` | The state behind the lock, and the snapshot a cleaning run reads from it |
-| `src/http.rs` | The request helper and the short-link hop on top of it |
-| `src/text.rs` | Encoders, decoders and the small transforms the commands and the pipeline share |
-| `src/updater.rs` | The self-updater: the release check, the download, its checksum, and the asset names that match a build to a release file |
-| `src/tests.rs` | The engine's unit tests, kept out of the code they test |
-| `src/cli.rs` | Argument parsing and the one-shot and piped modes |
-| `src/daemon.rs` | The tray daemon: single-instance lock, clipboard watcher, menu dispatch, updater workers |
-| `src/session.rs` | What a run needs before it does anything: the parsed options and the engine |
-| `src/platform.rs` | Console, clipboard, dialogs, notifications and the helper processes they spawn |
-| `src/autostart.rs` | The login entry: launchd agent, XDG desktop entry, Run key |
-| `src/tray.rs` | Tray icon, menu model, platform event pump |
-| `src/main.rs` | Entry point: hands the arguments to the CLI layer |
-| `build.rs` | Windows only: embeds `icon.ico` and the version resource into the `.exe` |
-
-The library modules depend one way: `engine` uses the pipeline, the rules, the state, the config, the text tools and the HTTP client, and `updater` adds the update methods to `Engine` from outside and uses the same client. Nothing in the library uses the binary, and `lib.rs` holds no logic, so the shape of the crate is visible in one screen.
-
-`Cargo.toml` declares three kinds of build target:
-
-- `[lib]` with `crate-type = ["rlib", "cdylib", "staticlib"]`, so the engine can be linked into Rust code, loaded as a shared library, or linked from C
-- `[[bin]]` named `purelink`, the desktop application
-- `wasm32-unknown-unknown` for the library: the HTTP client sits behind `[target.'cfg(not(target_arch = "wasm32"))'.dependencies]`, and the desktop crates (tray, clipboard, file locking) behind `[target.'cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))'.dependencies]`, so a mobile or embedded build of the library never pulls them in and the engine also compiles for the browser
-
-```sh
-cargo check --lib --target wasm32-unknown-unknown
-```
-
-On wasm the network paths (`update_rules`, `check_for_updates`, `download_and_install` and the shortener hop) are present but return `Error::Unsupported`; every cleaning rule, command and tool works unchanged.
-
-State lives in one `Engine` behind an `RwLock`: the tray, the clipboard watcher and the command line all share a single configuration. Settings are JSON in the OS config directory:
-
-- Windows: `%APPDATA%\PureLink`
-- macOS: `~/Library/Application Support/PureLink`
-- Linux: `$XDG_CONFIG_HOME/PureLink` or `~/.config/PureLink`
-
-| File | Contents |
-| --- | --- |
-| `purelink_config.json` | Settings, counter, recent history, ignore list |
-| `rules.json` | Tracking-parameter blocklist |
-| `purelink.lock` | Single-instance lock |
-
-The release profile is tuned for size: `opt-level = "z"`, `lto = true`, `codegen-units = 1`, `strip = true`, `panic = "abort"`. The Linux binary is about 4.1 MB with the Wayland clipboard client linked in.
-
----
-
 ## System Tray Menu
 
 1. **Status: Active**: flips to "Status: Paused" while protection is paused
@@ -254,6 +199,18 @@ Type one of these on the clipboard, pass it to `purelink clean`, or run it with 
 
 ### Configuration keys
 
+Settings live in `purelink_config.json` in the OS config directory:
+
+- Windows: `%APPDATA%\PureLink`
+- macOS: `~/Library/Application Support/PureLink`
+- Linux: `$XDG_CONFIG_HOME/PureLink` or `~/.config/PureLink`
+
+| File | Contents |
+| --- | --- |
+| `purelink_config.json` | Settings, counter, recent history, ignore list |
+| `rules.json` | Tracking-parameter blocklist |
+| `purelink.lock` | Single-instance lock |
+
 `purelink config get` reads `unshorten`, `wsl_mode`, `cloud_boost`, `youtube_shorts`, `sound`, `enable_clipboard_commands`, `skipped_version`, `ignore_list`, `extra_blocklist`, `extra_prefixes` (the last three comma separated), `total_cleaned`, `history` and `rules_updated_at`.
 
 `purelink config set` writes the same keys except `total_cleaned`, `history` and `rules_updated_at`, which are read-only: PureLink keeps them up to date and setting them is an error. An unknown key is an error too, and setting a key to the value it already has reports `unchanged` instead of rewriting the file.
@@ -301,7 +258,11 @@ cargo build --release
 
 The desktop modules cannot be checked for Windows and macOS on a Linux host - `ring` stops the build before it reaches them - so `tools/cross-target` compiles the real `platform.rs` and `autostart.rs` with the engine stubbed out and every entry point called. It proves those two files compile for both targets; it does not say whether the daemon still uses a function, and `tray.rs` is out of its reach. Its README says both, and has the two commands.
 
-`ci.yml` runs the formatting, lint, test and wasm32 checks on every push and pull request; it builds no binaries. `release.yml` builds the release binaries for `x86_64-pc-windows-msvc`, `x86_64-unknown-linux-gnu`, `x86_64-apple-darwin` and `aarch64-apple-darwin`, writes a `.sha256` next to each one, uploads them as workflow artifacts on every run, and attaches them to the GitHub Release when a `v*` tag is pushed (a manual run only leaves artifacts).
+`ci.yml` runs the formatting, lint, test and wasm32 checks on every push and pull request; it builds no binaries.
+
+`release.yml` builds the release binaries for `x86_64-pc-windows-msvc`, `x86_64-unknown-linux-gnu`, `x86_64-apple-darwin` and `aarch64-apple-darwin`, writes a `.sha256` next to each one, uploads them as workflow artifacts on every run, and attaches them to the GitHub Release when a `v*` tag is pushed (a manual run only leaves artifacts).
+
+For the layout of the crate, run `cargo doc --no-deps --open`: every module carries a doc comment saying what it owns.
 
 ---
 
