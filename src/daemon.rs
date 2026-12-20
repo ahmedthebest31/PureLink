@@ -336,11 +336,11 @@ fn show_notice(
                         );
                     }
                 }
-                Ok(UpdateCheck::Skipped { latest }) => {
-                    if !silent {
-                        message_error("Update Error", &format!("Release {latest} was skipped."));
-                    }
-                }
+                // A skip is only reported by an unforced check, and the one
+                // unforced check is the silent startup one: there is nothing to
+                // show here. The menu asks with force, which is how a release
+                // the user declined comes back.
+                Ok(UpdateCheck::Skipped { .. }) => {}
                 Ok(UpdateCheck::Available {
                     current,
                     latest,
