@@ -53,7 +53,7 @@ pub use updater::*;
 pub use clean::{CleanKind, CleanResult};
 pub use config::{user_config_dir, Config, LOCK_FILE_NAME};
 pub use engine::Engine;
-pub use rules::{default_blocklist, rules_refresh_due, RuleConfig};
+pub use rules::{rules_refresh_due, RuleConfig};
 pub use text::{
     convert_to_wsl, decode_base64, decode_jwt_payload, encode_base64, format_json, generate_uuid,
     telegram_link, unix_now, unix_timestamp, url_decode, url_encode, whatsapp_link,

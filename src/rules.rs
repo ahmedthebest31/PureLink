@@ -50,7 +50,8 @@ pub struct RuleConfig {
 }
 
 /// The default tracking-parameter blocklist.
-pub fn default_blocklist() -> Vec<String> {
+#[cfg(test)]
+pub(crate) fn default_blocklist() -> Vec<String> {
     bundled_rules().blocklist
 }
 
