@@ -737,7 +737,12 @@ impl Engine {
 
     /// Replace the active blocklist and persist it to `rules.json`.
     pub fn set_rules(&self, rules: RuleConfig) -> Result<()> {
-        self.write_state().install(rules.clone());
+        // The guard is held across the write, like every other writer in this
+        // file: dropping it at the semicolon let a second update run against a
+        // state that was installed but not yet on disk, and both of them wrote the
+        // same temp file.
+        let mut state = self.write_state();
+        state.install(rules.clone());
         write_json_file(&self.rules_path, &rules)
     }
 
@@ -1405,17 +1410,24 @@ fn set_executable(path: &Path) -> Result<()> {
 ///
 /// The bytes go to a sibling file that is renamed into place, so a crash or a
 /// full disk mid-write leaves the previous file intact instead of a truncated
-/// one that the next start would have to throw away. The sibling is per process,
-/// so two writers cannot share it.
+/// one that the next start would have to throw away. The sibling is per process
+/// and per write, so two writers cannot share it.
 fn write_json_file<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+    /// Distinguishes the writes one process makes.
+    static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let mut text = serde_json::to_string_pretty(value)?;
     text.push('\n');
-    // The temp name carries the pid: two processes can write the same config -
-    // a `purelink config set` beside a running daemon is the normal case - and a
-    // shared name would let one of them write into the other's half-written
-    // file and then rename it into place.
+    // The temp name carries the pid and a counter. The pid alone covered two
+    // processes - a `purelink config set` beside a running daemon is the normal
+    // case - but not two writes in one: two updates in the same process, a menu
+    // click while the ticker fires, both wrote `<path>.<pid>.tmp` and renamed it,
+    // so one could rename the other's half-written file into place.
     let mut temp = path.as_os_str().to_os_string();
-    temp.push(format!(".{}.tmp", std::process::id()));
+    temp.push(format!(
+        ".{}.{}.tmp",
+        std::process::id(),
+        WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
     let temp = PathBuf::from(temp);
     if let Err(err) = fs::write(&temp, &text) {
         let _ = fs::remove_file(&temp);
