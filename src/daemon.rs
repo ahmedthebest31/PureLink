@@ -29,6 +29,13 @@ use crate::tray::{self, Action, Tray};
 /// go of the single-instance lock instead of losing the race and quitting.
 const RESTART_ENV: &str = "PURELINK_RESTART";
 
+/// How many refused clipboard writes in a row the watcher retries.
+///
+/// At one poll per 500 ms this is four seconds: long enough for a program that
+/// grabbed the clipboard to let go of it, short enough that the daemon stops
+/// rewriting at a clipboard that will not take anything.
+const WRITE_ATTEMPTS: u32 = 8;
+
 /// Reported when a second copy loses the single-instance lock.
 ///
 /// It is not a failure: the Run key and the macOS launch agent both start a copy
@@ -246,6 +253,9 @@ pub(crate) fn run_daemon(options: &Options) -> Result<u8, String> {
     // A clipboard another program is holding refuses the write; say so once
     // rather than rewriting and beeping at it every tick.
     let mut clipboard_warned = false;
+    // How many writes in a row were refused, so a clipboard another program is
+    // holding is retried for a moment and then let go.
+    let mut refused_writes = 0u32;
     let mut next_sync = Instant::now() + Duration::from_millis(250);
 
     loop {
@@ -285,17 +295,27 @@ pub(crate) fn run_daemon(options: &Options) -> Result<u8, String> {
                     if result.text != text {
                         if write_clipboard(&result.text) {
                             last_text = result.text.clone();
+                            refused_writes = 0;
                             clipboard_warned = false;
                             tray.sync_history(&engine.config().history);
                             if engine.config().sound {
                                 beep();
                             }
                         } else {
-                            // The write was refused, so the raw link is still
-                            // there. Record that, or every tick would clean,
-                            // rewrite and beep at a clipboard that cannot take
-                            // it.
-                            last_text = text;
+                            // The write was refused, so the raw link is still on
+                            // the clipboard: leave `last_text` alone and try
+                            // again on the next ticks. Recording it as seen
+                            // instead gave up the cleaning for good - the link
+                            // was still there when the other program let go, and
+                            // nothing ever looked at it again.
+                            refused_writes += 1;
+                            if refused_writes >= WRITE_ATTEMPTS {
+                                // Refused for a few seconds on end: accept the
+                                // raw text so the loop stops rewriting at a
+                                // clipboard that will not take it. A new copy
+                                // starts the count over.
+                                last_text = text;
+                            }
                             if !clipboard_warned {
                                 clipboard_warned = true;
                                 message_error(
