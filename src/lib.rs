@@ -425,6 +425,12 @@ struct State {
     /// The same for `rules.json`: `purelink rules update` beside a running daemon
     /// used to leave it on the old blocklist until it restarted.
     rules_signature: Option<FileSignature>,
+    /// A hash of the rule file's bytes as they were last read.
+    ///
+    /// The signature is size and modification time, and an edit that keeps the size
+    /// and puts the old time back - `cp -p`, `tar x`, `rsync -t`, a restored backup,
+    /// a container layer - is invisible to it.
+    rules_hash: Option<u64>,
 }
 
 /// What a file looked like the last time this engine read or wrote it.
@@ -444,6 +450,14 @@ fn file_signature(path: &Path) -> Option<FileSignature> {
         modified: metadata.modified().ok(),
         length: metadata.len(),
     })
+}
+
+/// A fingerprint of a file's bytes, for the changes the stat cannot see.
+fn text_hash(text: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut hasher);
+    hasher.finish()
 }
 
 /// Whether a finished run belongs in the recent history and the counter.
@@ -559,6 +573,7 @@ impl State {
             }),
             config_signature: None,
             rules_signature: None,
+            rules_hash: None,
         };
         state.install(bundled_rules());
         state
@@ -733,22 +748,32 @@ impl Engine {
     /// calls this on the same quarter-second pass as [`Engine::refresh_config`].
     pub fn refresh_rules(&self) -> bool {
         let signature = file_signature(&self.rules_path);
-        if self.read_state().rules_signature == signature {
-            return false;
-        }
+        // The file is about a kilobyte, so it is read and hashed on every pass: the
+        // stat is not enough on its own, because a same-size edit with the old
+        // modification time restored - `cp -p`, `tar x`, `rsync -t`, a restored
+        // backup, a container layer - is invisible to it. The signature still saves
+        // the parse.
         let text = match fs::read_to_string(&self.rules_path) {
             Ok(text) => text,
             // Gone or unreadable: keep the list in force and wait for the next
             // change rather than falling back under the user.
             Err(_) => {
-                self.write_state().rules_signature = signature;
+                let mut state = self.write_state();
+                state.rules_signature = signature;
+                state.rules_hash = None;
                 return false;
             }
         };
+        let hash = text_hash(&text);
+        {
+            let state = self.read_state();
+            if state.rules_signature == signature && state.rules_hash == Some(hash) {
+                return false;
+            }
+        }
         let installed = match serde_json::from_str::<RuleConfig>(&text) {
             Ok(rules) if !rules.blocklist.is_empty() => {
-                let mut state = self.write_state();
-                state.install(rules);
+                self.write_state().install(rules);
                 true
             }
             // A file that does not parse is left where it is, like the settings
@@ -756,7 +781,9 @@ impl Engine {
             // is not repeated until it changes again.
             _ => false,
         };
-        self.write_state().rules_signature = signature;
+        let mut state = self.write_state();
+        state.rules_signature = signature;
+        state.rules_hash = Some(hash);
         installed
     }
 
@@ -798,6 +825,9 @@ impl Engine {
         state.install(rules);
         // This process wrote the file, so it is not a change to pick up.
         state.rules_signature = file_signature(&self.rules_path);
+        state.rules_hash = fs::read_to_string(&self.rules_path)
+            .ok()
+            .map(|text| text_hash(&text));
         Ok(())
     }
 
@@ -1418,7 +1448,11 @@ impl Engine {
             let initial = bundled_rules();
             self.write_state().install(initial.clone());
             write_json_file(&self.rules_path, &initial)?;
-            self.write_state().rules_signature = file_signature(&self.rules_path);
+            let mut state = self.write_state();
+            state.rules_signature = file_signature(&self.rules_path);
+            state.rules_hash = fs::read_to_string(&self.rules_path)
+                .ok()
+                .map(|text| text_hash(&text));
             return Ok(());
         }
 
@@ -1434,6 +1468,7 @@ impl Engine {
                 let mut state = self.write_state();
                 state.install(rules);
                 state.rules_signature = file_signature(&self.rules_path);
+                state.rules_hash = Some(text_hash(&text));
                 Ok(())
             }
             Ok(_) => {
@@ -1453,8 +1488,9 @@ impl Engine {
     fn use_bundled_rules(&self) {
         let mut state = self.write_state();
         state.install(bundled_rules());
-        // The file is recorded as seen even though it was not used: otherwise every
-        // quarter-second pass would read and parse it again.
+        // The file is recorded as seen even though it was not used, so the parse is
+        // not repeated on every pass. The hash is left alone: it is what the next
+        // pass compares against, and the file has not changed.
         state.rules_signature = file_signature(&self.rules_path);
     }
 
