@@ -202,11 +202,34 @@ pub(crate) fn beep() {
             MessageBeep(0xFFFF_FFFF);
         }
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
     {
-        use std::io::Write;
-        let _ = io::stderr().write_all(&[0x07]);
-        let _ = io::stderr().flush();
+        // The system sound, played by the same helper every other child process
+        // here goes through: no console, no wait.
+        let _ = quiet_command("afplay")
+            .arg("/System/Library/Sounds/Glass.aiff")
+            .spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        // A terminal bell is silent when stderr is not a terminal, and the
+        // daemon is normally started by an autostart entry with no terminal at
+        // all, so the sound has to come from a player: canberra speaks the
+        // freedesktop sound theme, paplay plays a file. The bell is what is left
+        // when neither exists.
+        let played = quiet_command("canberra-gtk-play")
+            .args(["--id=message"])
+            .spawn()
+            .is_ok()
+            || quiet_command("paplay")
+                .arg("/usr/share/sounds/freedesktop/stereo/bell.oga")
+                .spawn()
+                .is_ok();
+        if !played {
+            use std::io::Write;
+            let _ = io::stderr().write_all(&[0x07]);
+            let _ = io::stderr().flush();
+        }
     }
 }
 
