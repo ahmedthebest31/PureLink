@@ -103,12 +103,15 @@ impl From<tray_icon::Error> for TrayError {
 }
 
 /// Every user action the menu can trigger.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     /// Pause or resume clipboard cleaning.
     TogglePause,
-    /// Copy the history entry at this index back to the clipboard.
-    HistoryItem(usize),
+    /// Copy this history entry back to the clipboard.
+    ///
+    /// The text, not its position: a clean between the menu being built and the
+    /// click shifted every entry after it, so a click copied a different link.
+    HistoryItem(String),
     /// Format the clipboard as a WhatsApp link.
     WhatsApp,
     /// Format the clipboard as a Telegram link.
@@ -320,13 +323,13 @@ const ENTRIES: &[Entry] = &[
 /// Map a menu id back to its action.
 pub fn action_for(id: &MenuId) -> Option<Action> {
     let raw: &str = id.as_ref();
-    if let Some(index) = raw.strip_prefix(ID_HISTORY_ITEM) {
-        return index.parse::<usize>().ok().map(Action::HistoryItem);
+    if let Some(entry) = raw.strip_prefix(ID_HISTORY_ITEM) {
+        return Some(Action::HistoryItem(entry.to_string()));
     }
     ENTRIES
         .iter()
         .find(|entry| entry.id == raw)
-        .and_then(|entry| entry.action)
+        .and_then(|entry| entry.action.clone())
 }
 
 /// A created entry: the menu API has one type per kind, so both are kept here.
@@ -545,9 +548,11 @@ impl Tray {
         }
         current.clear();
 
-        for (index, entry) in history.iter().take(HISTORY_LIMIT).enumerate() {
+        for entry in history.iter().take(HISTORY_LIMIT) {
             let label = truncate_label(entry);
-            let item = MenuItem::with_id(format!("{ID_HISTORY_ITEM}{index}"), label, true, None);
+            // The id carries the entry itself, so the click cannot land on a
+            // different one.
+            let item = MenuItem::with_id(format!("{ID_HISTORY_ITEM}{entry}"), label, true, None);
             if self.items.history.append(&item).is_ok() {
                 current.push(item);
             }
