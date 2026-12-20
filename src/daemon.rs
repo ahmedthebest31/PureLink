@@ -482,6 +482,12 @@ pub(crate) fn run_daemon(options: &Options) -> Result<u8, String> {
                             last_text = text;
                             first_read = false;
                         } else if !stale && !paused {
+                            // Paused leaves `last_text` alone, so resuming cleans
+                            // whatever is on the clipboard then - including a link
+                            // copied while protection was paused. The other choice
+                            // is to remember it as seen and never clean it, and for
+                            // a tool whose job is the next link you paste, cleaning
+                            // it on resume is the side to err on.
                             // Only text that is not the one this loop last saw is
                             // cleaned, which is what "cleaned once" means.
                             if !text.is_empty() && text != last_text {
