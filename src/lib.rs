@@ -1906,7 +1906,9 @@ fn http_request(
 ///
 /// The published `.sha256` is the strong check: it proves the bytes are the file
 /// the release published and not an HTML page or a half-finished transfer. The
-/// header check covers the releases that ship no checksum for a given asset.
+/// header check is the fallback for a release that publishes no checksums at
+/// all; a release that publishes them and not for this asset never gets here,
+/// because the update check refuses it.
 #[cfg(not(target_arch = "wasm32"))]
 fn verify_download(bytes: &[u8], checksum_url: Option<&str>) -> Result<()> {
     if bytes.is_empty() {
@@ -2039,9 +2041,10 @@ pub enum UpdateCheck {
 /// The URL of the `.sha256` file that belongs to `asset_name`, if the release
 /// publishes one.
 ///
-/// CI writes a checksum next to every binary it builds. The Go-era alias names
-/// that v4.0.0 ships for 3.0.0 users were uploaded without one, so a missing
-/// checksum is a normal answer here and not an error.
+/// CI writes a checksum next to every binary it builds. A release that publishes
+/// checksums and none for the chosen asset is rejected by the update check rather
+/// than accepted on the header alone, so `None` here means the release publishes
+/// no checksums at all.
 pub fn checksum_url_for(assets: &[ReleaseAsset], asset_name: &str) -> Option<String> {
     let wanted = format!("{asset_name}.sha256");
     assets
