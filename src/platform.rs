@@ -4,7 +4,8 @@
 //! Each platform picks its own tool behind the same function, so the command
 //! line and the daemon never carry a `cfg` block of their own.
 
-#[cfg(not(target_os = "windows"))]
+// Only the terminal bell needs it, and that is the branch macOS does not have.
+#[cfg(all(unix, not(target_os = "macos")))]
 use std::io;
 use std::process::Command as ProcessCommand;
 use std::sync::atomic::{AtomicU64, Ordering};
