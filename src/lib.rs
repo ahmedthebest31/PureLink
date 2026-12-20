@@ -440,6 +440,18 @@ struct State {
     rules_version: u64,
 }
 
+/// Whether a finished run belongs in the recent history and the counter.
+///
+/// One rule for every caller, because there used to be two: a single run
+/// recorded only cleaned links, while a batch recorded any line that came out
+/// different, so piping a script counted converted Windows paths and smart
+/// command output as cleaned links. The `history` key is documented as the last
+/// cleaned *links*, and the tray menu that shows it is called "Recent History",
+/// so a link the cleaner changed is the only thing that goes in.
+fn belongs_in_history(result: &CleanResult, original: &str) -> bool {
+    result.kind == CleanKind::Url && result.changed(original)
+}
+
 /// The link a cleaning run works on, once the first step has decided it is one.
 struct Target {
     /// Address after unshortening and after a redirect wrapper was replaced.
@@ -625,7 +637,7 @@ impl Engine {
     /// `purelink clean --explain` prints.
     pub fn process_explained(&self, input: &str) -> (CleanResult, Vec<String>) {
         let outcome = self.process_inner(input);
-        if outcome.0.kind == CleanKind::Url && outcome.0.changed(input) {
+        if belongs_in_history(&outcome.0, input) {
             self.record_cleaned(&outcome.0.text);
         }
         outcome
@@ -635,7 +647,8 @@ impl Engine {
     ///
     /// The one-shot CLI called [`Engine::process`] per line and every call
     /// rewrote the config file, so piping a thousand links meant a thousand
-    /// writes of the same file. This records the whole run in one write.
+    /// writes of the same file. This records the whole run in one write, under
+    /// the same [`belongs_in_history`] rule as a single run.
     pub fn process_batch(&self, inputs: &[String]) -> Vec<(CleanResult, Vec<String>)> {
         let results: Vec<(CleanResult, Vec<String>)> = inputs
             .iter()
@@ -644,7 +657,7 @@ impl Engine {
         let changed = inputs
             .iter()
             .zip(results.iter())
-            .filter(|(input, (result, _))| &result.text != *input)
+            .filter(|(input, (result, _))| belongs_in_history(result, input))
             .map(|(_, (result, _))| result.text.as_str());
         self.record_many(changed);
         results
@@ -2886,6 +2899,38 @@ mod tests {
         let config = engine.config();
         assert_eq!(config.total_cleaned, 0);
         assert!(config.history.is_empty());
+    }
+
+    #[test]
+    fn only_cleaned_links_are_recorded_however_they_arrive() {
+        let (_dir, engine) = test_engine();
+        let lines: Vec<String> = [
+            "https://example.com/a?utm_source=x",
+            "!upper hello",
+            r"C:\Users\ahmed\file.txt",
+            "hello",
+            "https://example.com/b#?utm_medium=y",
+        ]
+        .iter()
+        .map(|line| line.to_string())
+        .collect();
+        engine.process_batch(&lines);
+
+        // The batch and a single run agree: two links were cleaned, the smart
+        // command and the Windows path were not recorded as links.
+        let config = engine.config();
+        assert_eq!(config.total_cleaned, 2);
+        assert_eq!(
+            config.history,
+            vec![
+                "https://example.com/b".to_string(),
+                "https://example.com/a".to_string()
+            ]
+        );
+
+        engine.process("!upper hello");
+        engine.process(r"C:\Users\ahmed\file.txt");
+        assert_eq!(engine.config().total_cleaned, 2);
     }
 
     #[test]
