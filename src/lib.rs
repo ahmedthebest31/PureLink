@@ -834,7 +834,10 @@ impl Engine {
 
         // A wrapper is replaced by what it points at, then cleaned like any
         // other link. One level only.
-        let mut rewritten = address != input;
+        // Against the trimmed input: a link copied with spaces around it is the
+        // same link, and counting the spaces as a change recorded it in the
+        // history and the counter.
+        let mut rewritten = address != input.trim();
         if let Some(inner) = unwrap_redirect(&url) {
             if let Ok(inner_url) = Url::parse(&inner) {
                 notes.push(format!(
