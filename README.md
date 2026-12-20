@@ -173,6 +173,7 @@ Options, accepted before or after the subcommand:
 | `--copy` | Copy the result back to the clipboard, holding it for half a second on Linux so the desktop can take it over before the command exits. Refused when a piped file gives more than one result |
 | `--json` | Machine-readable output (`{"kind": ..., "output": ...}` - keys are sorted). With a piped file, one object per line |
 | `--explain` | With `clean`: print the cleaned link, then every change and the rule behind it |
+| `--startup` | Passed by the login entry, never typed: a start at login that finds PureLink already running exits without a dialog |
 
 Exit codes: `0` success, `1` failure, `2` usage error.
 

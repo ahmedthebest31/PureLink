@@ -16,6 +16,12 @@ pub(crate) struct Options {
     pub(crate) copy: bool,
     pub(crate) json: bool,
     pub(crate) explain: bool,
+    /// This process was started by the login entry, not by a person.
+    ///
+    /// The login entry passes it, so a start at login that finds PureLink
+    /// already running can exit without a dialog: nobody asked for it and
+    /// nobody is there to read one.
+    pub(crate) startup: bool,
 }
 
 /// Open the engine, and report a config file that had to be set aside.

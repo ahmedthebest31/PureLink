@@ -25,7 +25,7 @@ use purelink::{
     APP_NAME, APP_VERSION,
 };
 
-use crate::daemon::{run_daemon, ALREADY_RUNNING};
+use crate::daemon::{run_daemon, running_copy, ALREADY_RUNNING};
 use crate::platform::{
     attach_console, message_and_wait, read_clipboard, started_from_a_terminal, warn,
     write_clipboard_for,
@@ -77,6 +77,7 @@ OPTIONS:
     --copy               Copy the result back to the clipboard
     --json               Machine-readable output where it applies
     --explain            With clean: list every change and the rule behind it
+    --startup            Passed by the login entry: a start at login never shows a dialog
 ";
 
 /// The help for one command: the usage lines that cover it, then the options.
@@ -184,6 +185,10 @@ fn parse(args: &[OsString]) -> Result<(Options, Command), String> {
             "--copy" => options.copy = true,
             "--json" => options.json = true,
             "--explain" => options.explain = true,
+            // Written into the login entry, never typed by a person. It is what
+            // tells a start at login apart from a double-click, which is the one
+            // difference that decides whether a lost lock shows a dialog.
+            "--startup" => options.startup = true,
             // Remembered rather than pushed into the positional list: putting
             // "help" in front threw away the command it was asked about, so
             // `purelink clean --help` printed the whole usage text.
@@ -302,8 +307,26 @@ pub fn run(args: Vec<OsString>) -> ExitCode {
             // agent on macOS and the Run key on Windows both start one at login.
             // Say so only when a person could be reading it.
             if daemon && message == ALREADY_RUNNING {
+                // Two launches have to stay quiet, and they are the ones nobody
+                // is watching: a start from the login entry (the entry passes
+                // --startup, so it is not a guess) and a process another copy
+                // started for itself. A dialog at login is exactly the kind of
+                // thing a tray app must never do.
+                let quiet = options.startup || is_replacement();
+                if quiet {
+                    if started_from_a_terminal() {
+                        warn(ALREADY_RUNNING);
+                    }
+                    return ExitCode::SUCCESS;
+                }
+                // A person started this copy while another one is running.
+                // Nothing on screen says so, and the running copy may be a
+                // different build in a different folder, so the message names it.
+                let text = already_running_message(&options);
                 if started_from_a_terminal() {
-                    warn(ALREADY_RUNNING);
+                    warn(&text);
+                } else {
+                    message_and_wait(APP_NAME, &text);
                 }
                 return ExitCode::SUCCESS;
             }
@@ -363,6 +386,42 @@ fn split_input_lines(text: &str) -> Vec<String> {
 fn is_replacement() -> bool {
     std::env::var_os("PURELINK_RESTART").is_some()
         || std::env::var_os("PURELINK_CLIPBOARD_RESTART").is_some()
+}
+
+/// What to tell someone who started a second copy by hand.
+///
+/// Whoever clicks has no idea another copy exists - that is the whole problem -
+/// so the box names the copy that is running, where it is, and the settings
+/// folder both copies share. When the running copy is an older build that does
+/// not record itself, the message says so rather than leaving a blank.
+fn already_running_message(options: &Options) -> String {
+    let this = std::env::current_exe()
+        .map(|exe| exe.display().to_string())
+        .unwrap_or_else(|_| APP_NAME.to_string());
+    let mut text =
+        format!("PureLink is already running.\n\nThe copy you just started:\n  {this}\n\n");
+    if let Some(running) = running_copy(options) {
+        match &running.exe {
+            Some(exe) if exe.display().to_string() != this => {
+                text.push_str(&format!(
+                    "The copy that is running:\n  {}\n\n",
+                    exe.display()
+                ));
+            }
+            Some(_) => text.push_str("The copy that is running is this same build.\n\n"),
+            None => text.push_str(
+                "The copy that is running was started by an older build, so it does not name itself here.\n\n",
+            ),
+        }
+        text.push_str(&format!(
+            "Both copies read the same settings folder:\n  {}\n\n",
+            running.config_dir.display()
+        ));
+    }
+    text.push_str(
+        "Click the PureLink tray icon to use the running copy - it may be hidden behind the overflow arrow. To start this copy instead, quit the other one first.",
+    );
+    text
 }
 
 /// Write one line to stdout, treating a closed pipe as success.
