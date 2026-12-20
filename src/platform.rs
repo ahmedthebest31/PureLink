@@ -272,6 +272,11 @@ pub(crate) fn read_clipboard_state() -> ClipboardRead {
         // Another thread had the handle: nothing was read, and the caller must not
         // mistake that for an empty clipboard.
         Err(ClipError::Busy) => ClipboardRead::Busy,
+        // Another program is holding the clipboard: nothing was read, and it is
+        // not an empty clipboard either - treating it as one cleared the
+        // lost-connection state, counted toward a replacement's trial and spent the
+        // startup snapshot on a read that never happened.
+        Err(ClipError::Refused(arboard::Error::ClipboardOccupied)) => ClipboardRead::Busy,
         // A clipboard that holds no text is not a lost connection.
         Err(_) => ClipboardRead::Empty,
     }
