@@ -344,6 +344,12 @@ pub(crate) fn run_daemon(options: &Options) -> Result<u8, String> {
         // one and gets on with the loop; this is where the answer is handled.
         if let Ok(read) = read_done.try_recv() {
             reading = false;
+            if !matches!(read, ClipboardRead::Lost) {
+                // The connection is back, so a loss seen before this one is spent:
+                // without this, a replacement that saw one bad read before its
+                // first good one restarted again the moment it worked.
+                clipboard_lost = false;
+            }
             if !matches!(read, ClipboardRead::Lost) && !clipboard_worked {
                 // The clipboard works in this process, so a replacement has proved
                 // itself: a display restart an hour from now may restart again.
