@@ -591,8 +591,8 @@ pub(crate) fn run_daemon(options: &Options) -> Result<u8, String> {
     // A replacement started by this daemon comes up while the display it was
     // waiting for may still be settling, so it retries before giving up. A normal
     // launch does not: if the display is not there, that is the answer.
-    let replacement = std::env::var_os(RESTART_ENV).is_some()
-        || std::env::var_os(CLIPBOARD_RESTART_ENV).is_some();
+    let clipboard_replacement = std::env::var_os(CLIPBOARD_RESTART_ENV).is_some();
+    let replacement = std::env::var_os(RESTART_ENV).is_some() || clipboard_replacement;
     let tray = build_tray(&engine, tray_attempts(replacement))?;
     // Tell the process that started us that the lock and the tray are both ours.
     // Until it hears that, it keeps its own lock and its own tray, and a
@@ -1052,8 +1052,10 @@ pub(crate) fn run_daemon(options: &Options) -> Result<u8, String> {
         // A launch that has never read the clipboard and is not a replacement says so
         // once: nothing else will. It is not restarted (its display may simply not be
         // back), and the five-minute give-up needs a display that is gone.
+        // Not `replacement`: a self-update restart sets RESTART_ENV without being a
+        // clipboard replacement, and its clipboard is expected to work.
         if !clipboard_worked
-            && !replacement
+            && !clipboard_replacement
             && !said_unreadable
             && recovery
                 .lost_for()
