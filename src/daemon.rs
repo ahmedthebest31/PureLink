@@ -975,7 +975,12 @@ fn display_ready() -> bool {
     if number.is_empty() {
         return true;
     }
-    std::path::Path::new(&format!("/tmp/.X11-unix/X{number}")).exists()
+    // A socket file proves nothing: an X server killed with SIGKILL leaves its
+    // socket behind, `display_ready` said yes, and the replacement was started
+    // into a display that was not there. It built what it could, wrote its ready
+    // flag, and the old daemon exited - leaving one process whose clipboard could
+    // not work. Connecting is the test that a server is actually listening.
+    std::os::unix::net::UnixStream::connect(format!("/tmp/.X11-unix/X{number}")).is_ok()
 }
 
 #[cfg(not(all(unix, not(target_os = "macos"))))]
