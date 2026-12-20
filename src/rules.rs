@@ -1,6 +1,7 @@
 //! The tracking-rule blocklist: the shape of the file, the bundled copy, and
 //! when the next refresh is due.
 
+#[cfg(not(target_arch = "wasm32"))]
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 
@@ -17,6 +18,7 @@ pub(crate) const BUNDLED_RULES: &str = include_str!("../rules.json");
 ///
 /// The local file is only ever written from the value this returns, so a broken
 /// or older download leaves it untouched.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn accept_downloaded_rules(current_version: u64, body: &str) -> Result<RuleConfig> {
     let incoming: RuleConfig = serde_json::from_str(body)
         .map_err(|err| Error::Message(format!("invalid rule format: {err}")))?;

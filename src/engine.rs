@@ -14,11 +14,15 @@ use crate::config::{
 use crate::http::resolve_url;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::http::{http_request, resolve_url, Method};
-use crate::rules::{accept_downloaded_rules, bundled_rules, RuleConfig};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::rules::accept_downloaded_rules;
+use crate::rules::{bundled_rules, RuleConfig};
 use crate::state::{Snapshot, State};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::text::unix_now;
 use crate::text::{
     capitalize_words, decode_base64, encode_base64, generate_uuid, is_windows_path, process_path,
-    telegram_link, text_transform, unix_now, whatsapp_link,
+    telegram_link, text_transform, whatsapp_link,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use crate::UPDATE_URL;

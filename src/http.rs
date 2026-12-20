@@ -5,8 +5,11 @@
 //! The whole module is absent on wasm32, where there is no client.
 
 use crate::{Error, Result};
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::OnceLock;
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
+#[cfg(not(target_arch = "wasm32"))]
 use url::Url;
 
 /// Largest response body the HTTP helper accepts, in bytes.
