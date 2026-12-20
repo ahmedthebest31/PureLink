@@ -577,8 +577,12 @@ fn run_rules(engine: &Engine, options: &Options, action: &RulesCommand) -> Resul
 }
 
 fn run_update(engine: &Engine, _options: &Options, action: &UpdateCommand) -> Result<u8, String> {
+    // `check` is a question: a release the user already declined comes back as
+    // skipped and the answer says so. `install` is an instruction, so it looks
+    // at the release whatever was declined before.
+    let force = matches!(action, UpdateCommand::Install);
     let check = engine
-        .check_for_updates(true)
+        .check_for_updates(force)
         .map_err(|err| err.to_string())?;
     match check {
         UpdateCheck::UpToDate { current } => {
