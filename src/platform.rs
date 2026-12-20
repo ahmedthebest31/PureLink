@@ -241,6 +241,36 @@ pub(crate) fn read_clipboard() -> Option<String> {
     with_clipboard(|clipboard| clipboard.get_text()).ok()
 }
 
+/// What a clipboard read found.
+pub(crate) enum ClipboardRead {
+    /// The text on the clipboard.
+    Text(String),
+    /// A clipboard that works and holds nothing this process can read as text.
+    Empty,
+    /// The connection to the display is gone, and this process cannot rebuild it.
+    ///
+    /// arboard keeps its X11 connection in a process-global, and that global is
+    /// only torn down while its own server thread is still alive: once the
+    /// connection breaks, the thread has exited, the reference count never falls
+    /// back to what the teardown wants, and every later `Clipboard::new()` hands
+    /// the dead connection back. Dropping the handle is still the right thing to
+    /// do - it costs nothing and it is what recovers a handle that died for
+    /// another reason - but the caller has to know that only a fresh process gets
+    /// the clipboard back after a display restart.
+    Lost,
+}
+
+/// Read the clipboard and say whether the connection itself is gone.
+pub(crate) fn read_clipboard_state() -> ClipboardRead {
+    match with_clipboard(|clipboard| clipboard.get_text()) {
+        Ok(text) if !text.is_empty() => ClipboardRead::Text(text),
+        Ok(_) => ClipboardRead::Empty,
+        Err(ClipError::Refused(error)) if !handle_survives(&error) => ClipboardRead::Lost,
+        // A clipboard that is busy or holds no text is not a lost connection.
+        Err(_) => ClipboardRead::Empty,
+    }
+}
+
 /// The clipboard text, or the reason there is none.
 pub(crate) fn clipboard_text() -> Result<String, String> {
     match read_clipboard() {

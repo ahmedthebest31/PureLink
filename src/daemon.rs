@@ -20,7 +20,8 @@ use crate::autostart::Autostart;
 use crate::platform::set_dialog_parent;
 use crate::platform::{
     beep, clipboard_text, clipboard_writes, confirm, deliver_to_clipboard, message, message_error,
-    notify_update, open_target, read_clipboard, write_clipboard,
+    notify_update, open_target, read_clipboard, read_clipboard_state, write_clipboard,
+    ClipboardRead,
 };
 use crate::session::{open_engine, Options};
 use crate::tray::{self, Action, Tray};
@@ -28,6 +29,10 @@ use crate::tray::{self, Action, Tray};
 /// Set on the process a self-update starts, so it waits for the old one to let
 /// go of the single-instance lock instead of losing the race and quitting.
 const RESTART_ENV: &str = "PURELINK_RESTART";
+
+/// Set on a process this daemon started to get its clipboard back, so a display
+/// that keeps dropping the connection cannot turn into a restart loop.
+const CLIPBOARD_RESTART_ENV: &str = "PURELINK_CLIPBOARD_RESTART";
 
 /// How many refused clipboard writes in a row the watcher retries.
 ///
@@ -237,15 +242,23 @@ pub(crate) fn run_daemon(options: &Options) -> Result<u8, String> {
     // could hold the daemon - tray and menu included - for half a minute per
     // poll. Requests go out one at a time and the ticks in between are skipped.
     let (read_requests, read_jobs) = mpsc::channel::<()>();
-    let (read_results, read_done) = mpsc::channel::<Option<String>>();
+    let (read_results, read_done) = mpsc::channel::<ClipboardRead>();
     thread::spawn(move || {
         for () in read_jobs {
-            if read_results.send(read_clipboard()).is_err() {
+            if read_results.send(read_clipboard_state()).is_err() {
                 break;
             }
         }
     });
     let mut reading = false;
+    // Whether this process has ever read the clipboard. A process that never
+    // managed it is not restarted: it is the replacement, and its display is not
+    // back yet.
+    let mut clipboard_worked = false;
+    // Set when the display connection is gone and the clipboard has to be
+    // rebuilt in a new process.
+    let mut clipboard_lost = false;
+    let mut restart_tried = false;
 
     let mut paused = false;
     let mut last_text = read_clipboard().unwrap_or_default();
@@ -285,7 +298,11 @@ pub(crate) fn run_daemon(options: &Options) -> Result<u8, String> {
         // one and gets on with the loop; this is where the answer is handled.
         if let Ok(read) = read_done.try_recv() {
             reading = false;
-            if let Some(text) = read {
+            clipboard_worked |= !matches!(read, ClipboardRead::Lost);
+            if let ClipboardRead::Lost = read {
+                clipboard_lost = true;
+            }
+            if let ClipboardRead::Text(text) = read {
                 // Only text that is not the one this loop last saw is cleaned,
                 // which is what "cleaned once" means: a second clause here used
                 // to re-clean the same text every second, for a result that
@@ -340,6 +357,16 @@ pub(crate) fn run_daemon(options: &Options) -> Result<u8, String> {
             reading = read_requests.send(()).is_ok();
         }
 
+        // A display restart takes the clipboard connection with it, and arboard
+        // cannot rebuild it inside this process. A new process can, and it
+        // rebuilds the tray as well - the same restart broke that too.
+        if clipboard_lost && clipboard_worked && !restart_tried && display_ready() {
+            restart_tried = true;
+            if restart_for_clipboard() {
+                return Ok(0);
+            }
+        }
+
         if Instant::now() >= next_sync {
             next_sync = Instant::now() + Duration::from_millis(250);
             // A setting edited in the file while the daemon runs is read here,
@@ -352,6 +379,58 @@ pub(crate) fn run_daemon(options: &Options) -> Result<u8, String> {
 
         thread::sleep(Duration::from_millis(25));
     }
+}
+
+/// Start this binary again so the clipboard is rebuilt in a new process.
+///
+/// Returns whether a replacement was started. A process that is itself the
+/// replacement does not start another one: it says what happened and keeps
+/// running, so a display that keeps dropping the connection cannot turn into a
+/// restart loop.
+fn restart_for_clipboard() -> bool {
+    if std::env::var_os(CLIPBOARD_RESTART_ENV).is_some() {
+        message_error(
+            "Clipboard",
+            "PureLink lost its connection to the clipboard and could not get it back. Restart PureLink to reconnect.",
+        );
+        return false;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    ProcessCommand::new(exe)
+        .args(std::env::args_os().skip(1))
+        .env(RESTART_ENV, "1")
+        .env(CLIPBOARD_RESTART_ENV, "1")
+        .spawn()
+        .is_ok()
+}
+
+/// Whether the display this process talks to is up again.
+///
+/// A restart into a display that is still down would leave the user with nothing
+/// running: the new process cannot build its tray and exits. On X11 the server's
+/// socket in `/tmp/.X11-unix` is what says it is back; a display that is not a
+/// local `:N` - a remote one, or none at all on Wayland - has nothing to wait for.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn display_ready() -> bool {
+    let Some(display) = std::env::var_os("DISPLAY") else {
+        return true;
+    };
+    let display = display.to_string_lossy().into_owned();
+    let number: String = match display.strip_prefix(':') {
+        Some(rest) => rest.chars().take_while(char::is_ascii_digit).collect(),
+        None => String::new(),
+    };
+    if number.is_empty() {
+        return true;
+    }
+    std::path::Path::new(&format!("/tmp/.X11-unix/X{number}")).exists()
+}
+
+#[cfg(not(all(unix, not(target_os = "macos"))))]
+fn display_ready() -> bool {
+    true
 }
 
 /// Show a worker notice, returning an exit code when the daemon must stop.
