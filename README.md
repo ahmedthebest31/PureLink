@@ -31,7 +31,7 @@ The Go implementation is not lost: it is preserved on the `legacy-go` branch and
 ### Privacy Guard
 
 - Strips the tracking parameters listed in `rules.json` - 66 names plus every `hsa_` and `utm_` prefix, among them `utm_source`, `fbclid`, `gclid`, `dclid`, `msclkid`, `mc_eid`, `_ga`, `si`, `igshid`, `srsltid`, `ttclid` and `mkt_tok` - from copied links
-- Everything is processed locally and instantly. Three requests leave the machine, and only these: the shortener's own host when Unshorten is on (the link has to be sent to it to be resolved), `rules.json` from `raw.githubusercontent.com` every 7 days, and `api.github.com` at startup for the latest release. The link being cleaned, the ignore list and the history never go anywhere
+- Everything is processed locally and instantly. Five requests leave the machine, and only these: the shortener's own host when Unshorten is on (the link has to be sent to it to be resolved), `rules.json` from `raw.githubusercontent.com` every 7 days, `api.github.com` at startup for the latest release, and, only when you accept the update it offers, the release's `.sha256` file and the binary itself, both fetched from the address the release API gave for them. The link being cleaned, the ignore list and the history never go anywhere
 - Matching ignores case, so `UTM_Source` and `Fbclid` are stripped like their lowercase forms
 - Ignore List: hosts such as `localhost` or `127.0.0.1` are returned completely untouched, configurable in `purelink_config.json`
 
