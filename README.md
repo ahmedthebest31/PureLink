@@ -237,7 +237,9 @@ Type one of these on the clipboard, pass it to `purelink clean`, or run it with 
 
 ### Configuration keys
 
-`purelink config get` and `purelink config set` work on: `unshorten`, `wsl_mode`, `cloud_boost`, `youtube_shorts`, `sound`, `enable_clipboard_commands`, `skipped_version`, `ignore_list`, `extra_blocklist` and `extra_prefixes` (all three comma separated), plus the read-only `total_cleaned` and `history`.
+`purelink config get` reads `unshorten`, `wsl_mode`, `cloud_boost`, `youtube_shorts`, `sound`, `enable_clipboard_commands`, `skipped_version`, `ignore_list`, `extra_blocklist`, `extra_prefixes` (the last three comma separated), `total_cleaned` and `history`.
+
+`purelink config set` writes the same keys except `total_cleaned` and `history`, which are read-only: PureLink keeps them up to date and setting them is an error. An unknown key is an error too, and setting a key to the value it already has reports `unchanged` instead of rewriting the file.
 
 `extra_blocklist` and `extra_prefixes` add your own parameters on top of the downloaded rules, and they survive every rules update:
 
@@ -258,7 +260,7 @@ Open the config file from the tray menu (or run `purelink config path`) and add 
 "ignore_list": ["localhost", "127.0.0.1", "internal.company.dev"]
 ```
 
-Links whose host contains any ignored entry are returned completely untouched.
+A link whose host is an ignored entry, or a subdomain of one, is returned completely untouched. Entries are compared as hosts, not as text: the port is ignored and IPv6 brackets are stripped, so `localhost:3000` matches `http://localhost:3000/...`, `[::1]` matches `http://[::1]/...`, and `example.com` never matches `notexample.com`.
 
 ---
 
