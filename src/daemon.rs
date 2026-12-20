@@ -20,8 +20,8 @@ use crate::cli::{open_engine, Options, ALREADY_RUNNING};
 #[cfg(target_os = "windows")]
 use crate::platform::set_dialog_parent;
 use crate::platform::{
-    beep, clipboard_text, confirm, deliver, message, message_error, notify_update, open_target,
-    read_clipboard, write_clipboard,
+    beep, clipboard_text, confirm, deliver_to_clipboard, message, message_error, notify_update,
+    open_target, read_clipboard, write_clipboard,
 };
 use crate::tray::{self, Action, Tray};
 
@@ -252,7 +252,7 @@ pub(crate) fn run_daemon(options: &Options) -> Result<u8, String> {
                     && (text != last_text || now - last_seen >= Duration::from_secs(1))
                 {
                     last_seen = now;
-                    let result = engine.process(&text);
+                    let result = engine.clean(&text);
                     if result.text != text {
                         write_clipboard(&result.text);
                         last_text = result.text.clone();
@@ -454,7 +454,7 @@ fn handle_action(
             toggle_flag(engine, |config| &mut config.wsl_mode, true);
             tray.sync(&engine.config());
         }
-        Action::ConvertWsl => deliver(clipboard_text().and_then(|text| {
+        Action::ConvertWsl => deliver_to_clipboard(clipboard_text().and_then(|text| {
             let converted = convert_to_wsl(&text);
             if converted != text {
                 return Ok(converted);
@@ -467,20 +467,22 @@ fn handle_action(
                 Err("That text is not a Windows path, so there is nothing to convert.".to_string())
             }
         })),
-        Action::Base64Encode => deliver(clipboard_text().map(|text| encode_base64(&text))),
-        Action::Base64Decode => deliver(
+        Action::Base64Encode => {
+            deliver_to_clipboard(clipboard_text().map(|text| encode_base64(&text)))
+        }
+        Action::Base64Decode => deliver_to_clipboard(
             clipboard_text().and_then(|text| decode_base64(&text).map_err(|err| err.to_string())),
         ),
-        Action::GenerateUuid => deliver(Ok(generate_uuid())),
-        Action::UrlEncode => deliver(clipboard_text().map(|text| url_encode(&text))),
-        Action::UrlDecode => deliver(
+        Action::GenerateUuid => deliver_to_clipboard(Ok(generate_uuid())),
+        Action::UrlEncode => deliver_to_clipboard(clipboard_text().map(|text| url_encode(&text))),
+        Action::UrlDecode => deliver_to_clipboard(
             clipboard_text().and_then(|text| url_decode(&text).map_err(|err| err.to_string())),
         ),
-        Action::FormatJson => deliver(
+        Action::FormatJson => deliver_to_clipboard(
             clipboard_text().and_then(|text| format_json(&text).map_err(|err| err.to_string())),
         ),
-        Action::UnixTimestamp => deliver(Ok(unix_timestamp())),
-        Action::DecodeJwt => deliver(
+        Action::UnixTimestamp => deliver_to_clipboard(Ok(unix_timestamp())),
+        Action::DecodeJwt => deliver_to_clipboard(
             clipboard_text()
                 .and_then(|text| decode_jwt_payload(&text).map_err(|err| err.to_string())),
         ),

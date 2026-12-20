@@ -350,7 +350,7 @@ impl Widget {
 /// Every entry from [`ENTRIES`] is created once and kept here in the same order,
 /// so the settings sync can walk the table and the widgets together. The entries
 /// whose label or state changes on their own are reached by id.
-pub struct Items {
+pub struct MenuHandles {
     /// Recent history submenu.
     pub history: Submenu,
     history_items: RefCell<Vec<MenuItem>>,
@@ -358,7 +358,7 @@ pub struct Items {
     widgets: Vec<Widget>,
 }
 
-impl Items {
+impl MenuHandles {
     /// The plain entry with this id.
     fn item(&self, id: &str) -> Option<&MenuItem> {
         ENTRIES
@@ -397,7 +397,7 @@ impl Items {
 /// The live tray icon plus its menu handles.
 pub struct Tray {
     icon: TrayIcon,
-    items: Items,
+    items: MenuHandles,
     /// The history the submenu currently shows, so it is only rebuilt when the
     /// list really changed. Rebuilding it on every tick destroyed and recreated
     /// five menu items four times a second.
@@ -438,7 +438,7 @@ impl Tray {
             });
         }
 
-        let items = Items {
+        let items = MenuHandles {
             history: Submenu::with_id(ID_HISTORY, "Recent History", true),
             history_items: RefCell::new(Vec::new()),
             widgets,

@@ -160,10 +160,13 @@ pub(crate) fn clipboard_text() -> Result<String, String> {
 
 /// Put a tool's result on the clipboard and say what happened.
 ///
+/// Named for where it delivers: every tray tool ends here, and a result that
+/// could not be copied has to say so rather than beep as if it worked.
+///
 /// Every one of these tools beeped whether or not anything had been copied, so a
 /// decode that failed looked exactly like one that worked. Success beeps now; a
 /// failure shows the tool's own message.
-pub(crate) fn deliver(outcome: Result<String, String>) {
+pub(crate) fn deliver_to_clipboard(outcome: Result<String, String>) {
     match outcome {
         Ok(text) if !text.is_empty() => {
             if write_clipboard(&text) {

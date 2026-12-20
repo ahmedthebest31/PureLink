@@ -354,8 +354,8 @@ fn gathered_text(options: &Options) -> Result<String, String> {
     Ok(text)
 }
 
-/// Emit a result, optionally copying it back to the clipboard.
-fn emit(options: &Options, value: &str, kind: CleanKind) -> Result<u8, String> {
+/// Print a result, and copy it back to the clipboard when `--copy` asks for it.
+fn print_result(options: &Options, value: &str, kind: CleanKind) -> Result<u8, String> {
     if options.json {
         let payload = serde_json::json!({
             "output": value,
@@ -378,7 +378,7 @@ fn run_once(engine: &Engine, options: &Options, command: &Command) -> Result<u8,
             if inputs.len() > 1 && options.copy {
                 return Err("cannot copy several results to the clipboard".to_string());
             }
-            for (result, notes) in engine.process_batch(&inputs) {
+            for (result, notes) in engine.clean_batch(&inputs) {
                 if options.explain {
                     println!("{}", result.text);
                     if notes.is_empty() {
@@ -389,58 +389,58 @@ fn run_once(engine: &Engine, options: &Options, command: &Command) -> Result<u8,
                     }
                     continue;
                 }
-                emit(options, &result.text, result.kind)?;
+                print_result(options, &result.text, result.kind)?;
             }
             Ok(0)
         }
         Command::Smart(words) => {
             let input = input_text(options, words)?;
             match engine.handle_command(input.trim()) {
-                Some(result) => emit(options, &result, CleanKind::SmartCommand),
+                Some(result) => print_result(options, &result, CleanKind::SmartCommand),
                 None => Err(format!("not a recognised command: {}", input.trim())),
             }
         }
         Command::Whatsapp(words) => {
             let input = input_text(options, words)?;
             let link = whatsapp_link(&input).map_err(|err| err.to_string())?;
-            emit(options, &link, CleanKind::SmartCommand)
+            print_result(options, &link, CleanKind::SmartCommand)
         }
         Command::Telegram(words) => {
             let input = input_text(options, words)?;
             let link = telegram_link(&input).map_err(|err| err.to_string())?;
-            emit(options, &link, CleanKind::SmartCommand)
+            print_result(options, &link, CleanKind::SmartCommand)
         }
         Command::Base64Encode(words) => {
             let input = input_text(options, words)?;
-            emit(options, &encode_base64(&input), CleanKind::SmartCommand)
+            print_result(options, &encode_base64(&input), CleanKind::SmartCommand)
         }
         Command::Base64Decode(words) => {
             let input = input_text(options, words)?;
             let decoded = decode_base64(&input).map_err(|err| err.to_string())?;
-            emit(options, &decoded, CleanKind::SmartCommand)
+            print_result(options, &decoded, CleanKind::SmartCommand)
         }
         Command::UrlEncode(words) => {
             let input = input_text(options, words)?;
-            emit(options, &url_encode(&input), CleanKind::SmartCommand)
+            print_result(options, &url_encode(&input), CleanKind::SmartCommand)
         }
         Command::UrlDecode(words) => {
             let input = input_text(options, words)?;
             let decoded = url_decode(&input).map_err(|err| err.to_string())?;
-            emit(options, &decoded, CleanKind::SmartCommand)
+            print_result(options, &decoded, CleanKind::SmartCommand)
         }
         Command::Json(words) => {
             let input = input_text(options, words)?;
             let formatted = format_json(&input).map_err(|err| err.to_string())?;
-            emit(options, &formatted, CleanKind::SmartCommand)
+            print_result(options, &formatted, CleanKind::SmartCommand)
         }
-        Command::Timestamp => emit(options, &unix_timestamp(), CleanKind::SmartCommand),
+        Command::Timestamp => print_result(options, &unix_timestamp(), CleanKind::SmartCommand),
         Command::Jwt(token) => {
             let payload = decode_jwt_payload(token).map_err(|err| err.to_string())?;
-            emit(options, &payload, CleanKind::SmartCommand)
+            print_result(options, &payload, CleanKind::SmartCommand)
         }
         Command::Wsl(path) => {
             let converted = convert_to_wsl(path);
-            emit(options, &converted, CleanKind::WindowsPath)
+            print_result(options, &converted, CleanKind::WindowsPath)
         }
         Command::Config(action) => run_config(engine, options, action),
         Command::Rules(action) => run_rules(engine, options, action),

@@ -13,7 +13,7 @@
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! let engine = Engine::new()?;
 //! engine.load()?;
-//! let cleaned = engine.clean_text("https://example.com/?utm_source=news");
+//! let cleaned = engine.clean("https://example.com/?utm_source=news").text;
 //! assert_eq!(cleaned, "https://example.com");
 //! # Ok(())
 //! # }
@@ -331,7 +331,7 @@ pub enum CleanKind {
     Unchanged,
 }
 
-/// Structured outcome of [`Engine::process`].
+/// Structured outcome of [`Engine::clean`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CleanResult {
     /// Text that should replace the clipboard content.
@@ -505,7 +505,7 @@ impl State {
     }
 }
 
-/// Immutable snapshot of everything [`Engine::process`] needs from the state.
+/// Immutable snapshot of everything [`Engine::clean`] needs from the state.
 struct Snapshot {
     enable_clipboard_commands: bool,
     wsl_mode: bool,
@@ -633,16 +633,16 @@ impl Engine {
     /// 4. anything that does not start with `http` is returned untouched;
     /// 5. URL cleaning: unshorten, ignore list, tracking parameters, YouTube
     ///    Shorts, cloud boost.
-    pub fn process(&self, input: &str) -> CleanResult {
-        self.process_explained(input).0
+    pub fn clean(&self, input: &str) -> CleanResult {
+        self.clean_explained(input).0
     }
 
     /// Clean `input` and report, in plain words, what was changed and why.
     ///
-    /// The text is the same as [`Engine::process`] returns; the notes are what
+    /// The text is the same as [`Engine::clean`] returns; the notes are what
     /// `purelink clean --explain` prints.
-    pub fn process_explained(&self, input: &str) -> (CleanResult, Vec<String>) {
-        let outcome = self.process_inner(input);
+    pub fn clean_explained(&self, input: &str) -> (CleanResult, Vec<String>) {
+        let outcome = self.clean_once(input);
         if belongs_in_history(&outcome.0, input) {
             self.record_cleaned(&outcome.0.text);
         }
@@ -651,15 +651,13 @@ impl Engine {
 
     /// Clean several inputs, recording the history once at the end.
     ///
-    /// The one-shot CLI called [`Engine::process`] per line and every call
+    /// The one-shot CLI called [`Engine::clean`] per line and every call
     /// rewrote the config file, so piping a thousand links meant a thousand
     /// writes of the same file. This records the whole run in one write, under
     /// the same [`belongs_in_history`] rule as a single run.
-    pub fn process_batch(&self, inputs: &[String]) -> Vec<(CleanResult, Vec<String>)> {
-        let results: Vec<(CleanResult, Vec<String>)> = inputs
-            .iter()
-            .map(|input| self.process_inner(input))
-            .collect();
+    pub fn clean_batch(&self, inputs: &[String]) -> Vec<(CleanResult, Vec<String>)> {
+        let results: Vec<(CleanResult, Vec<String>)> =
+            inputs.iter().map(|input| self.clean_once(input)).collect();
         let changed = inputs
             .iter()
             .zip(results.iter())
@@ -671,7 +669,7 @@ impl Engine {
 
     /// One cleaning run, step by step: what the input is, what should be
     /// removed from it, and what has to be rewritten.
-    fn process_inner(&self, input: &str) -> (CleanResult, Vec<String>) {
+    fn clean_once(&self, input: &str) -> (CleanResult, Vec<String>) {
         let mut notes: Vec<String> = Vec::new();
         let snapshot = self.snapshot();
         let mut target = match self.unwrap_and_parse(input, &snapshot, &mut notes) {
@@ -887,13 +885,6 @@ impl Engine {
             }
         }
         rewritten
-    }
-
-    /// Clean `input` and return only the resulting text.
-    ///
-    /// Kept as the drop-in equivalent of the Go `CleanText` method.
-    pub fn clean_text(&self, input: &str) -> String {
-        self.process(input).text
     }
 
     /// Run the smart-command dispatcher.
@@ -2518,11 +2509,11 @@ mod tests {
 
         // On: the clipboard watcher and `purelink clean` both call process().
         assert_eq!(
-            engine.process("!wa +20 109 824 5058").kind,
+            engine.clean("!wa +20 109 824 5058").kind,
             CleanKind::SmartCommand
         );
-        assert_eq!(engine.process("!uuid").kind, CleanKind::SmartCommand);
-        assert_eq!(engine.process("!upper hello").text, "HELLO");
+        assert_eq!(engine.clean("!uuid").kind, CleanKind::SmartCommand);
+        assert_eq!(engine.clean("!upper hello").text, "HELLO");
 
         engine
             .mutate_config(|config| config.enable_clipboard_commands = false)
@@ -2530,12 +2521,12 @@ mod tests {
 
         // Off: nothing is rewritten on either path.
         assert_eq!(
-            engine.process("!wa +20 109 824 5058").text,
+            engine.clean("!wa +20 109 824 5058").text,
             "!wa +20 109 824 5058"
         );
-        assert_eq!(engine.process("!uuid").text, "!uuid");
-        assert_eq!(engine.process("!upper hello").text, "!upper hello");
-        assert_ne!(engine.process("!uuid").kind, CleanKind::SmartCommand);
+        assert_eq!(engine.clean("!uuid").text, "!uuid");
+        assert_eq!(engine.clean("!upper hello").text, "!upper hello");
+        assert_ne!(engine.clean("!uuid").kind, CleanKind::SmartCommand);
 
         // `purelink command` is an explicit request, so it keeps working.
         assert!(engine.handle_command("!uuid").is_some());
@@ -2544,7 +2535,7 @@ mod tests {
     #[test]
     fn text_transforms_match_the_android_app() {
         let (_dir, engine) = test_engine();
-        let run = |text: &str| engine.process(text).text;
+        let run = |text: &str| engine.clean(text).text;
 
         assert_eq!(run("!upper hello world"), "HELLO WORLD");
         assert_eq!(run("!lower HeLLo"), "hello");
@@ -2558,7 +2549,7 @@ mod tests {
     #[test]
     fn explain_reports_what_changed() {
         let (_dir, engine) = test_engine();
-        let (result, notes) = engine.process_explained(
+        let (result, notes) = engine.clean_explained(
             "https://www.google.com/url?q=https%3A%2F%2Fexample.com%2Fp%3Futm_source%3Dx%26id%3D7",
         );
         assert_eq!(result.text, "https://example.com/p?id=7");
@@ -2567,7 +2558,7 @@ mod tests {
             .iter()
             .any(|note| note.contains("removed parameter utm_source")));
 
-        let (_, quiet) = engine.process_explained("https://example.com/plain");
+        let (_, quiet) = engine.clean_explained("https://example.com/plain");
         assert!(quiet.is_empty());
     }
 
@@ -2575,16 +2566,20 @@ mod tests {
     fn tracking_path_segments_are_dropped() {
         let (_dir, engine) = test_engine();
         assert_eq!(
-            engine.clean_text("https://www.amazon.com/dp/B08N5WRWNW/ref=sr_1_1?keywords=x"),
+            engine
+                .clean("https://www.amazon.com/dp/B08N5WRWNW/ref=sr_1_1?keywords=x")
+                .text,
             "https://www.amazon.com/dp/B08N5WRWNW?keywords=x"
         );
         assert_eq!(
-            engine.clean_text("https://www.amazon.com/gp/product/B08/ref_=abc"),
+            engine
+                .clean("https://www.amazon.com/gp/product/B08/ref_=abc")
+                .text,
             "https://www.amazon.com/gp/product/B08"
         );
         // A real segment that merely starts with the same letters is kept.
         assert_eq!(
-            engine.clean_text("https://example.com/reference/page"),
+            engine.clean("https://example.com/reference/page").text,
             "https://example.com/reference/page"
         );
     }
@@ -2599,7 +2594,7 @@ mod tests {
             })
             .expect("config saved");
 
-        let result = engine.process("https://example.com/p?mytoken=abc&mc_cid=1&keep=2");
+        let result = engine.clean("https://example.com/p?mytoken=abc&mc_cid=1&keep=2");
         assert_eq!(result.text, "https://example.com/p?keep=2");
 
         // The folded set is rebuilt when the settings are written, so a name
@@ -2608,7 +2603,9 @@ mod tests {
             .mutate_config(|config| config.extra_blocklist.push("Later".to_string()))
             .expect("config saved");
         assert_eq!(
-            engine.clean_text("https://example.com/p?later=1&mytoken=2&keep=3"),
+            engine
+                .clean("https://example.com/p?later=1&mytoken=2&keep=3")
+                .text,
             "https://example.com/p?keep=3"
         );
     }
@@ -2617,39 +2614,45 @@ mod tests {
     fn fragments_holding_pairs_are_cleaned() {
         let (_dir, engine) = test_engine();
         assert_eq!(
-            engine.clean_text("https://example.com/a#utm_source=x&id=7"),
+            engine.clean("https://example.com/a#utm_source=x&id=7").text,
             "https://example.com/a#id=7"
         );
         assert_eq!(
-            engine.clean_text("https://example.com/a#fbclid=1&gclid=2"),
+            engine.clean("https://example.com/a#fbclid=1&gclid=2").text,
             "https://example.com/a"
         );
         // A query written after the hash carries its `?` marker, which is not
         // part of the first parameter name.
         assert_eq!(
-            engine.clean_text("https://example.com/a#?utm_source=x"),
+            engine.clean("https://example.com/a#?utm_source=x").text,
             "https://example.com/a"
         );
         assert_eq!(
-            engine.clean_text("https://example.com/a#?utm_source=x&id=7"),
+            engine
+                .clean("https://example.com/a#?utm_source=x&id=7")
+                .text,
             "https://example.com/a#?id=7"
         );
         assert_eq!(
-            engine.clean_text("https://example.com/a#?utm_source=x&utm_medium=y"),
+            engine
+                .clean("https://example.com/a#?utm_source=x&utm_medium=y")
+                .text,
             "https://example.com/a"
         );
         // A parameter that is not tracking keeps the fragment as it was.
         assert_eq!(
-            engine.clean_text("https://example.com/a#?id=7&page=2"),
+            engine.clean("https://example.com/a#?id=7&page=2").text,
             "https://example.com/a#?id=7&page=2"
         );
         // Plain anchors and hash routes are never rewritten.
         assert_eq!(
-            engine.clean_text("https://example.com/a#section"),
+            engine.clean("https://example.com/a#section").text,
             "https://example.com/a#section"
         );
         assert_eq!(
-            engine.clean_text("https://example.com/#/inbox?utm_source=x"),
+            engine
+                .clean("https://example.com/#/inbox?utm_source=x")
+                .text,
             "https://example.com/#/inbox?utm_source=x"
         );
     }
@@ -2658,29 +2661,32 @@ mod tests {
     fn redirect_wrappers_are_unwrapped_and_cleaned() {
         let (_dir, engine) = test_engine();
         assert_eq!(
-            engine.clean_text(
+            engine.clean(
                 "https://www.google.com/url?q=https://example.com/p%3Futm_source%3Dnews%26id%3D7&sa=D"
-            ),
+            ).text,
             "https://example.com/p?id=7"
         );
         assert_eq!(
-            engine.clean_text(
-                "https://l.facebook.com/l.php?u=https%3A%2F%2Fexample.com%2Fa%3Ffbclid%3Dx"
-            ),
+            engine
+                .clean("https://l.facebook.com/l.php?u=https%3A%2F%2Fexample.com%2Fa%3Ffbclid%3Dx")
+                .text,
             "https://example.com/a"
         );
         assert_eq!(
-            engine.clean_text("https://out.reddit.com/r?url=https%3A%2F%2Fexample.com%2Fb"),
+            engine
+                .clean("https://out.reddit.com/r?url=https%3A%2F%2Fexample.com%2Fb")
+                .text,
             "https://example.com/b"
         );
         // A search page is not a wrapper.
         assert_eq!(
-            engine.clean_text("https://www.google.com/search?q=rust"),
+            engine.clean("https://www.google.com/search?q=rust").text,
             "https://www.google.com/search?q=rust"
         );
         // A wrapper around something that is not a web address stays put.
         assert!(engine
-            .clean_text("https://out.reddit.com/t3?url=javascript%3Aalert(1)")
+            .clean("https://out.reddit.com/t3?url=javascript%3Aalert(1)")
+            .text
             .starts_with("https://out.reddit.com/"));
     }
 
@@ -2688,15 +2694,17 @@ mod tests {
     fn a_url_with_nothing_to_remove_is_returned_verbatim() {
         let (_dir, engine) = test_engine();
         let input = "https://example.com/a%20b?z=1&a=2";
-        assert_eq!(engine.clean_text(input), input);
-        let kept_order = engine.clean_text("https://example.com/p?z=1&utm_source=x&a=2");
+        assert_eq!(engine.clean(input).text, input);
+        let kept_order = engine
+            .clean("https://example.com/p?z=1&utm_source=x&a=2")
+            .text;
         assert_eq!(kept_order, "https://example.com/p?z=1&a=2");
     }
 
     #[test]
     fn parameter_names_match_regardless_of_case() {
         let (_dir, engine) = test_engine();
-        let result = engine.process("https://example.com/p?UTM_Source=news&Fbclid=abc&Keep=1");
+        let result = engine.clean("https://example.com/p?UTM_Source=news&Fbclid=abc&Keep=1");
         assert!(result.text.contains("Keep=1"));
         assert!(!result.text.to_lowercase().contains("utm_source"));
         assert!(!result.text.to_lowercase().contains("fbclid"));
@@ -2714,12 +2722,12 @@ mod tests {
             .expect("rules saved");
 
         let result =
-            engine.process("https://example.com/p?utm_source=news&utm_id=42&fbclid=abc&keep=1");
+            engine.clean("https://example.com/p?utm_source=news&utm_id=42&fbclid=abc&keep=1");
         assert_eq!(result.text, "https://example.com/p?keep=1");
 
         // A prefix must not swallow an unrelated parameter. The cleaner keeps
         // its own parameter order, so only membership is asserted here.
-        let untouched = engine.process("https://example.com/p?utmfree=1&keep=1");
+        let untouched = engine.clean("https://example.com/p?utmfree=1&keep=1");
         assert!(untouched.text.contains("utmfree=1"));
         assert!(untouched.text.contains("keep=1"));
     }
@@ -2729,7 +2737,7 @@ mod tests {
     #[test]
     fn empty_input_is_returned_untouched() {
         let (_dir, engine) = test_engine();
-        let result = engine.process("   ");
+        let result = engine.clean("   ");
         assert_eq!(result.text, "   ");
         assert_eq!(result.kind, CleanKind::Empty);
         assert!(!result.changed("   "));
@@ -2738,7 +2746,7 @@ mod tests {
     #[test]
     fn plain_text_is_returned_untouched() {
         let (_dir, engine) = test_engine();
-        let result = engine.process("just some words");
+        let result = engine.clean("just some words");
         assert_eq!(result.text, "just some words");
         assert_eq!(result.kind, CleanKind::Unchanged);
     }
@@ -2747,7 +2755,9 @@ mod tests {
     fn strips_tracking_parameters() {
         let (_dir, engine) = test_engine();
         assert_eq!(
-            engine.clean_text("https://example.com/article?utm_source=news&utm_medium=email&id=7"),
+            engine
+                .clean("https://example.com/article?utm_source=news&utm_medium=email&id=7")
+                .text,
             "https://example.com/article?id=7"
         );
     }
@@ -2757,7 +2767,9 @@ mod tests {
         let (_dir, engine) = test_engine();
         // The input has a "/" path, so the slash survives, exactly like Go.
         assert_eq!(
-            engine.clean_text("https://example.com/?fbclid=abc&gclid=def"),
+            engine
+                .clean("https://example.com/?fbclid=abc&gclid=def")
+                .text,
             "https://example.com/"
         );
     }
@@ -2766,7 +2778,9 @@ mod tests {
     fn keeps_fragments() {
         let (_dir, engine) = test_engine();
         assert_eq!(
-            engine.clean_text("https://example.com/page?si=123#section-2"),
+            engine
+                .clean("https://example.com/page?si=123#section-2")
+                .text,
             "https://example.com/page#section-2"
         );
     }
@@ -2775,7 +2789,9 @@ mod tests {
     fn keeps_query_parameters_in_their_original_order() {
         let (_dir, engine) = test_engine();
         assert_eq!(
-            engine.clean_text("https://example.com/?z=1&utm_source=x&a=2"),
+            engine
+                .clean("https://example.com/?z=1&utm_source=x&a=2")
+                .text,
             "https://example.com/?z=1&a=2"
         );
     }
@@ -2784,7 +2800,7 @@ mod tests {
     fn keeps_duplicate_keys_in_order() {
         let (_dir, engine) = test_engine();
         assert_eq!(
-            engine.clean_text("https://example.com/?tag=b&tag=a"),
+            engine.clean("https://example.com/?tag=b&tag=a").text,
             "https://example.com/?tag=b&tag=a"
         );
     }
@@ -2801,22 +2817,22 @@ mod tests {
             .expect("saved");
         // A port in the entry is not part of the host name.
         let port_entry = "http://localhost:3000/admin?utm_source=x";
-        assert_eq!(engine.clean_text(port_entry), port_entry);
+        assert_eq!(engine.clean(port_entry).text, port_entry);
         // A bracketed IPv6 host matches, with or without a port.
         let v6 = "http://[::1]/admin?utm_source=x";
-        assert_eq!(engine.clean_text(v6), v6);
+        assert_eq!(engine.clean(v6).text, v6);
         let v6_port = "http://[::1]:8080/admin?utm_source=x";
-        assert_eq!(engine.clean_text(v6_port), v6_port);
+        assert_eq!(engine.clean(v6_port).text, v6_port);
         // A plain domain entry still matches itself and its subdomains.
         let plain = "https://corp.internal/x?utm_source=y";
-        assert_eq!(engine.clean_text(plain), plain);
+        assert_eq!(engine.clean(plain).text, plain);
     }
 
     #[test]
     fn ignore_list_returns_the_original_input() {
         let (_dir, engine) = test_engine();
         let input = "http://localhost:8080/path?utm_source=x";
-        let result = engine.process(input);
+        let result = engine.clean(input);
         assert_eq!(result.text, input);
         assert!(!result.changed(input));
     }
@@ -2828,16 +2844,16 @@ mod tests {
             .mutate_config(|config| config.ignore_list.push("corp.internal".to_string()))
             .expect("saved");
         let input = "https://corp.internal/wiki?utm_campaign=q4";
-        assert_eq!(engine.clean_text(input), input);
+        assert_eq!(engine.clean(input).text, input);
         // A name that merely contains the entry is a different site.
         let lookalike = "https://notcorp.internal/wiki?utm_campaign=q4";
         assert_eq!(
-            engine.clean_text(lookalike),
+            engine.clean(lookalike).text,
             "https://notcorp.internal/wiki"
         );
         // A real subdomain of an ignored domain is still ignored.
         let subdomain = "https://wiki.corp.internal/x?utm_campaign=q4";
-        assert_eq!(engine.clean_text(subdomain), subdomain);
+        assert_eq!(engine.clean(subdomain).text, subdomain);
     }
 
     #[test]
@@ -2847,7 +2863,7 @@ mod tests {
             .mutate_config(|config| config.ignore_list = vec![String::new()])
             .expect("saved");
         assert_eq!(
-            engine.clean_text("https://example.com/?utm_source=x"),
+            engine.clean("https://example.com/?utm_source=x").text,
             "https://example.com/"
         );
     }
@@ -2856,7 +2872,7 @@ mod tests {
     fn bare_host_keeps_go_style_output() {
         let (_dir, engine) = test_engine();
         assert_eq!(
-            engine.clean_text("https://example.com?utm_source=x"),
+            engine.clean("https://example.com?utm_source=x").text,
             "https://example.com"
         );
     }
@@ -2865,7 +2881,9 @@ mod tests {
     fn youtube_shorts_become_watch_links() {
         let (_dir, engine) = test_engine();
         assert_eq!(
-            engine.clean_text("https://www.youtube.com/shorts/dQw4w9WgXcQ?si=track"),
+            engine
+                .clean("https://www.youtube.com/shorts/dQw4w9WgXcQ?si=track")
+                .text,
             "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
         );
     }
@@ -2877,7 +2895,9 @@ mod tests {
             .mutate_config(|config| config.youtube_shorts = false)
             .expect("saved");
         assert_eq!(
-            engine.clean_text("https://www.youtube.com/shorts/dQw4w9WgXcQ?si=track"),
+            engine
+                .clean("https://www.youtube.com/shorts/dQw4w9WgXcQ?si=track")
+                .text,
             "https://www.youtube.com/shorts/dQw4w9WgXcQ"
         );
     }
@@ -2886,7 +2906,9 @@ mod tests {
     fn dropbox_links_get_direct_download_flag() {
         let (_dir, engine) = test_engine();
         assert_eq!(
-            engine.clean_text("https://www.dropbox.com/s/abc/report.pdf?dl=0"),
+            engine
+                .clean("https://www.dropbox.com/s/abc/report.pdf?dl=0")
+                .text,
             "https://www.dropbox.com/s/abc/report.pdf?dl=1"
         );
     }
@@ -2895,7 +2917,9 @@ mod tests {
     fn google_drive_view_links_become_direct_downloads() {
         let (_dir, engine) = test_engine();
         assert_eq!(
-            engine.clean_text("https://drive.google.com/file/d/FILEID/view?usp=sharing"),
+            engine
+                .clean("https://drive.google.com/file/d/FILEID/view?usp=sharing")
+                .text,
             "https://drive.google.com/uc?usp=sharing&export=download&id=FILEID"
         );
     }
@@ -2907,7 +2931,9 @@ mod tests {
             .mutate_config(|config| config.cloud_boost = false)
             .expect("saved");
         assert_eq!(
-            engine.clean_text("https://www.dropbox.com/s/abc/report.pdf"),
+            engine
+                .clean("https://www.dropbox.com/s/abc/report.pdf")
+                .text,
             "https://www.dropbox.com/s/abc/report.pdf"
         );
     }
@@ -2915,7 +2941,7 @@ mod tests {
     #[test]
     fn cleaning_updates_history_and_the_counter() {
         let (_dir, engine) = test_engine();
-        engine.clean_text("https://example.com/one?utm_source=x");
+        engine.clean("https://example.com/one?utm_source=x");
         let config = engine.config();
         assert_eq!(config.total_cleaned, 1);
         assert_eq!(config.history, vec!["https://example.com/one".to_string()]);
@@ -2924,7 +2950,7 @@ mod tests {
     #[test]
     fn unchanged_input_does_not_touch_the_history() {
         let (_dir, engine) = test_engine();
-        engine.clean_text("https://example.com/clean");
+        engine.clean("https://example.com/clean");
         let config = engine.config();
         assert_eq!(config.total_cleaned, 0);
         assert!(config.history.is_empty());
@@ -2943,7 +2969,7 @@ mod tests {
         .iter()
         .map(|line| line.to_string())
         .collect();
-        engine.process_batch(&lines);
+        engine.clean_batch(&lines);
 
         // The batch and a single run agree: two links were cleaned, the smart
         // command and the Windows path were not recorded as links.
@@ -2957,8 +2983,8 @@ mod tests {
             ]
         );
 
-        engine.process("!upper hello");
-        engine.process(r"C:\Users\ahmed\file.txt");
+        engine.clean("!upper hello");
+        engine.clean(r"C:\Users\ahmed\file.txt");
         assert_eq!(engine.config().total_cleaned, 2);
     }
 
@@ -2990,9 +3016,9 @@ mod tests {
     fn history_is_deduplicated_and_capped() {
         let (_dir, engine) = test_engine();
         for index in 0..7 {
-            engine.clean_text(&format!("https://example.com/p{index}?utm_source=x"));
+            engine.clean(&format!("https://example.com/p{index}?utm_source=x"));
         }
-        engine.clean_text("https://example.com/p3?utm_source=x");
+        engine.clean("https://example.com/p3?utm_source=x");
 
         let history = engine.config().history;
         assert_eq!(history.len(), HISTORY_LIMIT);
@@ -3021,7 +3047,7 @@ mod tests {
     #[test]
     fn windows_paths_are_normalised() {
         let (_dir, engine) = test_engine();
-        let result = engine.process(r#"C:\Users\ahmed\file.txt"#);
+        let result = engine.clean(r#"C:\Users\ahmed\file.txt"#);
         assert_eq!(result.text, "C:/Users/ahmed/file.txt");
         assert_eq!(result.kind, CleanKind::WindowsPath);
     }
@@ -3032,7 +3058,7 @@ mod tests {
         engine
             .mutate_config(|config| config.wsl_mode = true)
             .expect("saved");
-        assert_eq!(engine.clean_text(r"C:\Projects\app"), "/mnt/c/Projects/app");
+        assert_eq!(engine.clean(r"C:\Projects\app").text, "/mnt/c/Projects/app");
     }
 
     #[test]
@@ -3065,11 +3091,11 @@ mod tests {
     fn whatsapp_command_builds_a_link() {
         let (_dir, engine) = test_engine();
         assert_eq!(
-            engine.clean_text("!wa +20 109 824 5058"),
+            engine.clean("!wa +20 109 824 5058").text,
             "https://wa.me/201098245058"
         );
         assert_eq!(
-            engine.clean_text("!whatsapp 201098245058"),
+            engine.clean("!whatsapp 201098245058").text,
             "https://wa.me/201098245058"
         );
     }
@@ -3077,7 +3103,7 @@ mod tests {
     #[test]
     fn whatsapp_command_rejects_bad_numbers() {
         let (_dir, engine) = test_engine();
-        assert_eq!(engine.clean_text("!wa 123"), "!wa 123");
+        assert_eq!(engine.clean("!wa 123").text, "!wa 123");
         assert!(whatsapp_link("123").is_err());
         assert!(whatsapp_link("1234567890123456789").is_err());
         assert_eq!(
@@ -3090,16 +3116,16 @@ mod tests {
     fn telegram_command_builds_a_link() {
         let (_dir, engine) = test_engine();
         assert_eq!(
-            engine.clean_text("!tg ahmed_the_best"),
+            engine.clean("!tg ahmed_the_best").text,
             "https://t.me/ahmed_the_best"
         );
-        assert_eq!(engine.clean_text("!telegram @ahmed"), "https://t.me/ahmed");
+        assert_eq!(engine.clean("!telegram @ahmed").text, "https://t.me/ahmed");
     }
 
     #[test]
     fn telegram_command_rejects_bad_usernames() {
         let (_dir, engine) = test_engine();
-        assert_eq!(engine.clean_text("!tg abc"), "!tg abc");
+        assert_eq!(engine.clean("!tg abc").text, "!tg abc");
         assert!(telegram_link("abc").is_err());
         assert!(telegram_link("bad name").is_err());
         assert!(telegram_link("bad-name").is_err());
@@ -3109,20 +3135,20 @@ mod tests {
     #[test]
     fn base64_commands_round_trip() {
         let (_dir, engine) = test_engine();
-        assert_eq!(engine.clean_text("!b64e hello world"), "aGVsbG8gd29ybGQ=");
-        assert_eq!(engine.clean_text("!b64d aGVsbG8gd29ybGQ="), "hello world");
-        assert_eq!(engine.clean_text("!base64encode hi"), encode_base64("hi"));
-        assert_eq!(engine.clean_text("!b64d not-base64!"), "!b64d not-base64!");
+        assert_eq!(engine.clean("!b64e hello world").text, "aGVsbG8gd29ybGQ=");
+        assert_eq!(engine.clean("!b64d aGVsbG8gd29ybGQ=").text, "hello world");
+        assert_eq!(engine.clean("!base64encode hi").text, encode_base64("hi"));
+        assert_eq!(engine.clean("!b64d not-base64!").text, "!b64d not-base64!");
     }
 
     #[test]
     fn uuid_command_returns_a_v4_uuid() {
         let (_dir, engine) = test_engine();
-        let uuid = engine.clean_text("!uuid");
+        let uuid = engine.clean("!uuid").text;
         assert_eq!(uuid.len(), 36);
         assert_eq!(uuid.as_bytes()[14], b'4');
         assert_eq!(uuid.as_bytes()[8], b'-');
-        assert_eq!(engine.process("!uuid").kind, CleanKind::SmartCommand);
+        assert_eq!(engine.clean("!uuid").kind, CleanKind::SmartCommand);
     }
 
     #[test]
@@ -3131,13 +3157,13 @@ mod tests {
         engine
             .mutate_config(|config| config.enable_clipboard_commands = false)
             .expect("saved");
-        assert_eq!(engine.clean_text("!uuid"), "!uuid");
+        assert_eq!(engine.clean("!uuid").text, "!uuid");
     }
 
     #[test]
     fn unknown_commands_fall_through() {
         let (_dir, engine) = test_engine();
-        assert_eq!(engine.clean_text("!nope value"), "!nope value");
+        assert_eq!(engine.clean("!nope value").text, "!nope value");
         assert!(engine.handle_command("!nope").is_none());
         assert!(engine.handle_command("plain").is_none());
         assert!(engine.handle_command("").is_none());
@@ -3146,8 +3172,8 @@ mod tests {
     #[test]
     fn commands_without_arguments_are_ignored() {
         let (_dir, engine) = test_engine();
-        assert_eq!(engine.clean_text("!wa"), "!wa");
-        assert_eq!(engine.clean_text("!b64e"), "!b64e");
+        assert_eq!(engine.clean("!wa").text, "!wa");
+        assert_eq!(engine.clean("!b64e").text, "!b64e");
     }
 
     // ------------------------------------------------------- developer tools
@@ -3343,16 +3369,22 @@ mod tests {
         let (_dir, engine) = test_engine();
         // One tracking parameter goes; the survivor is not re-encoded.
         assert_eq!(
-            engine.clean_text("https://example.com/a?q=a%20b&utm_source=x"),
+            engine
+                .clean("https://example.com/a?q=a%20b&utm_source=x")
+                .text,
             "https://example.com/a?q=a%20b"
         );
         assert_eq!(
-            engine.clean_text("https://example.com/a?x=%7E&utm_source=1"),
+            engine
+                .clean("https://example.com/a?x=%7E&utm_source=1")
+                .text,
             "https://example.com/a?x=%7E"
         );
         // A pair the app rewrites is escaped normally.
         assert_eq!(
-            engine.clean_text("https://youtube.com/shorts/dQw4w9WgXcQ?si=track"),
+            engine
+                .clean("https://youtube.com/shorts/dQw4w9WgXcQ?si=track")
+                .text,
             "https://youtube.com/watch?v=dQw4w9WgXcQ"
         );
     }
