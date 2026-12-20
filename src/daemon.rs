@@ -618,11 +618,10 @@ pub(crate) fn run_daemon(options: &Options) -> Result<u8, String> {
     // any machine that is not left running for a week.
     let ticker_engine = Arc::clone(&engine);
     thread::spawn(move || loop {
-        let wait = purelink::rules_refresh_in(
+        if !purelink::rules_refresh_due(
             purelink::unix_now(),
             ticker_engine.config().rules_updated_at,
-        );
-        if wait > 0 {
+        ) {
             // A minute at a time, not the whole wait. The stamp can become due while
             // this sleeps - `purelink config reset` sets it to zero, which is what the
             // README documents - and the refresh then waited out the rest of the week.
@@ -630,7 +629,7 @@ pub(crate) fn run_daemon(options: &Options) -> Result<u8, String> {
             // is suspended, so a laptop asleep for a week came back with the refresh
             // still days away. One config read a minute is nothing next to the loop's
             // forty passes a second.
-            thread::sleep(Duration::from_secs(wait.min(60)));
+            thread::sleep(Duration::from_secs(60));
             continue;
         }
         if let Err(err) = ticker_engine.update_rules(Duration::from_secs(10)) {
@@ -647,11 +646,10 @@ pub(crate) fn run_daemon(options: &Options) -> Result<u8, String> {
         // zero, which means "never refreshed". Recomputing then answered "now"
         // again and fetched at once, over and over, limited only by the HTTP
         // timeout: the host and the disk hammered for as long as the daemon ran.
-        let after = purelink::rules_refresh_in(
+        if purelink::rules_refresh_due(
             purelink::unix_now(),
             ticker_engine.config().rules_updated_at,
-        );
-        if after == 0 {
+        ) {
             thread::sleep(Duration::from_secs(60 * 60));
         }
     });
