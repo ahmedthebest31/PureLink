@@ -2509,7 +2509,7 @@ mod tests {
         let (_dir, engine) = test_engine();
         assert!(engine.config().enable_clipboard_commands);
 
-        // On: the clipboard watcher and `purelink clean` both call process().
+        // On: the clipboard watcher and `purelink clean` both call clean().
         assert_eq!(
             engine.clean("!wa +20 109 824 5058").kind,
             CleanKind::SmartCommand
