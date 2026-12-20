@@ -120,6 +120,54 @@ fn cleanup_old_binaries() {
     let _ = std::fs::remove_file(PathBuf::from(backup));
 }
 
+/// What the watcher should do about a lost clipboard connection.
+#[derive(Debug, PartialEq, Eq)]
+enum Restart {
+    /// Nothing: no loss, or one this process cannot answer for.
+    No,
+    /// Start a replacement.
+    Spawn,
+    /// This process is an unproven replacement: report the loss instead of
+    /// starting another.
+    GiveUp,
+}
+
+/// Decide that, as a pure function of what the loop knows.
+///
+/// A loss only counts when this process has read the clipboard successfully at
+/// least once (otherwise it is a replacement whose display is not back), the
+/// display is reachable, and no restart has been tried for this loss.
+fn restart_decision(
+    lost: bool,
+    worked: bool,
+    tried: bool,
+    display_ready: bool,
+    on_trial: bool,
+) -> Restart {
+    if !(lost && worked && !tried && display_ready) {
+        return Restart::No;
+    }
+    if on_trial {
+        Restart::GiveUp
+    } else {
+        Restart::Spawn
+    }
+}
+
+/// Whether an answer about the clipboard is older than a write to it.
+fn answer_is_stale(writes_now: u64, writes_at_request: u64) -> bool {
+    writes_now != writes_at_request
+}
+
+/// How many times a process tries to build its tray.
+fn tray_attempts(replacement: bool) -> u32 {
+    if replacement {
+        5
+    } else {
+        1
+    }
+}
+
 /// One piece of work for the clipboard thread.
 enum ClipboardJob {
     /// Read the clipboard.
@@ -256,7 +304,7 @@ pub(crate) fn run_daemon(options: &Options) -> Result<u8, String> {
     // launch does not: if the display is not there, that is the answer.
     let replacement = std::env::var_os(RESTART_ENV).is_some()
         || std::env::var_os(CLIPBOARD_RESTART_ENV).is_some();
-    let tray = build_tray(&engine, if replacement { 5 } else { 1 })?;
+    let tray = build_tray(&engine, tray_attempts(replacement))?;
     // Tell the process that started us that the lock and the tray are both ours.
     // Until it hears that, it keeps its own lock and its own tray, and a
     // replacement that dies on the way up leaves something running.
@@ -429,7 +477,7 @@ pub(crate) fn run_daemon(options: &Options) -> Result<u8, String> {
                         // already put its own result on the clipboard, and the
                         // loop recorded it as the text it last saw. Cleaning the
                         // pre-click text now would overwrite that result.
-                        let stale = clipboard_writes() != job_writes;
+                        let stale = answer_is_stale(clipboard_writes(), job_writes);
                         if first_read {
                             last_text = text;
                             first_read = false;
@@ -452,7 +500,7 @@ pub(crate) fn run_daemon(options: &Options) -> Result<u8, String> {
                     }
                 }
                 ClipboardDone::Cleaned { original, result } => {
-                    if clipboard_writes() != job_writes {
+                    if answer_is_stale(clipboard_writes(), job_writes) {
                         // A tool wrote while the clean was running: its result is
                         // the clipboard now.
                     } else if result.text != original {
@@ -506,10 +554,26 @@ pub(crate) fn run_daemon(options: &Options) -> Result<u8, String> {
         // A display restart takes the clipboard connection with it, and arboard
         // cannot rebuild it inside this process. A new process can, and it
         // rebuilds the tray as well - the same restart broke that too.
-        if clipboard_lost && clipboard_worked && !restart_tried && display_ready() {
-            restart_tried = true;
-            if restart_for_clipboard(&engine, &mut lock, paused) {
-                return Ok(0);
+        match restart_decision(
+            clipboard_lost,
+            clipboard_worked,
+            restart_tried,
+            display_ready(),
+            REPLACEMENT_ON_TRIAL.load(Ordering::Relaxed),
+        ) {
+            Restart::No => {}
+            Restart::GiveUp => {
+                restart_tried = true;
+                message_error(
+                    "Clipboard",
+                    "PureLink lost its connection to the clipboard and could not get it back. Restart PureLink to reconnect.",
+                );
+            }
+            Restart::Spawn => {
+                restart_tried = true;
+                if restart_for_clipboard(&engine, &mut lock, paused) {
+                    return Ok(0);
+                }
             }
         }
 
@@ -553,13 +617,6 @@ fn build_tray(engine: &Engine, attempts: u32) -> Result<Tray, String> {
 /// running, so a display that keeps dropping the connection cannot turn into a
 /// restart loop.
 fn restart_for_clipboard(engine: &Engine, lock: &mut Option<InstanceLock>, paused: bool) -> bool {
-    if REPLACEMENT_ON_TRIAL.load(Ordering::Relaxed) {
-        message_error(
-            "Clipboard",
-            "PureLink lost its connection to the clipboard and could not get it back. Restart PureLink to reconnect.",
-        );
-        return false;
-    }
     let Ok(exe) = std::env::current_exe() else {
         return false;
     };
@@ -976,6 +1033,51 @@ fn is_wsl_path(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_restart_decision_needs_a_loss_a_working_read_and_a_display() {
+        // The case the watcher exists for: it read the clipboard, then the
+        // display went away, and the display is back.
+        assert_eq!(
+            restart_decision(true, true, false, true, false),
+            Restart::Spawn
+        );
+        // Nothing lost.
+        assert_eq!(
+            restart_decision(false, true, false, true, false),
+            Restart::No
+        );
+        // Never read: a replacement whose display is not back yet.
+        assert_eq!(
+            restart_decision(true, false, false, true, false),
+            Restart::No
+        );
+        // Already tried for this loss.
+        assert_eq!(restart_decision(true, true, true, true, false), Restart::No);
+        // The display is still down: a replacement would fail its own start.
+        assert_eq!(
+            restart_decision(true, true, false, false, false),
+            Restart::No
+        );
+        // An unproven replacement: report instead of chaining another start.
+        assert_eq!(
+            restart_decision(true, true, false, true, true),
+            Restart::GiveUp
+        );
+    }
+
+    #[test]
+    fn an_answer_is_stale_when_something_wrote_meanwhile() {
+        assert!(!answer_is_stale(7, 7));
+        assert!(answer_is_stale(8, 7));
+        assert!(answer_is_stale(7, 8));
+    }
+
+    #[test]
+    fn only_a_replacement_retries_its_tray() {
+        assert_eq!(tray_attempts(false), 1);
+        assert_eq!(tray_attempts(true), 5);
+    }
 
     #[test]
     fn a_bare_mnt_drive_is_a_wsl_path() {
