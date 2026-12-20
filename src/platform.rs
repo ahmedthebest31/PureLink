@@ -382,15 +382,27 @@ pub(crate) fn beep() {
         // all, so the sound has to come from a player: canberra speaks the
         // freedesktop sound theme, paplay plays a file. The bell is what is left
         // when neither exists.
-        let played = spawn_detached(quiet_command("canberra-gtk-play").args(["--id=message"]))
-            || spawn_detached(
-                quiet_command("paplay").arg("/usr/share/sounds/freedesktop/stereo/bell.oga"),
-            );
-        if !played {
-            use std::io::Write;
-            let _ = io::stderr().write_all(&[0x07]);
-            let _ = io::stderr().flush();
-        }
+        // Both players are run on a thread of their own and waited for: canberra
+        // being installed is not the same as it playing anything, and a machine
+        // with canberra but no sound theme got silence instead of the fallback.
+        // The wait is why this is not the caller's thread.
+        thread::spawn(|| {
+            let play = |command: &mut ProcessCommand| {
+                command
+                    .status()
+                    .map(|status| status.success())
+                    .unwrap_or(false)
+            };
+            let played = play(quiet_command("canberra-gtk-play").args(["--id=message"]))
+                || play(
+                    quiet_command("paplay").arg("/usr/share/sounds/freedesktop/stereo/bell.oga"),
+                );
+            if !played {
+                use std::io::Write;
+                let _ = io::stderr().write_all(&[0x07]);
+                let _ = io::stderr().flush();
+            }
+        });
     }
 }
 
