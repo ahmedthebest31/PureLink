@@ -1032,7 +1032,7 @@ impl Autostart {
                     "/t",
                     "REG_SZ",
                     "/d",
-                    &self.exec.display().to_string(),
+                    &format!("\"{}\"", self.exec.display()),
                     "/f",
                 ])
                 .status()
@@ -1080,8 +1080,11 @@ impl Autostart {
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent).map_err(|err| err.to_string())?;
             }
+            // The value is quoted: a path with a space in it ("Program Files")
+            // was written bare, and neither the Run key nor the desktop entry
+            // would have started anything.
             let entry = format!(
-                "[Desktop Entry]\nType=Application\nName={}\nExec={}\nHidden=false\nNoDisplay=false\nX-GNOME-Autostart-enabled=true\n",
+                "[Desktop Entry]\nType=Application\nName={}\nExec=\"{}\"\nHidden=false\nNoDisplay=false\nX-GNOME-Autostart-enabled=true\n",
                 self.name,
                 self.exec.display()
             );
