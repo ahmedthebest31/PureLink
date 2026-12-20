@@ -73,7 +73,7 @@ The Go implementation is not lost: it is preserved on the `legacy-go` branch and
 
 ## Architecture
 
-One library, one binary, four files:
+One library, one binary, eight files:
 
 | Path | Responsibility |
 | --- | --- |
@@ -110,7 +110,7 @@ State lives in one `Engine` behind an `RwLock`: the tray, the clipboard watcher 
 | `rules.json` | Tracking-parameter blocklist |
 | `purelink.lock` | Single-instance lock |
 
-The release profile is tuned for size: `opt-level = "z"`, `lto = true`, `codegen-units = 1`, `strip = true`, `panic = "abort"`. The Linux binary is about 4.8 MB.
+The release profile is tuned for size: `opt-level = "z"`, `lto = true`, `codegen-units = 1`, `strip = true`, `panic = "abort"`. The Linux binary is about 3.8 MB.
 
 ---
 
