@@ -15,7 +15,7 @@ fn main() {
     resource.set("ProductName", "PureLink");
     // LegalCopyright is the copyright notice, not the licence: the field used
     // to carry "GPL-3.0", which is not a copyright and left the notice empty.
-    resource.set("LegalCopyright", "Copyright (C) 2026 Ahmed Samy El-khouly");
+    resource.set("LegalCopyright", "Copyright (C) 2025 Ahmed Samy El-khouly");
     resource.set(
         "Comments",
         "Privacy guard and clipboard cleaner for developers. GPL-3.0-only.",
