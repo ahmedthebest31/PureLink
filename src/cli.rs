@@ -391,6 +391,9 @@ fn print_result(options: &Options, value: &str, kind: CleanKind) -> Result<u8, S
     } else {
         emit(value)?;
     }
+    if options.copy && value.is_empty() {
+        return Err("there was nothing to copy".to_string());
+    }
     if options.copy && !write_clipboard_for(value, COPY_HOLD) {
         return Err("cannot write to the clipboard".to_string());
     }
@@ -403,6 +406,12 @@ fn run_once(engine: &Engine, options: &Options, command: &Command) -> Result<u8,
             let inputs = clean_inputs(options, words)?;
             if inputs.len() > 1 && options.copy {
                 return Err("cannot copy several results to the clipboard".to_string());
+            }
+            // `--copy` with nothing to copy is a failure, and the tray says so
+            // too: an empty pipe used to exit 0 having printed and copied
+            // nothing.
+            if inputs.is_empty() && options.copy {
+                return Err("there was nothing to copy".to_string());
             }
             for (result, notes) in engine.clean_batch(&inputs) {
                 if options.explain {
