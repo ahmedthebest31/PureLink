@@ -424,8 +424,9 @@ struct Target {
     /// Set when the address itself already differs from the input, so the
     /// result counts as changed even when nothing is removed from it.
     rewritten: bool,
-    /// The address as text, kept for the one check that looks at the spelling
-    /// of the URL rather than its parsed form.
+    /// The text the final address was written as, kept for the one check that
+    /// looks at the spelling of the URL rather than its parsed form: whether it
+    /// had a path at all.
     address: String,
 }
 
@@ -760,7 +761,7 @@ impl Engine {
 
         // A wrapper is replaced by what it points at, then cleaned like any
         // other link. One level only.
-        let mut unwrapped = false;
+        let mut rewritten = address != input;
         if let Some(inner) = unwrap_redirect(&url) {
             if let Ok(inner_url) = Url::parse(&inner) {
                 notes.push(format!(
@@ -769,7 +770,11 @@ impl Engine {
                     inner
                 ));
                 url = inner_url;
-                unwrapped = true;
+                rewritten = true;
+                // The link that will be rendered is the wrapper's target, so
+                // that is the text the empty-path question is asked about: the
+                // wrapper's own `/url` is not the address the user gets.
+                address = inner;
             }
         }
 
@@ -788,7 +793,7 @@ impl Engine {
             host,
             // Whatever the two steps above did to the address itself. Nothing
             // has to be removed for the result to differ from the input.
-            rewritten: address != input || unwrapped,
+            rewritten,
             address,
             url,
         })
@@ -1501,6 +1506,10 @@ fn apply_short_link_hop(
 ///
 /// Only one level is unwrapped, and only when the wrapped value is itself an
 /// http(s) URL, so a wrapper around something else is left exactly as it came.
+///
+/// The target comes back as it was written inside the wrapper, not as a parsed
+/// and re-serialised URL: parsing adds the `/` that an empty path does not have,
+/// and that spelling is what decides whether the cleaned link keeps a slash.
 fn unwrap_redirect(url: &Url) -> Option<String> {
     let host = host_with_port(url);
     let path = url.path();
@@ -1514,7 +1523,7 @@ fn unwrap_redirect(url: &Url) -> Option<String> {
             .map(|(_, value)| value.into_owned())?;
         let inner = Url::parse(&value).ok()?;
         if matches!(inner.scheme(), "http" | "https") {
-            return Some(inner.to_string());
+            return Some(value);
         }
     }
     None
@@ -3002,6 +3011,32 @@ mod tests {
     }
 
     #[test]
+    fn a_wrapped_link_renders_like_the_direct_one() {
+        let (_dir, engine) = test_engine();
+        // Both forms lose the trailing slash the url crate adds for an empty
+        // path; the wrapper used to keep it, because the emptiness was decided
+        // from the wrapper's own text.
+        assert_eq!(
+            engine.clean("https://example.com?utm_source=x").text,
+            "https://example.com"
+        );
+        assert_eq!(
+            engine
+                .clean("https://www.google.com/url?q=https%3A%2F%2Fexample.com%3Futm_source%3Dx")
+                .text,
+            "https://example.com"
+        );
+        assert_eq!(
+            engine
+                .clean(
+                    "https://www.google.com/url?q=https%3A%2F%2Fexample.com%2Fa%3Futm_source%3Dx"
+                )
+                .text,
+            "https://example.com/a"
+        );
+    }
+
+    #[test]
     fn cloud_boost_leaves_a_non_share_dropbox_link_alone() {
         let (_dir, engine) = test_engine();
         assert_eq!(
@@ -3074,7 +3109,9 @@ mod tests {
             unwrap_redirect(
                 &Url::parse("https://www.google.com:443/url?q=https://example.com").unwrap()
             ),
-            Some("https://example.com/".to_string())
+            // The target as it was written, not as a parsed URL: an empty path
+            // stays empty so the cleaned link does not grow a slash.
+            Some("https://example.com".to_string())
         );
         assert_eq!(
             unwrap_redirect(
