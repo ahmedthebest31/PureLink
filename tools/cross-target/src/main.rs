@@ -9,8 +9,11 @@
 //!
 //! So: the real sources, unmodified, with the engine replaced by the few items
 //! they take from it, and a `main` that calls every entry point `cli.rs` and
-//! `daemon.rs` call. `#![deny(dead_code)]`, and no `allow` anywhere - the
-//! attribute is what hid the last two.
+//! `daemon.rs` call, which is what compiles those files for the other two targets.
+//! `#![deny(dead_code)]` and no `allow` anywhere reports what this binary itself
+//! does not use - not what the daemon has stopped using, since `main` calls every
+//! entry point and a function the daemon drops stays used here. The README says
+//! exactly what that is and is not worth.
 #![deny(dead_code)]
 
 // The engine crate, reduced to what these two files use from it. `extern crate

@@ -8,9 +8,20 @@ invisible to every check that runs here, and an unused one is what the Windows C
 job reports as an error.
 
 This binary compiles the real sources, unmodified, with the engine replaced by the
-three items they take from it, and calls the same entry points `cli.rs` and
-`daemon.rs` call. `#![deny(dead_code)]` and no `allow` anywhere: a function the
-target never uses is reported here the way CI reports it.
+three items they take from it, and a `main` that calls every entry point `cli.rs`
+and `daemon.rs` call.
+
+What it proves: `src/platform.rs` and `src/autostart.rs` compile for the Windows and
+macOS targets, and nothing in them is unused as far as this binary can tell
+(`#![deny(dead_code)]`, no `allow` anywhere).
+
+What it does not prove: that `daemon.rs` or `cli.rs` still use those functions.
+`main` here calls every entry point on purpose, so a function the daemon stops
+calling is still "used" in this tool - remove the daemon's only call to
+`platform::read_clipboard_state` and the real crate fails `cargo clippy
+--all-targets` on Windows while this stays clean. The dead-code check for the
+crate's own call sites belongs to the Windows CI job; the value of this tool is that
+these two files are compiled for the other two targets at all.
 
 ```sh
 cd tools/cross-target
