@@ -278,6 +278,14 @@ enum ClipboardJob {
     Read,
     /// Clean this text, which the watcher has just decided is new.
     Clean(String),
+    /// Write a result whose write was refused a moment ago.
+    ///
+    /// The clean has already run, and with Unshorten on it was a HEAD and a GET:
+    /// cleaning again for every retry repeated those round trips for the same link.
+    Write {
+        original: String,
+        result: CleanResult,
+    },
 }
 
 /// What that thread sends back.
@@ -375,6 +383,20 @@ impl Workers {
         Self::spawn_with(move |job| {
             Some(match job {
                 ClipboardJob::Read => ClipboardDone::Read(read_clipboard_state()),
+                ClipboardJob::Write { original, result } => {
+                    // Only the write is retried: the clipboard still has to hold the
+                    // text the result came from, so a copy that landed in between is
+                    // not written over.
+                    let current = read_clipboard_state();
+                    let wrote = may_write_cleaned(&result.text, &original, &current)
+                        && write_clipboard(&result.text);
+                    let outcome = decide_clean_outcome(&result.text, &original, &current, wrote);
+                    ClipboardDone::Cleaned {
+                        original,
+                        result,
+                        outcome,
+                    }
+                }
                 ClipboardJob::Clean(text) => {
                     // Unrecorded: the counter and the history are written by the
                     // loop, and only for a result that reached the clipboard.
@@ -689,6 +711,9 @@ pub(crate) fn run_daemon(options: &Options) -> Result<u8, String> {
     let mut restart_failed = false;
     // How many starts in a row failed before a child existed.
     let mut spawn_failures = 0u32;
+    // The text whose write was refused, with its result, so the retry is a write
+    // rather than another clean.
+    let mut refused_write: Option<(String, CleanResult)> = None;
 
     if std::env::var_os(CLIPBOARD_RESTART_ENV).is_some() {
         REPLACEMENT_ON_TRIAL.store(true, Ordering::Relaxed);
@@ -826,8 +851,17 @@ pub(crate) fn run_daemon(options: &Options) -> Result<u8, String> {
                                 // One job in flight: the clean counts, or the loop
                                 // reads again while it runs and answers with the
                                 // text the clean is about to replace.
+                                let job = match &refused_write {
+                                    Some((original, result)) if original == &text => {
+                                        ClipboardJob::Write {
+                                            original: text.clone(),
+                                            result: result.clone(),
+                                        }
+                                    }
+                                    _ => ClipboardJob::Clean(text.clone()),
+                                };
                                 job_writes = clipboard_writes();
-                                if workers.send(ClipboardJob::Clean(text.clone())) {
+                                if workers.send(job) {
                                     busy = true;
                                 } else {
                                     last_text = text;
@@ -846,9 +880,13 @@ pub(crate) fn run_daemon(options: &Options) -> Result<u8, String> {
                     // A copy landed while the clean ran. It is the user's newest
                     // link and it is untouched on the clipboard; `last_text` stays
                     // where it was, so the next poll reads it as new and cleans it.
-                    CleanOutcome::Replaced => refused_writes = 0,
+                    CleanOutcome::Replaced => {
+                        refused_writes = 0;
+                        refused_write = None;
+                    }
                     CleanOutcome::Unchanged => {
                         last_text = original;
+                        refused_write = None;
                         // Every outcome but a refusal ends the streak: seven
                         // refusals and then one copy that was replaced left the
                         // counter at seven, so the next single refusal hit the
@@ -859,6 +897,7 @@ pub(crate) fn run_daemon(options: &Options) -> Result<u8, String> {
                     CleanOutcome::Written => {
                         last_text = result.text.clone();
                         refused_writes = 0;
+                        refused_write = None;
                         clipboard_warned = false;
                         // Only now is it true that the user has this link: the
                         // clean recorded it before the write was even attempted, so
@@ -871,6 +910,9 @@ pub(crate) fn run_daemon(options: &Options) -> Result<u8, String> {
                         }
                     }
                     CleanOutcome::Refused => {
+                        // The next attempt writes this result again instead of
+                        // cleaning the same link a second time.
+                        refused_write = Some((original.clone(), result.clone()));
                         // The write was refused, so the raw link is still on the
                         // clipboard: leave `last_text` alone and try again on the
                         // next ticks. Recording it as seen instead gave up the
