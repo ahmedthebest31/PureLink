@@ -460,14 +460,6 @@ fn text_hash(text: &str) -> u64 {
     hasher.finish()
 }
 
-/// Whether a finished run belongs in the recent history and the counter.
-///
-/// One rule for every caller, because there used to be two: a single run
-/// recorded only cleaned links, while a batch recorded any line that came out
-/// different, so piping a script counted converted Windows paths and smart
-/// command output as cleaned links. The `history` key is documented as the last
-/// cleaned *links*, and the tray menu that shows it is called "Recent History",
-/// so a link the cleaner changed is the only thing that goes in.
 /// How long the tracking-rule list stays current: the README's seven days.
 pub const RULES_REFRESH_SECONDS: u64 = 7 * 24 * 60 * 60;
 
@@ -504,6 +496,14 @@ pub fn rules_refresh_due(now: u64, updated_at: u64) -> bool {
     rules_refresh_in(now, updated_at) == 0
 }
 
+/// Whether a finished run belongs in the recent history and the counter.
+///
+/// One rule for every caller, because there used to be two: a single run
+/// recorded only cleaned links, while a batch recorded any line that came out
+/// different, so piping a script counted converted Windows paths and smart
+/// command output as cleaned links. The `history` key is documented as the last
+/// cleaned *links*, and the tray menu that shows it is called "Recent History",
+/// so a link the cleaner changed is the only thing that goes in.
 fn belongs_in_history(result: &CleanResult, original: &str) -> bool {
     result.kind == CleanKind::Url && result.changed(original)
 }
