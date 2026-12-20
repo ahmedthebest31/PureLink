@@ -58,7 +58,7 @@ ring = "0.17"
 [target.'cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))'.dependencies]
 fs2 = "0.4"
 # Clipboard access (text only, no image support needed).
-arboard = { version = "3.7", default-features = false }
+arboard = { version = "3.7", default-features = false, features = ["wayland-data-control"] }
 # Tray icon + menu. The `ksni` backend keeps Linux free of GTK/appindicator
 # system libraries while Windows and macOS use their native backends.
 tray-icon = { version = "0.28", default-features = false, features = ["ksni"] }
