@@ -670,12 +670,6 @@ impl Engine {
         true
     }
 
-    /// Persist the current settings to `purelink_config.json`.
-    pub fn save(&self) -> Result<()> {
-        let state = self.write_state();
-        write_json_file(&self.config_path, &state.config)
-    }
-
     /// Mutate the settings through `f`, persist them, and return the new
     /// snapshot. Used by every tray toggle.
     pub fn mutate_config<F>(&self, f: F) -> Result<Config>
