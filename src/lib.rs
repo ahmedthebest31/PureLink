@@ -1434,7 +1434,7 @@ pub fn is_short_link(input: &str) -> bool {
     let host = host_with_port(&url);
     SHORTENERS
         .iter()
-        .any(|shortener| host == *shortener || host.ends_with(&format!(".{shortener}")))
+        .any(|shortener| host_matches(&host, shortener))
 }
 
 /// Follow one redirect hop without downloading the target body.
@@ -1511,8 +1511,7 @@ fn unwrap_redirect(url: &Url) -> Option<String> {
     let host = host_with_port(url);
     let path = url.path();
     for (wrapper, prefix, parameter) in REDIRECT_WRAPPERS {
-        let host_matches = host == wrapper || host.ends_with(&format!(".{wrapper}"));
-        if !host_matches || !path.starts_with(prefix) {
+        if !host_matches(&host, wrapper) || !path.starts_with(prefix) {
             continue;
         }
         let value = url
@@ -2931,6 +2930,30 @@ mod tests {
         engine.process("!upper hello");
         engine.process(r"C:\Users\ahmed\file.txt");
         assert_eq!(engine.config().total_cleaned, 2);
+    }
+
+    #[test]
+    fn short_link_and_wrapper_checks_use_the_same_host_boundary() {
+        // The dot is the boundary: a lookalike host is not the real one.
+        assert!(is_short_link("https://bit.ly/abc"));
+        assert!(is_short_link("https://www.bit.ly/abc"));
+        assert!(!is_short_link("https://bit.ly.evil.test/abc"));
+        assert!(!is_short_link("https://notbit.ly/abc"));
+        assert!(!is_short_link("https://example.com/bit.ly"));
+        // A host with a port is still that host, in both checks.
+        assert!(is_short_link("https://bit.ly:8080/abc"));
+        assert_eq!(
+            unwrap_redirect(
+                &Url::parse("https://www.google.com:443/url?q=https://example.com").unwrap()
+            ),
+            Some("https://example.com/".to_string())
+        );
+        assert_eq!(
+            unwrap_redirect(
+                &Url::parse("https://google.com.evil.test/url?q=https://example.com").unwrap()
+            ),
+            None
+        );
     }
 
     #[test]
