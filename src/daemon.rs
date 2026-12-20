@@ -251,6 +251,9 @@ pub(crate) fn run_daemon(options: &Options) -> Result<u8, String> {
         }
     });
     let mut reading = false;
+    // The write counter when the read was asked for: a tool that wrote to the
+    // clipboard after that has already dealt with the text this read brings back.
+    let mut read_writes = clipboard_writes();
     // Whether this process has ever read the clipboard. A process that never
     // managed it is not restarted: it is the replacement, and its display is not
     // back yet.
@@ -303,11 +306,17 @@ pub(crate) fn run_daemon(options: &Options) -> Result<u8, String> {
                 clipboard_lost = true;
             }
             if let ClipboardRead::Text(text) = read {
+                // A menu tool that wrote after this read was asked for has
+                // already put its own result on the clipboard, and the loop has
+                // recorded it as the text it last saw. Cleaning the pre-click
+                // text now would overwrite that result and make the watcher
+                // forget what it just delivered.
+                let stale = clipboard_writes() != read_writes;
                 // Only text that is not the one this loop last saw is cleaned,
                 // which is what "cleaned once" means: a second clause here used
                 // to re-clean the same text every second, for a result that
                 // could only be identical.
-                if !text.is_empty() && text != last_text {
+                if !stale && !text.is_empty() && text != last_text {
                     let result = engine.clean(&text);
                     if result.text != text {
                         if write_clipboard(&result.text) {
@@ -354,6 +363,7 @@ pub(crate) fn run_daemon(options: &Options) -> Result<u8, String> {
             // One read in flight at a time. The worker stays busy until the
             // platform answers, so a frozen clipboard owner costs the poll and
             // not the loop: the tray keeps pumping and the menu keeps working.
+            read_writes = clipboard_writes();
             reading = read_requests.send(()).is_ok();
         }
 
