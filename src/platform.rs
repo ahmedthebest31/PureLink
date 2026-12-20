@@ -8,11 +8,9 @@
 use std::io;
 use std::process::Command as ProcessCommand;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
-#[cfg(target_os = "windows")]
+use std::sync::{Mutex, MutexGuard, TryLockError};
 use std::thread;
-#[cfg(target_os = "windows")]
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use purelink::APP_VERSION;
 
@@ -161,22 +159,86 @@ pub(crate) fn started_from_a_terminal() -> bool {
 /// daemon besides.
 static CLIPBOARD: Mutex<Option<arboard::Clipboard>> = Mutex::new(None);
 
-/// Run `action` with the clipboard handle, creating it if this is the first use.
-fn with_clipboard<T>(action: impl FnOnce(&mut arboard::Clipboard) -> Option<T>) -> Option<T> {
-    let mut guard = match CLIPBOARD.lock() {
-        Ok(guard) => guard,
-        // A panic in one caller must not cost the process its clipboard.
-        Err(poisoned) => poisoned.into_inner(),
-    };
-    if guard.is_none() {
-        *guard = arboard::Clipboard::new().ok();
+/// How long a caller waits for another thread to finish with the handle.
+///
+/// A read stuck on a frozen clipboard owner holds the handle for as long as the
+/// platform lets it, and a menu click must not wait that out: it says the
+/// clipboard is busy instead.
+const LOCK_WAIT: Duration = Duration::from_secs(1);
+
+/// Why a clipboard call did not happen.
+enum ClipError {
+    /// Another thread was still using the handle after [`LOCK_WAIT`].
+    Busy,
+    /// The clipboard itself refused, for the reason arboard gives.
+    Refused(arboard::Error),
+}
+
+impl From<arboard::Error> for ClipError {
+    fn from(error: arboard::Error) -> Self {
+        Self::Refused(error)
     }
-    action(guard.as_mut()?)
+}
+
+/// Take the handle, waiting up to `wait` for whoever is using it.
+fn lock_clipboard(
+    wait: Duration,
+) -> Result<MutexGuard<'static, Option<arboard::Clipboard>>, ClipError> {
+    let deadline = Instant::now() + wait;
+    loop {
+        match CLIPBOARD.try_lock() {
+            Ok(guard) => return Ok(guard),
+            // A panic in one caller must not cost the process its clipboard.
+            Err(TryLockError::Poisoned(poisoned)) => return Ok(poisoned.into_inner()),
+            Err(TryLockError::WouldBlock) => {
+                if Instant::now() >= deadline {
+                    return Err(ClipError::Busy);
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+}
+
+/// Whether a handle that answered with `error` is still usable.
+///
+/// An empty clipboard, a clipboard another program is holding and a format that
+/// cannot be converted all leave the handle connected, and dropping it for one
+/// of those would throw away the selection this process owns. A dead connection
+/// arrives as [`arboard::Error::Unknown`] - the X server restarted, the session
+/// ended, the compositor went away - and that handle has to go, or every later
+/// call fails on it for the rest of the process's life.
+fn handle_survives(error: &arboard::Error) -> bool {
+    !matches!(error, arboard::Error::Unknown { .. })
+}
+
+/// Run `action` with the clipboard handle, creating it if this is the first use.
+///
+/// A call that reports a dead connection drops the handle so the next one opens a
+/// new one. Keeping it meant a single X server restart silenced the daemon for
+/// good: the slot was only ever filled when it was empty, so a dead handle stayed
+/// in it and every later read and write failed on it.
+fn with_clipboard<T>(
+    action: impl FnOnce(&mut arboard::Clipboard) -> Result<T, arboard::Error>,
+) -> Result<T, ClipError> {
+    let mut guard = lock_clipboard(LOCK_WAIT)?;
+    if guard.is_none() {
+        *guard = Some(arboard::Clipboard::new()?);
+    }
+    // The slot was filled just above.
+    let clipboard = guard.as_mut().ok_or(ClipError::Busy)?;
+    let outcome = action(clipboard).map_err(ClipError::Refused);
+    if let Err(ClipError::Refused(error)) = &outcome {
+        if !handle_survives(error) {
+            *guard = None;
+        }
+    }
+    outcome
 }
 
 /// Read the clipboard, if the platform lets us.
 pub(crate) fn read_clipboard() -> Option<String> {
-    with_clipboard(|clipboard| clipboard.get_text().ok())
+    with_clipboard(|clipboard| clipboard.get_text()).ok()
 }
 
 /// The clipboard text, or the reason there is none.
@@ -220,7 +282,7 @@ pub(crate) fn deliver_to_clipboard(outcome: Result<String, String>, beep_on_succ
 
 /// Write the clipboard, reporting whether it worked.
 pub(crate) fn write_clipboard(text: &str) -> bool {
-    let written = with_clipboard(|clipboard| clipboard.set_text(text.to_string()).ok()).is_some();
+    let written = with_clipboard(|clipboard| clipboard.set_text(text.to_string())).is_ok();
     if written {
         // Lets a caller that did not make the write itself - the daemon's menu
         // dispatch - see that the clipboard changed.
@@ -524,5 +586,26 @@ fn copy_wide(destination: &mut [u16], value: &str) {
     destination[..count].copy_from_slice(&encoded[..count]);
     if let Some(end) = destination.get_mut(count) {
         *end = 0;
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The handle is only thrown away when the connection itself is gone.
+    ///
+    /// Dropping it for an empty clipboard would lose the selection this process
+    /// owns, and dropping it for a clipboard another program holds would make the
+    /// retry in the watcher pointless; keeping a dead one is the bug that
+    /// silenced the daemon after an X server restart.
+    #[test]
+    fn only_a_dead_connection_costs_the_handle() {
+        assert!(handle_survives(&arboard::Error::ContentNotAvailable));
+        assert!(handle_survives(&arboard::Error::ClipboardOccupied));
+        assert!(handle_survives(&arboard::Error::ClipboardNotSupported));
+        assert!(handle_survives(&arboard::Error::ConversionFailure));
+        assert!(!handle_survives(&arboard::Error::Unknown {
+            description: "X11 server connection timed out because it was unreachable".to_string(),
+        }));
     }
 }
