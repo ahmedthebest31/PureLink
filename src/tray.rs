@@ -34,6 +34,8 @@ const ID_HISTORY_ITEM: &str = "history-item-";
 const ID_WHATSAPP: &str = "whatsapp";
 const ID_TELEGRAM: &str = "telegram";
 const ID_UPDATE_FILTERS: &str = "update-filters";
+/// The menu entry that asks GitHub, and the same entry once a release is waiting.
+const CHECK_UPDATES_LABEL: &str = "Check for App Updates";
 const ID_CHECK_UPDATES: &str = "check-updates";
 const ID_RELEASE_NOTES: &str = "release-notes";
 const ID_YOUTUBE_SHORTS: &str = "youtube-shorts";
@@ -61,6 +63,10 @@ const ID_QUIT: &str = "quit";
 /// Release-notes label, and the one used until the user opens it.
 const RELEASE_NOTES_LABEL: &str = "View Release Notes";
 const RELEASE_NOTES_NEW_LABEL: &str = "View Release Notes (new)";
+/// The update entry says so in its own text, not only in the tooltip: a tooltip
+/// is not announced by a screen reader, and the tooltip is the only other place a
+/// waiting release shows up.
+const CHECK_UPDATES_NEW_LABEL: &str = "Check for App Updates (update available)";
 
 const TOOLTIP_ACTIVE: &str = "PureLink - Filtering Active";
 const TOOLTIP_PAUSED: &str = "PureLink - Filtering Paused";
@@ -284,8 +290,7 @@ impl Tray {
         let social = Submenu::with_items("Social Tools", true, &[&whatsapp, &telegram])?;
 
         let update_filters = MenuItem::with_id(ID_UPDATE_FILTERS, "Update Filters Now", true, None);
-        let check_updates =
-            MenuItem::with_id(ID_CHECK_UPDATES, "Check for App Updates", true, None);
+        let check_updates = MenuItem::with_id(ID_CHECK_UPDATES, CHECK_UPDATES_LABEL, true, None);
         let release_notes =
             MenuItem::with_id(ID_RELEASE_NOTES, RELEASE_NOTES_NEW_LABEL, true, None);
         let updates = Submenu::with_items(
@@ -516,6 +521,7 @@ impl Tray {
     /// invisible: the tooltip is where the finding shows up without a dialog.
     pub fn set_update_available(&self, latest: &str) {
         *self.update_available.borrow_mut() = Some(latest.to_string());
+        self.items.check_updates.set_text(CHECK_UPDATES_NEW_LABEL);
         self.refresh_tooltip();
     }
 
