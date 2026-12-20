@@ -1517,11 +1517,19 @@ fn unwrap_redirect(url: &Url) -> Option<String> {
         if !host_matches(&host, wrapper) || !path.starts_with(prefix) {
             continue;
         }
-        let value = url
+        // `continue`, not `?`: a wrapper that matches on host and path but
+        // carries no usable parameter says nothing about the wrappers after it,
+        // and a future wrapper sharing a host would have been skipped.
+        let Some(value) = url
             .query_pairs()
             .find(|(key, _)| key == parameter)
-            .map(|(_, value)| value.into_owned())?;
-        let inner = Url::parse(&value).ok()?;
+            .map(|(_, value)| value.into_owned())
+        else {
+            continue;
+        };
+        let Ok(inner) = Url::parse(&value) else {
+            continue;
+        };
         if matches!(inner.scheme(), "http" | "https") {
             return Some(value);
         }
