@@ -746,7 +746,7 @@ impl Engine {
     /// which the README presents as an immediate refresh - changed the file and
     /// left a running daemon on the old blocklist until it restarted. The daemon
     /// calls this on the same quarter-second pass as [`Engine::refresh_config`].
-    pub fn refresh_rules(&self) -> bool {
+    pub fn refresh_rules(&self) -> Result<bool> {
         let signature = file_signature(&self.rules_path);
         // The file is about a kilobyte, so it is read and hashed on every pass: the
         // stat is not enough on its own, because a same-size edit with the old
@@ -761,30 +761,40 @@ impl Engine {
                 let mut state = self.write_state();
                 state.rules_signature = signature;
                 state.rules_hash = None;
-                return false;
+                return Ok(false);
             }
         };
         let hash = text_hash(&text);
         {
             let state = self.read_state();
             if state.rules_signature == signature && state.rules_hash == Some(hash) {
-                return false;
+                return Ok(false);
             }
         }
-        let installed = match serde_json::from_str::<RuleConfig>(&text) {
+        let outcome = match serde_json::from_str::<RuleConfig>(&text) {
             Ok(rules) if !rules.blocklist.is_empty() => {
                 self.write_state().install(rules);
-                true
+                Ok(true)
             }
-            // A file that does not parse is left where it is, like the settings
-            // file: it is being written, and the signature is recorded so the parse
-            // is not repeated until it changes again.
-            _ => false,
+            // The same two answers `load_rules` gives at startup: an empty list or a
+            // file that does not parse falls back to the bundled rules and says so.
+            // Silently keeping the old list left memory and disk disagreeing with
+            // nothing said, until the file changed again.
+            Ok(_) => {
+                self.use_bundled_rules();
+                Err(Error::Message(
+                    "rules file has an empty blocklist".to_string(),
+                ))
+            }
+            Err(err) => {
+                self.use_bundled_rules();
+                Err(Error::Json(err))
+            }
         };
         let mut state = self.write_state();
         state.rules_signature = signature;
         state.rules_hash = Some(hash);
-        installed
+        outcome
     }
 
     /// Mutate the settings through `f`, persist them, and return the new
@@ -2640,13 +2650,13 @@ mod tests {
         )
         .expect("write");
         // The daemon's quarter-second pass picks it up.
-        assert!(engine.refresh_rules());
+        assert!(engine.refresh_rules().expect("refreshed"));
         assert_eq!(
             engine.clean("https://example.com/?mytoken=1").text,
             "https://example.com/"
         );
         // Nothing has changed since, so there is nothing to do.
-        assert!(!engine.refresh_rules());
+        assert!(!engine.refresh_rules().expect("refreshed"));
     }
 
     #[test]

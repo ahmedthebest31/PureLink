@@ -978,7 +978,9 @@ pub(crate) fn run_daemon(options: &Options) -> Result<u8, String> {
             // the blocklist it installs has to reach this daemon too, or the menu
             // entry the README presents as an immediate refresh does nothing until
             // the next start.
-            engine.refresh_rules();
+            if let Err(err) = engine.refresh_rules() {
+                warn(&format!("rules load: {err}"));
+            }
             tray.sync(&engine.config());
         }
 
