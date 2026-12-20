@@ -765,6 +765,11 @@ pub(crate) fn run_daemon(options: &Options) -> Result<u8, String> {
                         // read before its first good one restarted again the
                         // moment it worked.
                         recovery.read_worked();
+                        // A read that works says the machine is back to normal, so
+                        // the streak of starts that failed is over too: kept for the
+                        // life of the process, it made every later loss give up
+                        // after one failure however long ago the cause went away.
+                        spawn_failures = 0;
                         if !clipboard_worked {
                             clipboard_worked = true;
                         }
