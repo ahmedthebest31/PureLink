@@ -136,7 +136,10 @@ enum Restart {
 ///
 /// A loss only counts when this process has read the clipboard successfully at
 /// least once (otherwise it is a replacement whose display is not back), the
-/// display is reachable, and no restart has been tried for this loss.
+/// display is reachable, and no restart has been tried for this loss. A
+/// replacement still on trial reports the loss instead of starting another
+/// process: it has read the clipboard, so the display is back, and losing it
+/// again that soon is not something another start can fix.
 fn restart_decision(
     lost: bool,
     worked: bool,
@@ -151,6 +154,29 @@ fn restart_decision(
         Restart::GiveUp
     } else {
         Restart::Spawn
+    }
+}
+
+/// How many good reads a replacement needs before its trial is over.
+const TRIAL_READS: u32 = 10;
+
+/// The trial a replacement's clipboard connection is on.
+///
+/// A replacement that has read the clipboard is not yet trusted with another
+/// restart: a display that comes back and drops again within seconds would
+/// otherwise turn into a chain of restarts, each one leaving the user with a new
+/// process and no working clipboard. Ten good reads - about five seconds at the
+/// poll interval - is what counts as having settled.
+#[derive(Default)]
+struct Trial {
+    good_reads: u32,
+}
+
+impl Trial {
+    /// Note a read that worked, and say whether the trial is now over.
+    fn note_read(&mut self) -> bool {
+        self.good_reads += 1;
+        self.good_reads >= TRIAL_READS
     }
 }
 
@@ -441,6 +467,11 @@ pub(crate) fn run_daemon(options: &Options) -> Result<u8, String> {
     // What this process knows about a lost clipboard connection, and what it has
     // already tried about it.
     let mut recovery = Recovery::default();
+    // A replacement's connection is on trial until it has settled.
+    let mut trial = Trial::default();
+    // The give-up message is a dialog, and a display that flaps can reach that
+    // state more than once: once is enough.
+    let mut gave_up = false;
 
     if std::env::var_os(CLIPBOARD_RESTART_ENV).is_some() {
         REPLACEMENT_ON_TRIAL.store(true, Ordering::Relaxed);
@@ -503,9 +534,11 @@ pub(crate) fn run_daemon(options: &Options) -> Result<u8, String> {
                         // moment it worked.
                         recovery.read_worked();
                         if !clipboard_worked {
-                            // A replacement has proved itself: a display restart
-                            // an hour from now may restart again.
                             clipboard_worked = true;
+                        }
+                        if REPLACEMENT_ON_TRIAL.load(Ordering::Relaxed) && trial.note_read() {
+                            // It has settled: a display lost from here on may
+                            // restart again.
                             REPLACEMENT_ON_TRIAL.store(false, Ordering::Relaxed);
                         }
                     }
@@ -628,10 +661,13 @@ pub(crate) fn run_daemon(options: &Options) -> Result<u8, String> {
         ) {
             Restart::No => {}
             Restart::GiveUp => {
-                message_error(
-                    "Clipboard",
-                    "PureLink lost its connection to the clipboard and could not get it back. Restart PureLink to reconnect.",
-                );
+                if !gave_up {
+                    gave_up = true;
+                    message_error(
+                        "Clipboard",
+                        "PureLink lost its connection to the clipboard and could not get it back. Restart PureLink to reconnect.",
+                    );
+                }
             }
             Restart::Spawn => {
                 if restart_for_clipboard(&engine, &mut lock, paused) {
@@ -1127,6 +1163,15 @@ mod tests {
             restart_decision(true, true, false, true, true),
             Restart::GiveUp
         );
+    }
+
+    #[test]
+    fn a_replacement_is_on_trial_until_it_has_read_a_few_times() {
+        let mut trial = Trial::default();
+        for _ in 1..TRIAL_READS {
+            assert!(!trial.note_read());
+        }
+        assert!(trial.note_read());
     }
 
     #[test]
