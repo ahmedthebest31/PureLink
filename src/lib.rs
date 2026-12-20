@@ -1203,8 +1203,17 @@ fn write_json_file<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     let mut temp = path.as_os_str().to_os_string();
     temp.push(".tmp");
     let temp = PathBuf::from(temp);
-    fs::write(&temp, text)?;
-    fs::rename(&temp, path)?;
+    if let Err(err) = fs::write(&temp, &text) {
+        let _ = fs::remove_file(&temp);
+        return Err(Error::Io(err));
+    }
+    if fs::rename(&temp, path).is_err() {
+        // Windows refuses to replace a file another process has open, and the
+        // build before this one wrote in place and worked. Fall back to that
+        // rather than lose the save, and leave no .tmp behind either way.
+        let _ = fs::remove_file(&temp);
+        fs::write(path, &text)?;
+    }
     Ok(())
 }
 
