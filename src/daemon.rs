@@ -166,6 +166,15 @@ fn restart_decision(
 /// back at all, and nothing says why.
 const LOST_GIVE_UP: Duration = Duration::from_secs(5 * 60);
 
+/// How long a fresh launch may fail to read the clipboard before it says so.
+///
+/// A process that has never read the clipboard is not restarted - it may be a
+/// replacement whose display is not back - so the give-up timer never fires for it,
+/// and on a session it cannot read (a Wayland compositor that will not hand it over,
+/// a display it cannot reach) the tray sits there looking alive while every copy does
+/// nothing. It says so once, a few seconds in.
+const UNREADABLE_GRACE: Duration = Duration::from_secs(10);
+
 /// How many times a stopped clipboard thread is replaced before the loop stops
 /// trying and says so.
 const WORKER_RESPAWNS: u32 = 3;
@@ -714,6 +723,8 @@ pub(crate) fn run_daemon(options: &Options) -> Result<u8, String> {
     // The text whose write was refused, with its result, so the retry is a write
     // rather than another clean.
     let mut refused_write: Option<(String, CleanResult)> = None;
+    // Whether a launch that cannot read the clipboard has said so.
+    let mut said_unreadable = false;
 
     if std::env::var_os(CLIPBOARD_RESTART_ENV).is_some() {
         REPLACEMENT_ON_TRIAL.store(true, Ordering::Relaxed);
@@ -1027,6 +1038,23 @@ pub(crate) fn run_daemon(options: &Options) -> Result<u8, String> {
                 "PureLink lost its connection to the display and is stopping. Start it again to bring the tray back.",
             );
             return Ok(0);
+        }
+
+        // A launch that has never read the clipboard and is not a replacement says so
+        // once: nothing else will. It is not restarted (its display may simply not be
+        // back), and the five-minute give-up needs a display that is gone.
+        if !clipboard_worked
+            && !replacement
+            && !said_unreadable
+            && recovery
+                .lost_for()
+                .is_some_and(|gone| gone >= UNREADABLE_GRACE)
+        {
+            said_unreadable = true;
+            message_error(
+                "Clipboard",
+                "PureLink cannot read the clipboard. Restart it, and check that it can reach your desktop session.",
+            );
         }
 
         if Instant::now() >= next_sync {
