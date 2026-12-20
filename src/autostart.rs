@@ -53,8 +53,9 @@ fn entry_arguments(program: &Path, config_dir: Option<&Path>) -> Vec<String> {
 /// The arguments of a login entry, each in double quotes and separated by a
 /// space, so a path with a space in it starts what it names.
 ///
-/// The desktop entry and the Windows Run value want the same shape, and this is
-/// the one place that shape is written.
+/// The Windows Run value is the only caller, and a test build needs it on every
+/// host so the text can be checked anywhere.
+#[cfg(any(target_os = "windows", test))]
 fn quoted_arguments(program: &Path, config_dir: Option<&Path>) -> String {
     entry_arguments(program, config_dir)
         .iter()
@@ -71,7 +72,45 @@ fn quoted_arguments(program: &Path, config_dir: Option<&Path>) -> String {
 /// two functions nothing calls.
 #[cfg(any(all(unix, not(target_os = "macos")), test))]
 fn desktop_exec(program: &Path, config_dir: Option<&Path>) -> String {
-    quoted_arguments(program, config_dir)
+    entry_arguments(program, config_dir)
+        .iter()
+        .map(|argument| xdg_quote(argument))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Quote one argument for the `Exec=` key.
+///
+/// The desktop entry spec hands the value to a shell-like parser and then expands
+/// field codes in it, so a double quote, a backslash, a dollar sign or a backtick
+/// inside the quotes has to be escaped - plain quoting leaves them live, and a
+/// config directory called `$HOME` or `50%` produced an entry the session either
+/// mis-parsed or refused. A literal percent is doubled, because a single one
+/// starts a field code such as `%f`.
+///
+/// The Windows Run value is a command line, not an Exec value, and keeps
+/// `quoted_arguments`.
+#[cfg(any(all(unix, not(target_os = "macos")), test))]
+fn xdg_quote(argument: &str) -> String {
+    let mut quoted = String::with_capacity(argument.len() + 2);
+    quoted.push('"');
+    for character in argument.chars() {
+        match character {
+            // The value is a string before it is a quoted argument, and the two
+            // escapes stack: the spec spells a literal dollar sign inside a quoted
+            // argument as `\\$` in the file, and a literal backslash - escaped
+            // once for the quoting and once for the string - as four backslashes.
+            '"' | '$' | '`' => {
+                quoted.push_str("\\\\");
+                quoted.push(character);
+            }
+            '\\' => quoted.push_str("\\\\\\\\"),
+            '%' => quoted.push_str("%%"),
+            _ => quoted.push(character),
+        }
+    }
+    quoted.push('"');
+    quoted
 }
 
 /// The desktop entry itself, as written to the autostart directory.
@@ -333,6 +372,40 @@ mod tests {
         let entry = desktop_entry("PureLink", &program(), None);
         assert!(entry.contains("Exec=\"/opt/PureLink/purelink\"\n"));
         assert!(entry.starts_with("[Desktop Entry]\nType=Application\n"));
+    }
+
+    #[test]
+    fn an_exec_argument_escapes_what_the_key_treats_specially() {
+        // The value is a string (so a backslash is written as two) and then a
+        // quoted argument (so the backslash that escapes a reserved character is
+        // itself escaped): a literal dollar sign inside quotes is `\\$` in the
+        // file, and a literal backslash is four.
+        assert_eq!(xdg_quote("plain"), r#""plain""#);
+        assert_eq!(xdg_quote("with a space"), r#""with a space""#);
+        assert_eq!(xdg_quote(r#"a"b"#), r#""a\\"b""#);
+        assert_eq!(xdg_quote("a$b"), r#""a\\$b""#);
+        assert_eq!(xdg_quote("a`b"), r#""a\\`b""#);
+        assert_eq!(xdg_quote(r"a\b"), r#""a\\\\b""#);
+        // A single percent starts a field code, and the spec escapes a literal one
+        // by doubling it - a config directory called `50%` used to become `50` plus
+        // an invalid code.
+        assert_eq!(xdg_quote("50%"), r#""50%%""#);
+    }
+
+    #[test]
+    fn a_desktop_entry_survives_an_awkward_config_directory() {
+        // A directory that is every one of those at once.
+        let dir = Path::new(r#"/home/ahmed/50% "quoted" $HOME `date` back\slash"#);
+        assert_eq!(
+            desktop_exec(&program(), Some(dir)),
+            r#""/opt/PureLink/purelink" "--config-dir" "/home/ahmed/50%% \\"quoted\\" \\$HOME \\`date\\` back\\\\slash""#
+        );
+        // The Run key is a Windows command line: no field codes and no second
+        // escape level, so only the quoting applies.
+        assert_eq!(
+            run_value(&program(), Some(dir)),
+            r#""/opt/PureLink/purelink" "--config-dir" "/home/ahmed/50% "quoted" $HOME `date` back\slash""#
+        );
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]
