@@ -759,6 +759,25 @@ impl Engine {
         self.clean_explained(input).0
     }
 
+    /// Clean `input` without recording it in the history or the counter.
+    ///
+    /// The daemon cleans on its worker and only knows afterwards whether the
+    /// result reached the clipboard. Recording inside the clean put links in
+    /// Recent History - and counted them - that the user never received.
+    pub fn clean_unrecorded(&self, input: &str) -> CleanResult {
+        self.clean_once(input).0
+    }
+
+    /// Record a cleaned link once it is known the user received it.
+    ///
+    /// The same rule the one-shot path applies inside
+    /// [`Engine::clean_explained`]: only a changed link belongs in the history.
+    pub fn record_written(&self, result: &CleanResult, original: &str) {
+        if belongs_in_history(result, original) {
+            self.record_cleaned(&result.text);
+        }
+    }
+
     /// Clean `input` and report, in plain words, what was changed and why.
     ///
     /// The text is the same as [`Engine::clean`] returns; the notes are what

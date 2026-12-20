@@ -376,7 +376,9 @@ impl Workers {
             Some(match job {
                 ClipboardJob::Read => ClipboardDone::Read(read_clipboard_state()),
                 ClipboardJob::Clean(text) => {
-                    let result = engine.clean(&text);
+                    // Unrecorded: the counter and the history are written by the
+                    // loop, and only for a result that reached the clipboard.
+                    let result = engine.clean_unrecorded(&text);
                     // Confirm and write here, not in the loop: the loop must never
                     // block on arboard, and the answer the user cares about is
                     // whether the clipboard still holds what was cleaned.
@@ -825,6 +827,11 @@ pub(crate) fn run_daemon(options: &Options) -> Result<u8, String> {
                         last_text = result.text.clone();
                         refused_writes = 0;
                         clipboard_warned = false;
+                        // Only now is it true that the user has this link: the
+                        // clean recorded it before the write was even attempted, so
+                        // a copy that landed during the clean left a link in Recent
+                        // History that was never on the clipboard.
+                        engine.record_written(&result, &original);
                         tray.sync_history(&engine.config().history);
                         if engine.config().sound {
                             beep();
