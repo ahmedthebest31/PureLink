@@ -483,7 +483,14 @@ fn run_rules(engine: &Engine, options: &Options, action: &RulesCommand) -> Resul
     match action {
         RulesCommand::Show => {
             if options.json {
-                let rules = serde_json::json!({ "blocklist": engine.rules() });
+                // The version and the prefixes are part of the rule set: a
+                // script that reads --json needs them to tell one set from
+                // another, and only the blocklist was ever printed.
+                let rules = serde_json::json!({
+                    "version": engine.rules_version(),
+                    "blocklist": engine.rules(),
+                    "prefixes": engine.rule_prefixes(),
+                });
                 println!("{rules}");
             } else {
                 for rule in engine.rules() {
