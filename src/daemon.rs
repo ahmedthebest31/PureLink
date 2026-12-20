@@ -811,8 +811,16 @@ pub(crate) fn run_daemon(options: &Options) -> Result<u8, String> {
                     // A copy landed while the clean ran. It is the user's newest
                     // link and it is untouched on the clipboard; `last_text` stays
                     // where it was, so the next poll reads it as new and cleans it.
-                    CleanOutcome::Replaced => {}
-                    CleanOutcome::Unchanged => last_text = original,
+                    CleanOutcome::Replaced => refused_writes = 0,
+                    CleanOutcome::Unchanged => {
+                        last_text = original;
+                        // Every outcome but a refusal ends the streak: seven
+                        // refusals and then one copy that was replaced left the
+                        // counter at seven, so the next single refusal hit the
+                        // limit and the raw text was accepted as seen - never
+                        // cleaned again.
+                        refused_writes = 0;
+                    }
                     CleanOutcome::Written => {
                         last_text = result.text.clone();
                         refused_writes = 0;
