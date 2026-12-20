@@ -5,7 +5,7 @@
 //!
 //! On wasm32 there is no client: the request helper and the redirect hop are
 //! compiled out, and [`resolve_url`] keeps a stub here that answers
-//! [`Error::Unsupported`](crate::Error::Unsupported). That stub is the reason
+//! [`Error::Unsupported`]. That stub is the reason
 //! this module is not itself gated off wasm32 - a caller there must still find
 //! the function, and be told why it cannot work.
 
