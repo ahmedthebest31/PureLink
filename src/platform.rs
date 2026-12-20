@@ -517,9 +517,28 @@ pub(crate) fn message(title: &str, body: &str) {
         //
         // Windows stays synchronous: MessageBoxW pumps this thread's messages
         // itself, so the tray keeps working while the box is up.
+        // A zenity that hangs on a broken display would otherwise leave a thread
+        // behind for every notice, for the life of the process. Four boxes at once
+        // is more than a person can read; beyond that the console gets the message.
+        static OPEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        if OPEN.load(Ordering::Relaxed) >= 4 {
+            warn(&format!("{title}: {body}"));
+            return;
+        }
+        OPEN.fetch_add(1, Ordering::Relaxed);
         let title = title.to_string();
         let body = body.to_string();
-        thread::spawn(move || show_unix_message(&title, &body));
+        thread::spawn(move || {
+            /// Gives the slot back however the dialog ends.
+            struct Slot;
+            impl Drop for Slot {
+                fn drop(&mut self) {
+                    OPEN.fetch_sub(1, Ordering::Relaxed);
+                }
+            }
+            let _slot = Slot;
+            show_unix_message(&title, &body);
+        });
     }
 }
 
