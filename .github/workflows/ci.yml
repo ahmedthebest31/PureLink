@@ -1,0 +1,67 @@
+name: CI
+
+# Development feedback, deliberately separate from release.yml: a red CI run must
+# never be able to block or publish a release, and release.yml stays the only
+# workflow that publishes anything.
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux:
+    name: Linux checks
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ci-linux
+
+      - name: Formatting
+        run: cargo fmt --all --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Tests
+        run: cargo test --all-targets --locked
+
+      - name: Library check (wasm32)
+        run: cargo check --lib --locked --target wasm32-unknown-unknown
+
+  windows:
+    name: Windows compile check
+    runs-on: windows-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ci-windows
+
+      # Everything under cfg(windows) is only compiled on a Windows host: a Linux
+      # run cannot even cross-check it, because ring needs a C toolchain for the
+      # target. This job is the only place that code is compiled before a tag.
+      - name: Check the Windows build
+        run: cargo check --all-targets --locked
