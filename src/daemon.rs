@@ -211,15 +211,30 @@ impl Recovery {
         self.lost = true;
     }
 
-    /// Decide what to do about the connection, recording the attempt when there
-    /// is one, so a single loss is answered once.
-    fn decide(&mut self, worked: bool, display_ready: bool, on_trial: bool) -> Restart {
-        let decision = restart_decision(self.lost, worked, self.tried, display_ready, on_trial);
-        if decision != Restart::No {
-            self.tried = true;
-        }
-        decision
+    /// Decide what to do about the connection.
+    ///
+    /// It records nothing: an attempt is only spent once something was actually
+    /// started, and only the caller knows whether that happened.
+    fn decide(&self, worked: bool, display_ready: bool, on_trial: bool) -> Restart {
+        restart_decision(self.lost, worked, self.tried, display_ready, on_trial)
     }
+
+    /// This loss has been answered: do not answer it twice.
+    fn record_attempt(&mut self) {
+        self.tried = true;
+    }
+}
+
+/// What became of an attempt to hand the clipboard to a new process.
+enum Handoff {
+    /// The replacement is up, holds the lock and has its own tray.
+    HandedOver,
+    /// A child was started but never acknowledged: it was killed and the lock is
+    /// back with this process.
+    Abandoned,
+    /// No child was started at all - the executable could not be found, or it
+    /// could not be run - and the lock was never released.
+    NotStarted,
 }
 
 /// Whether an answer about the clipboard is older than a write to it.
@@ -584,6 +599,8 @@ pub(crate) fn run_daemon(options: &Options) -> Result<u8, String> {
     // The give-up message is a dialog, and a display that flaps can reach that
     // state more than once: once is enough.
     let mut gave_up = false;
+    // The same for a restart that could not even be started.
+    let mut restart_failed = false;
 
     if std::env::var_os(CLIPBOARD_RESTART_ENV).is_some() {
         REPLACEMENT_ON_TRIAL.store(true, Ordering::Relaxed);
@@ -793,6 +810,7 @@ pub(crate) fn run_daemon(options: &Options) -> Result<u8, String> {
         ) {
             Restart::No => {}
             Restart::GiveUp => {
+                recovery.record_attempt();
                 if !gave_up {
                     gave_up = true;
                     message_error(
@@ -802,8 +820,23 @@ pub(crate) fn run_daemon(options: &Options) -> Result<u8, String> {
                 }
             }
             Restart::Spawn => match restart_for_clipboard(&engine, &mut lock, paused) {
-                Ok(true) => return Ok(0),
-                Ok(false) => {}
+                Ok(Handoff::HandedOver) => return Ok(0),
+                // A child was started, so this loss is answered: it is gone, the
+                // lock is back, and the message says what to do.
+                Ok(Handoff::Abandoned) => recovery.record_attempt(),
+                // Nothing was started, so nothing answered this loss. The next
+                // pass tries again, and the user is told what to do meanwhile -
+                // once, because a spawn that keeps failing would otherwise open a
+                // dialog every twenty-five milliseconds.
+                Ok(Handoff::NotStarted) => {
+                    if !restart_failed {
+                        restart_failed = true;
+                        message_error(
+                            "PureLink",
+                            "PureLink could not restart to reconnect to the clipboard. Quit it and start it again.",
+                        );
+                    }
+                }
                 Err(err) => return Err(err),
             },
         }
@@ -854,9 +887,9 @@ fn restart_for_clipboard(
     engine: &Engine,
     lock: &mut Option<InstanceLock>,
     paused: bool,
-) -> Result<bool, String> {
+) -> Result<Handoff, String> {
     let Ok(exe) = std::env::current_exe() else {
-        return Ok(false);
+        return Ok(Handoff::NotStarted);
     };
     let mut command = ProcessCommand::new(exe);
     command
@@ -877,7 +910,7 @@ fn restart_for_clipboard(
     let _ = std::fs::remove_file(&ready);
     command.env(READY_ENV, &ready);
     let Ok(mut child) = command.spawn() else {
-        return Ok(false);
+        return Ok(Handoff::NotStarted);
     };
     // The lock has to go before the replacement can take it, and it can only
     // report that it is up after taking it.
@@ -897,7 +930,7 @@ fn restart_for_clipboard(
     }
     let _ = std::fs::remove_file(&ready);
     if handed_over {
-        return Ok(true);
+        return Ok(Handoff::HandedOver);
     }
     // It never said it was up. Kill it before taking the lock back: a live child
     // that still holds the lock would leave this process watching with no lock at
@@ -914,7 +947,7 @@ fn restart_for_clipboard(
                 "PureLink",
                 "PureLink could not restart to reconnect to the clipboard. Quit it and start it again.",
             );
-            Ok(false)
+            Ok(Handoff::Abandoned)
         }
         // Something else took it while the replacement was being killed. Running
         // without it would put two watchers on one clipboard, and the visible one
@@ -1379,6 +1412,21 @@ mod tests {
     }
 
     #[test]
+    fn a_restart_that_never_started_does_not_spend_the_attempt() {
+        let mut recovery = Recovery::default();
+        recovery.read_worked();
+        recovery.read_lost();
+        assert_eq!(recovery.decide(true, true, false), Restart::Spawn);
+        // The spawn failed, so nothing was started and nothing is recorded: the
+        // next pass tries again. Before this the attempt was spent on the
+        // decision, and the clipboard stayed dead for the life of the process.
+        assert_eq!(recovery.decide(true, true, false), Restart::Spawn);
+        // A child that was started and then abandoned does answer the loss.
+        recovery.record_attempt();
+        assert_eq!(recovery.decide(true, true, false), Restart::No);
+    }
+
+    #[test]
     fn a_clipboard_thread_that_panics_is_noticed_and_can_be_replaced() {
         // The thread stops the way a panic stops it: nothing is sent back, and the
         // loop has to find out on its own. Before this it kept `busy` set, sent no
@@ -1425,7 +1473,9 @@ mod tests {
         recovery.read_worked();
         recovery.read_lost();
         assert_eq!(recovery.decide(true, true, false), Restart::Spawn);
-        // The replacement never came up: no second attempt for this one loss.
+        // The replacement never came up: the attempt is recorded, so no second
+        // try for this one loss.
+        recovery.record_attempt();
         assert_eq!(recovery.decide(true, true, false), Restart::No);
         // It reads again, so that loss is over - and so is the attempt. A display
         // lost a second time has to be answered again; before this it was not,
