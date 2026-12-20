@@ -409,6 +409,28 @@ struct State {
     /// The same set, folded and merged with the user's own names, ready for
     /// matching.
     folded: Arc<Folded>,
+    /// What the settings file looked like when it was last read or written, so
+    /// a hand edit can be noticed without parsing the file on every poll.
+    config_signature: Option<FileSignature>,
+}
+
+/// What a file looked like the last time this engine read or wrote it.
+///
+/// Size and modification time together: an edit nearly always moves both, and
+/// one of them moving is enough to say the file is not the one in memory.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileSignature {
+    modified: Option<SystemTime>,
+    length: u64,
+}
+
+/// The signature of the file at `path`, or `None` when there is no such file.
+fn file_signature(path: &Path) -> Option<FileSignature> {
+    let metadata = fs::metadata(path).ok()?;
+    Some(FileSignature {
+        modified: metadata.modified().ok(),
+        length: metadata.len(),
+    })
 }
 
 /// Whether a finished run belongs in the recent history and the counter.
@@ -486,6 +508,7 @@ impl State {
                 blocklist: Vec::new(),
                 prefixes: Vec::new(),
             }),
+            config_signature: None,
         };
         state.install(bundled_rules());
         state
@@ -611,6 +634,42 @@ impl Engine {
         self.load_rules().map_err(|err| err.context("rules load"))
     }
 
+    /// Re-read the settings file when it changed since it was last read.
+    ///
+    /// The daemon cleans from memory, and the README tells the user to edit
+    /// `purelink_config.json` by hand, but the file was only ever read at
+    /// startup: a host added to `ignore_list` while the daemon ran was applied
+    /// one link late, so the first link copied after the edit was still cleaned
+    /// and only the second was left alone. A stat per poll is cheap and the file
+    /// is parsed only when its size or its timestamp moved.
+    ///
+    /// Returns whether the settings in force were replaced.
+    pub fn refresh_config(&self) -> bool {
+        let signature = file_signature(&self.config_path);
+        if self.read_state().config_signature == signature {
+            return false;
+        }
+        let text = match fs::read_to_string(&self.config_path) {
+            Ok(text) => text,
+            // Gone or unreadable: keep the settings in force rather than falling
+            // back to defaults under the user, and wait for the next change.
+            Err(_) => {
+                self.write_state().config_signature = signature;
+                return false;
+            }
+        };
+        let mut state = self.write_state();
+        // A file that does not parse is left where it is - it is being edited,
+        // and moving it aside would fight the editor - but the signature is
+        // recorded so the parse is not repeated until the file changes again.
+        if let Ok(config) = parse_config(&text) {
+            state.config = config;
+            state.refold();
+        }
+        state.config_signature = signature;
+        true
+    }
+
     /// Persist the current settings to `purelink_config.json`.
     pub fn save(&self) -> Result<()> {
         let state = self.write_state();
@@ -635,6 +694,9 @@ impl Engine {
         // The user's own extra names are part of the folded set.
         state.refold();
         write_json_file(&self.config_path, &state.config)?;
+        // This process wrote the file, so what is on disk is what it holds: the
+        // signature is recorded here rather than read back as a change.
+        state.config_signature = file_signature(&self.config_path);
         Ok(state.config.clone())
     }
 
@@ -1168,6 +1230,7 @@ impl Engine {
         // The Go build ignored write errors here as well: a failed save must
         // never break cleaning.
         let _ = write_json_file(&self.config_path, &state.config);
+        state.config_signature = file_signature(&self.config_path);
     }
 
     fn load_config(&self) -> Result<()> {
@@ -1182,6 +1245,7 @@ impl Engine {
                 state.config = config;
                 // The file may carry different extra names than the defaults.
                 state.refold();
+                state.config_signature = file_signature(&self.config_path);
                 Ok(())
             }
             Err(err) => {
@@ -2383,6 +2447,35 @@ mod tests {
         let dir = TempDir::new();
         let engine = Engine::with_dir(dir.path()).expect("engine should be created");
         (dir, engine)
+    }
+
+    /// A hand edit of the settings file is noticed while the daemon runs.
+    ///
+    /// The daemon cleans from memory, so a host added to `ignore_list` used to
+    /// take effect one link late: the first link copied after the edit was still
+    /// cleaned and only the second was left alone.
+    #[test]
+    fn a_hand_edited_config_takes_effect_on_the_next_poll() {
+        let (dir, engine) = test_engine();
+        let path = dir.path().join(CONFIG_FILE_NAME);
+        fs::write(&path, r#"{"ignore_list": ["localhost"]}"#).expect("config written");
+        engine.load().expect("config loaded");
+        // Nothing has moved since the load, so nothing is read again.
+        assert!(!engine.refresh_config());
+        assert_eq!(
+            engine.clean("https://example.com/x?utm_source=a").text,
+            "https://example.com/x"
+        );
+
+        fs::write(&path, r#"{"ignore_list": ["localhost", "example.com"]}"#)
+            .expect("config rewritten");
+        assert!(engine.refresh_config());
+        assert_eq!(
+            engine.clean("https://example.com/x?utm_source=a").text,
+            "https://example.com/x?utm_source=a"
+        );
+        // And the change is read once, not on every poll after it.
+        assert!(!engine.refresh_config());
     }
 
     // ----------------------------------------------------------------- error

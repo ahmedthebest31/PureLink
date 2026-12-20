@@ -322,6 +322,11 @@ pub(crate) fn run_daemon(options: &Options) -> Result<u8, String> {
 
         if Instant::now() >= next_sync {
             next_sync = Instant::now() + Duration::from_millis(250);
+            // A setting edited in the file while the daemon runs is read here,
+            // before the menu is synced: the README tells the user to edit the
+            // file by hand, and a new ignore entry used to arrive one link late
+            // because the file was only read at startup.
+            engine.refresh_config();
             tray.sync(&engine.config());
         }
 
