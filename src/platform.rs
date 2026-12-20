@@ -533,7 +533,7 @@ pub(crate) fn message_error(title: &str, body: &str) {
 pub(crate) fn confirm(title: &str, body: &str) -> bool {
     #[cfg(target_os = "windows")]
     {
-        return show_windows_message(title, body, Dialog::Question);
+        show_windows_message(title, body, Dialog::Question)
     }
     #[cfg(target_os = "macos")]
     {
@@ -542,10 +542,10 @@ pub(crate) fn confirm(title: &str, body: &str) -> bool {
             applescript_string(body),
             applescript_string(title)
         );
-        return match quiet_command("osascript").args(["-e", &script]).output() {
+        match quiet_command("osascript").args(["-e", &script]).output() {
             Ok(output) => String::from_utf8_lossy(&output.stdout).contains("Yes"),
             Err(_) => false,
-        };
+        }
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
