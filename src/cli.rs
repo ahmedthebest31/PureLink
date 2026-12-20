@@ -522,12 +522,14 @@ fn run_config(engine: &Engine, options: &Options, action: &ConfigCommand) -> Res
                     })
                     .map_err(|err| err.to_string())?;
             }
-            if !options.json {
-                if changed {
-                    println!("{key} updated");
-                } else {
-                    println!("{key} unchanged");
-                }
+            if options.json {
+                // Every other command emits an object with --json; this one
+                // printed nothing at all.
+                println!("{}", serde_json::json!({ "key": key, "changed": changed }));
+            } else if changed {
+                println!("{key} updated");
+            } else {
+                println!("{key} unchanged");
             }
             Ok(0)
         }
