@@ -218,7 +218,9 @@ pub(crate) fn run_daemon(options: &Options) -> Result<u8, String> {
     let tray = build_tray(&engine, if replacement { 5 } else { 1 })?;
     #[cfg(target_os = "windows")]
     set_dialog_parent(tray.window_handle());
-    let autostart = Autostart::new();
+    // The login entry belongs beside the settings it starts: `--config-dir`
+    // used to move the config and leave the autostart entry on the default one.
+    let autostart = Autostart::new(engine.config_path().parent());
     let startup_enabled = autostart.is_enabled();
     tray.set_startup_checked(startup_enabled);
     // A winget upgrade or a download from the releases page leaves the old

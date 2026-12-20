@@ -3,7 +3,7 @@
 
 #[cfg(not(target_os = "windows"))]
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use purelink::APP_NAME;
 
@@ -27,14 +27,18 @@ fn xml_escape(value: &str) -> String {
 pub(crate) struct Autostart {
     name: String,
     exec: PathBuf,
+    /// The config directory in use, so `--config-dir` moves the login entry with
+    /// the settings it belongs to instead of always writing the default one.
+    dir: Option<PathBuf>,
 }
 
 impl Autostart {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(config_dir: Option<&Path>) -> Self {
         let exec = std::env::current_exe().unwrap_or_else(|_| PathBuf::from(APP_NAME));
         Self {
             name: APP_NAME.to_string(),
             exec,
+            dir: config_dir.map(Path::to_path_buf),
         }
     }
 
@@ -214,8 +218,11 @@ impl Autostart {
 
     #[cfg(all(unix, not(target_os = "macos")))]
     fn desktop_path(&self) -> Result<PathBuf, String> {
-        let config_dir = purelink::user_config_dir()
-            .ok_or_else(|| "cannot resolve the user config directory".to_string())?;
+        let config_dir = match &self.dir {
+            Some(dir) => dir.clone(),
+            None => purelink::user_config_dir()
+                .ok_or_else(|| "cannot resolve the user config directory".to_string())?,
+        };
         Ok(config_dir
             .join("autostart")
             .join(format!("{}.desktop", self.name)))
