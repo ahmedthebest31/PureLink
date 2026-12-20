@@ -15,7 +15,7 @@ use crate::platform::quiet_command;
 const LAUNCH_AGENT_LABEL: &str = "com.ahmedsamy.purelink";
 
 /// Escape the characters an XML text node cannot carry raw.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 fn xml_escape(value: &str) -> String {
     value
         .replace('&', "&amp;")
@@ -27,9 +27,62 @@ fn xml_escape(value: &str) -> String {
 pub(crate) struct Autostart {
     name: String,
     exec: PathBuf,
-    /// The config directory in use, so `--config-dir` moves the login entry with
-    /// the settings it belongs to instead of always writing the default one.
-    dir: Option<PathBuf>,
+    /// The config directory in use. It does not move the entry - the XDG spec
+    /// reads only `$XDG_CONFIG_HOME/autostart`, and the Run key and the launch
+    /// agent have fixed homes too - it is passed to the entry as `--config-dir`
+    /// so a login start reads the same settings this process does.
+    config_dir: Option<PathBuf>,
+}
+
+/// The arguments a login entry starts the binary with: the binary, then the
+/// config directory when one was chosen.
+///
+/// Pure so the generated text can be tested without writing anything.
+fn entry_arguments(program: &Path, config_dir: Option<&Path>) -> Vec<String> {
+    let mut arguments = vec![program.display().to_string()];
+    if let Some(dir) = config_dir {
+        arguments.push("--config-dir".to_string());
+        arguments.push(dir.display().to_string());
+    }
+    arguments
+}
+
+/// The `Exec=` value of a desktop entry: every argument quoted, so a path with a
+/// space in it starts what it names.
+fn desktop_exec(program: &Path, config_dir: Option<&Path>) -> String {
+    entry_arguments(program, config_dir)
+        .iter()
+        .map(|argument| format!("\"{argument}\""))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The desktop entry itself, as written to the autostart directory.
+fn desktop_entry(name: &str, program: &Path, config_dir: Option<&Path>) -> String {
+    format!(
+        "[Desktop Entry]\nType=Application\nName={name}\nExec={exec}\nHidden=false\nNoDisplay=false\nX-GNOME-Autostart-enabled=true\n",
+        exec = desktop_exec(program, config_dir)
+    )
+}
+
+/// The value of the Windows Run entry: the same arguments, quoted as one command
+/// line.
+#[cfg(any(target_os = "windows", test))]
+fn run_value(program: &Path, config_dir: Option<&Path>) -> String {
+    entry_arguments(program, config_dir)
+        .iter()
+        .map(|argument| format!("\"{argument}\""))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The `ProgramArguments` block of the launch agent.
+#[cfg(any(target_os = "macos", test))]
+fn plist_arguments(program: &Path, config_dir: Option<&Path>) -> String {
+    entry_arguments(program, config_dir)
+        .iter()
+        .map(|argument| format!("\t\t<string>{}</string>\n", xml_escape(argument)))
+        .collect()
 }
 
 impl Autostart {
@@ -38,7 +91,7 @@ impl Autostart {
         Self {
             name: APP_NAME.to_string(),
             exec,
-            dir: config_dir.map(Path::to_path_buf),
+            config_dir: config_dir.map(Path::to_path_buf),
         }
     }
 
@@ -59,7 +112,7 @@ impl Autostart {
                     "/t",
                     "REG_SZ",
                     "/d",
-                    &format!("\"{}\"", self.exec.display()),
+                    &run_value(&self.exec, self.config_dir.as_deref()),
                     "/f",
                 ])
                 .status()
@@ -107,14 +160,7 @@ impl Autostart {
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent).map_err(|err| err.to_string())?;
             }
-            // The value is quoted: a path with a space in it ("Program Files")
-            // was written bare, and neither the Run key nor the desktop entry
-            // would have started anything.
-            let entry = format!(
-                "[Desktop Entry]\nType=Application\nName={}\nExec=\"{}\"\nHidden=false\nNoDisplay=false\nX-GNOME-Autostart-enabled=true\n",
-                self.name,
-                self.exec.display()
-            );
+            let entry = desktop_entry(&self.name, &self.exec, self.config_dir.as_deref());
             std::fs::write(path, entry).map_err(|err| err.to_string())
         }
     }
@@ -196,14 +242,13 @@ impl Autostart {
              \t<string>{label}</string>\n\
              \t<key>ProgramArguments</key>\n\
              \t<array>\n\
-             \t\t<string>{exe}</string>\n\
-             \t</array>\n\
+             {arguments}\t</array>\n\
              \t<key>RunAtLoad</key>\n\
              \t<true/>\n\
              </dict>\n\
              </plist>\n",
             label = LAUNCH_AGENT_LABEL,
-            exe = xml_escape(&self.exec.display().to_string()),
+            arguments = plist_arguments(&self.exec, self.config_dir.as_deref()),
         )
     }
 
@@ -218,13 +263,78 @@ impl Autostart {
 
     #[cfg(all(unix, not(target_os = "macos")))]
     fn desktop_path(&self) -> Result<PathBuf, String> {
-        let config_dir = match &self.dir {
-            Some(dir) => dir.clone(),
-            None => purelink::user_config_dir()
-                .ok_or_else(|| "cannot resolve the user config directory".to_string())?,
-        };
-        Ok(config_dir
-            .join("autostart")
-            .join(format!("{}.desktop", self.name)))
+        // `$XDG_CONFIG_HOME/autostart`, which is where the session reads startup
+        // entries. A `--config-dir` does not move it: an entry anywhere else is
+        // never read, and the menu then claims a startup item that cannot start.
+        let config_dir = purelink::user_config_dir()
+            .ok_or_else(|| "cannot resolve the user config directory".to_string())?;
+        Ok(desktop_path_in(&config_dir, &self.name))
+    }
+}
+
+/// Where the desktop entry goes, given the config home.
+///
+/// Pure so the answer can be checked without touching a real profile.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn desktop_path_in(config_home: &Path, name: &str) -> PathBuf {
+    config_home
+        .join("autostart")
+        .join(format!("{name}.desktop"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn program() -> PathBuf {
+        PathBuf::from("/opt/PureLink/purelink")
+    }
+
+    #[test]
+    fn a_login_entry_starts_the_binary_and_the_config_directory() {
+        let dir = Path::new("/home/ahmed/.config/PureLink-test");
+        assert_eq!(
+            desktop_exec(&program(), Some(dir)),
+            "\"/opt/PureLink/purelink\" \"--config-dir\" \"/home/ahmed/.config/PureLink-test\""
+        );
+        assert_eq!(
+            run_value(&program(), Some(dir)),
+            "\"/opt/PureLink/purelink\" \"--config-dir\" \"/home/ahmed/.config/PureLink-test\""
+        );
+        assert_eq!(
+            plist_arguments(&program(), Some(dir)),
+            "\t\t<string>/opt/PureLink/purelink</string>\n\t\t<string>--config-dir</string>\n\t\t<string>/home/ahmed/.config/PureLink-test</string>\n"
+        );
+    }
+
+    #[test]
+    fn without_a_config_directory_the_entry_is_the_binary_alone() {
+        assert_eq!(desktop_exec(&program(), None), "\"/opt/PureLink/purelink\"");
+        assert_eq!(run_value(&program(), None), "\"/opt/PureLink/purelink\"");
+        assert_eq!(
+            plist_arguments(&program(), None),
+            "\t\t<string>/opt/PureLink/purelink</string>\n"
+        );
+        let entry = desktop_entry("PureLink", &program(), None);
+        assert!(entry.contains("Exec=\"/opt/PureLink/purelink\"\n"));
+        assert!(entry.starts_with("[Desktop Entry]\nType=Application\n"));
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn the_desktop_entry_lives_in_the_xdg_autostart_directory() {
+        let autostart = Autostart::new(Some(Path::new("/tmp/somewhere-else")));
+        let config_home = purelink::user_config_dir().expect("a config directory");
+        assert_eq!(
+            autostart.desktop_path().expect("a path"),
+            config_home
+                .join("autostart")
+                .join(format!("{APP_NAME}.desktop"))
+        );
+        // A custom config directory does not move the entry: nothing would read it.
+        assert_eq!(
+            desktop_path_in(Path::new("/home/ahmed/.config"), "PureLink"),
+            PathBuf::from("/home/ahmed/.config/autostart/PureLink.desktop")
+        );
     }
 }
