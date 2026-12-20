@@ -364,9 +364,12 @@ pub(crate) fn write_clipboard_for(text: &str, hold: Duration) -> bool {
     #[cfg(not(all(unix, not(target_os = "macos"))))]
     let written = {
         // The other platforms copy the content into the system clipboard, so
-        // there is nothing left to serve once the call returns.
+        // there is nothing left to serve once the call returns. The write is
+        // counted once, below: going through `write_clipboard` counted it twice,
+        // which made the daemon's staleness check think a tool had written after
+        // every copy it made itself.
         let _ = hold;
-        write_clipboard(text)
+        with_clipboard(|clipboard| clipboard.set_text(text.to_string())).is_ok()
     };
     if written {
         WRITES.fetch_add(1, Ordering::Relaxed);
