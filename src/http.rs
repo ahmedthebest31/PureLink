@@ -2,7 +2,12 @@
 //!
 //! Everything that touches the network goes through [`http_request`], so the
 //! timeout, the redirect policy and the response cap are decided in one place.
-//! The whole module is absent on wasm32, where there is no client.
+//!
+//! On wasm32 there is no client: the request helper and the redirect hop are
+//! compiled out, and [`resolve_url`] keeps a stub here that answers
+//! [`Error::Unsupported`](crate::Error::Unsupported). That stub is the reason
+//! this module is not itself gated off wasm32 - a caller there must still find
+//! the function, and be told why it cannot work.
 
 use crate::{Error, Result};
 #[cfg(not(target_arch = "wasm32"))]
