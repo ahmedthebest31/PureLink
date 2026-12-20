@@ -852,6 +852,16 @@ enum Dialog {
     Question,
 }
 
+/// Window handle of the tray, so a dialog belongs to the app instead of
+/// floating over whatever else is on screen.
+#[cfg(target_os = "windows")]
+static DIALOG_PARENT: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+#[cfg(target_os = "windows")]
+fn set_dialog_parent(handle: isize) {
+    DIALOG_PARENT.store(handle, std::sync::atomic::Ordering::Relaxed);
+}
+
 #[cfg(target_os = "windows")]
 fn show_windows_message(title: &str, body: &str, kind: Dialog) -> bool {
     use std::ptr;
@@ -868,15 +878,10 @@ fn show_windows_message(title: &str, body: &str, kind: Dialog) -> bool {
         // The safe answer is the one that changes nothing, so it is the default.
         Dialog::Question => MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
     };
-    // SAFETY: both strings are NUL-terminated UTF-16 buffers that outlive the call.
-    let answer = unsafe {
-        MessageBoxW(
-            ptr::null_mut(),
-            wide_body.as_ptr(),
-            wide_title.as_ptr(),
-            style,
-        )
-    };
+    let parent = DIALOG_PARENT.load(std::sync::atomic::Ordering::Relaxed) as *mut _;
+    // SAFETY: both strings are NUL-terminated UTF-16 buffers that outlive the
+    // call, and the parent is the tray window handle or a null one.
+    let answer = unsafe { MessageBoxW(parent, wide_body.as_ptr(), wide_title.as_ptr(), style) };
     kind == Dialog::Question && answer == IDYES
 }
 
@@ -1221,6 +1226,8 @@ fn run_daemon(options: &Options) -> Result<u8, String> {
     tray::pump();
 
     let tray = Tray::build(&engine).map_err(|err| err.to_string())?;
+    #[cfg(target_os = "windows")]
+    set_dialog_parent(tray.window_handle());
     let autostart = Autostart::new();
     let startup_enabled = autostart.is_enabled();
     tray.set_startup_checked(startup_enabled);
