@@ -929,35 +929,42 @@ pub(crate) fn run_daemon(options: &Options) -> Result<u8, String> {
                     );
                 }
             }
-            Restart::Spawn => match restart_for_clipboard(&engine, &mut lock, paused) {
-                Ok(Handoff::HandedOver) => return Ok(0),
-                // A child was started, so this loss is answered: it is gone, the
-                // lock is back, and the message says what to do.
-                Ok(Handoff::Abandoned) => recovery.record_attempt(),
-                // Nothing was started, so nothing answered this loss. The next
-                // pass tries again, and the user is told what to do meanwhile -
-                // once, because a spawn that keeps failing would otherwise open a
-                // dialog every twenty-five milliseconds.
-                Ok(Handoff::NotStarted) => {
-                    // A spawn that keeps failing - the binary removed or replaced
-                    // under this process, a noexec mount - would otherwise be
-                    // retried on every pass, forty times a second for as long as the
-                    // clipboard stays lost. Three tries, then the loss counts as
-                    // answered and the message stands.
-                    spawn_failures += 1;
-                    if spawn_failures >= 3 {
-                        recovery.record_attempt();
-                    }
-                    if !restart_failed {
-                        restart_failed = true;
-                        message_error(
+            // The sample can be up to a second old, and the promise this branch
+            // keeps is that a restart never goes into a display that is still down.
+            // One more connect() settles it; if the display just went away, the next
+            // pass samples again and decides.
+            Restart::Spawn if display_ready() => {
+                match restart_for_clipboard(&engine, &mut lock, paused) {
+                    Ok(Handoff::HandedOver) => return Ok(0),
+                    // A child was started, so this loss is answered: it is gone, the
+                    // lock is back, and the message says what to do.
+                    Ok(Handoff::Abandoned) => recovery.record_attempt(),
+                    // Nothing was started, so nothing answered this loss. The next
+                    // pass tries again, and the user is told what to do meanwhile -
+                    // once, because a spawn that keeps failing would otherwise open a
+                    // dialog every twenty-five milliseconds.
+                    Ok(Handoff::NotStarted) => {
+                        // A spawn that keeps failing - the binary removed or replaced
+                        // under this process, a noexec mount - would otherwise be
+                        // retried on every pass, forty times a second for as long as the
+                        // clipboard stays lost. Three tries, then the loss counts as
+                        // answered and the message stands.
+                        spawn_failures += 1;
+                        if spawn_failures >= 3 {
+                            recovery.record_attempt();
+                        }
+                        if !restart_failed {
+                            restart_failed = true;
+                            message_error(
                             "PureLink",
                             "PureLink could not restart to reconnect to the clipboard. Quit it and start it again.",
                         );
+                        }
                     }
+                    Err(err) => return Err(err),
                 }
-                Err(err) => return Err(err),
-            },
+            }
+            Restart::Spawn => {}
         }
 
         // The display has not come back and a restart cannot happen: stop holding
