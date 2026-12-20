@@ -246,7 +246,29 @@ enum ClipboardDone {
     Cleaned {
         original: String,
         result: CleanResult,
+        outcome: CleanOutcome,
     },
+}
+
+/// What happened to the cleaned text.
+///
+/// The write is decided on the worker, after the clean and before it: a clean can
+/// take seconds (Unshorten is a HEAD and then a GET), and a link copied while it
+/// ran is the user's newest one. Writing the old result over it destroyed that
+/// copy - it never reached the clipboard as anything but the previous link, and
+/// the next poll then saw the cleaned old text and had nothing to do.
+enum CleanOutcome {
+    /// The clipboard still held the text the clean came from, and the result is
+    /// on it now.
+    Written,
+    /// The clipboard refused the write. It still holds the original.
+    Refused,
+    /// Cleaning changed nothing, so nothing was written.
+    Unchanged,
+    /// The clipboard holds something else now: a copy landed while the clean ran,
+    /// or it could not be read. Nothing was written and the next poll cleans what
+    /// is really there.
+    Replaced,
 }
 
 /// Notices the daemon main loop shows on behalf of worker threads.
@@ -440,9 +462,27 @@ pub(crate) fn run_daemon(options: &Options) -> Result<u8, String> {
                 ClipboardJob::Read => ClipboardDone::Read(read_clipboard_state()),
                 ClipboardJob::Clean(text) => {
                     let result = worker_engine.clean(&text);
+                    // Confirm and write here, not in the loop: the loop must never
+                    // block on arboard, and the answer the user cares about is
+                    // whether the clipboard still holds what was cleaned.
+                    let outcome = if result.text == text {
+                        CleanOutcome::Unchanged
+                    } else {
+                        match read_clipboard_state() {
+                            ClipboardRead::Text(current) if current == text => {
+                                if write_clipboard(&result.text) {
+                                    CleanOutcome::Written
+                                } else {
+                                    CleanOutcome::Refused
+                                }
+                            }
+                            _ => CleanOutcome::Replaced,
+                        }
+                    };
                     ClipboardDone::Cleaned {
                         original: text,
                         result,
+                        outcome,
                     }
                 }
             };
@@ -596,43 +636,46 @@ pub(crate) fn run_daemon(options: &Options) -> Result<u8, String> {
                         }
                     }
                 }
-                ClipboardDone::Cleaned { original, result } => {
-                    if answer_is_stale(clipboard_writes(), job_writes) {
-                        // A tool wrote while the clean was running: its result is
-                        // the clipboard now.
-                    } else if result.text != original {
-                        if write_clipboard(&result.text) {
-                            last_text = result.text.clone();
-                            refused_writes = 0;
-                            clipboard_warned = false;
-                            tray.sync_history(&engine.config().history);
-                            if engine.config().sound {
-                                beep();
-                            }
-                        } else {
-                            // The write was refused, so the raw link is still on
-                            // the clipboard: leave `last_text` alone and try again
-                            // on the next ticks. Recording it as seen instead gave
-                            // up the cleaning for good.
-                            refused_writes += 1;
-                            if refused_writes >= WRITE_ATTEMPTS {
-                                // Refused for a few seconds on end: accept the raw
-                                // text so the loop stops rewriting at a clipboard
-                                // that will not take it.
-                                last_text = original;
-                            }
-                            if !clipboard_warned {
-                                clipboard_warned = true;
-                                message_error(
-                                    "Clipboard",
-                                    "The cleaned link could not be written back: another program is holding the clipboard.",
-                                );
-                            }
+                ClipboardDone::Cleaned {
+                    original,
+                    result,
+                    outcome,
+                } => match outcome {
+                    // A copy landed while the clean ran. It is the user's newest
+                    // link and it is untouched on the clipboard; `last_text` stays
+                    // where it was, so the next poll reads it as new and cleans it.
+                    CleanOutcome::Replaced => {}
+                    CleanOutcome::Unchanged => last_text = original,
+                    CleanOutcome::Written => {
+                        last_text = result.text.clone();
+                        refused_writes = 0;
+                        clipboard_warned = false;
+                        tray.sync_history(&engine.config().history);
+                        if engine.config().sound {
+                            beep();
                         }
-                    } else {
-                        last_text = original;
                     }
-                }
+                    CleanOutcome::Refused => {
+                        // The write was refused, so the raw link is still on the
+                        // clipboard: leave `last_text` alone and try again on the
+                        // next ticks. Recording it as seen instead gave up the
+                        // cleaning for good.
+                        refused_writes += 1;
+                        if refused_writes >= WRITE_ATTEMPTS {
+                            // Refused for a few seconds on end: accept the raw text
+                            // so the loop stops rewriting at a clipboard that will
+                            // not take it.
+                            last_text = original;
+                        }
+                        if !clipboard_warned {
+                            clipboard_warned = true;
+                            message_error(
+                                "Clipboard",
+                                "The cleaned link could not be written back: another program is holding the clipboard.",
+                            );
+                        }
+                    }
+                },
             }
         }
 
