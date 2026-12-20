@@ -663,7 +663,7 @@ impl Engine {
 
         let host = host_with_port(&url);
         for ignored in &snapshot.ignore_list {
-            if !ignored.is_empty() && host.contains(ignored.as_str()) {
+            if !ignored.is_empty() && host_matches(&host, ignored) {
                 return (
                     CleanResult {
                         text: input.to_string(),
@@ -2576,6 +2576,15 @@ mod tests {
             .expect("saved");
         let input = "https://corp.internal/wiki?utm_campaign=q4";
         assert_eq!(engine.clean_text(input), input);
+        // A name that merely contains the entry is a different site.
+        let lookalike = "https://notcorp.internal/wiki?utm_campaign=q4";
+        assert_eq!(
+            engine.clean_text(lookalike),
+            "https://notcorp.internal/wiki"
+        );
+        // A real subdomain of an ignored domain is still ignored.
+        let subdomain = "https://wiki.corp.internal/x?utm_campaign=q4";
+        assert_eq!(engine.clean_text(subdomain), subdomain);
     }
 
     #[test]
