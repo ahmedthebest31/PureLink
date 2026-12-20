@@ -986,7 +986,21 @@ fn copy_wide(destination: &mut [u16], value: &str) {
 
 // -------------------------------------------------------------- autostart
 
-/// Startup registration: an XDG desktop entry on Unix, a Run key on Windows.
+/// The launchd label of the macOS login item.
+#[cfg(target_os = "macos")]
+const LAUNCH_AGENT_LABEL: &str = "com.ahmedsamy.purelink";
+
+/// Escape the characters an XML text node cannot carry raw.
+#[cfg(target_os = "macos")]
+fn xml_escape(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+/// Startup registration: a launchd agent on macOS, an XDG desktop entry on the
+/// other Unix systems, a Run key on Windows.
 struct Autostart {
     name: String,
     exec: PathBuf,
@@ -1029,7 +1043,38 @@ impl Autostart {
                 Err("reg add failed".to_string())
             }
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "macos")]
+        {
+            // macOS does not read XDG autostart entries at all; the launchd
+            // agent is the only mechanism that starts a login item, so the old
+            // desktop file was a silent no-op that still reported success.
+            let path = self.plist_path()?;
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).map_err(|err| err.to_string())?;
+            }
+            let contents = self.launch_agent();
+            if std::fs::read_to_string(&path).ok().as_deref() == Some(contents.as_str()) {
+                // Already installed and pointing at this binary: nothing to do,
+                // and re-loading a loaded agent is an error launchd reports.
+                return Ok(());
+            }
+            std::fs::write(&path, &contents).map_err(|err| err.to_string())?;
+            let status = quiet_command("launchctl")
+                .arg("load")
+                .arg("-w")
+                .arg(&path)
+                .status()
+                .map_err(|err| err.to_string())?;
+            if status.success() {
+                Ok(())
+            } else {
+                // A plist launchd will not load is not a startup entry; do not
+                // leave one behind that pretends to be.
+                let _ = std::fs::remove_file(&path);
+                Err("launchctl could not load the launch agent".to_string())
+            }
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
         {
             let path = self.desktop_path()?;
             if let Some(parent) = path.parent() {
@@ -1057,7 +1102,21 @@ impl Autostart {
                 Err("reg delete failed".to_string())
             }
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "macos")]
+        {
+            let path = self.plist_path()?;
+            let _ = quiet_command("launchctl")
+                .arg("unload")
+                .arg("-w")
+                .arg(&path)
+                .status();
+            match std::fs::remove_file(path) {
+                Ok(()) => Ok(()),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(err) => Err(err.to_string()),
+            }
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
         {
             let path = self.desktop_path()?;
             match std::fs::remove_file(path) {
@@ -1079,7 +1138,14 @@ impl Autostart {
                 Err(_) => false,
             }
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "macos")]
+        {
+            match self.plist_path() {
+                Ok(path) => path.exists(),
+                Err(_) => false,
+            }
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
         {
             match self.desktop_path() {
                 Ok(path) => path.exists(),
@@ -1088,7 +1154,39 @@ impl Autostart {
         }
     }
 
-    #[cfg(not(target_os = "windows"))]
+    /// The launchd agent that starts PureLink at login.
+    #[cfg(target_os = "macos")]
+    fn launch_agent(&self) -> String {
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+             <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+             <plist version=\"1.0\">\n\
+             <dict>\n\
+             \t<key>Label</key>\n\
+             \t<string>{label}</string>\n\
+             \t<key>ProgramArguments</key>\n\
+             \t<array>\n\
+             \t\t<string>{exe}</string>\n\
+             \t</array>\n\
+             \t<key>RunAtLoad</key>\n\
+             \t<true/>\n\
+             </dict>\n\
+             </plist>\n",
+            label = LAUNCH_AGENT_LABEL,
+            exe = xml_escape(&self.exec.display().to_string()),
+        )
+    }
+
+    #[cfg(target_os = "macos")]
+    fn plist_path(&self) -> Result<PathBuf, String> {
+        let home = std::env::var_os("HOME").ok_or_else(|| "cannot resolve HOME".to_string())?;
+        Ok(PathBuf::from(home)
+            .join("Library")
+            .join("LaunchAgents")
+            .join(format!("{LAUNCH_AGENT_LABEL}.plist")))
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
     fn desktop_path(&self) -> Result<PathBuf, String> {
         let config_dir = purelink::user_config_dir()
             .ok_or_else(|| "cannot resolve the user config directory".to_string())?;
