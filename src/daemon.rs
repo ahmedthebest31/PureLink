@@ -692,6 +692,9 @@ pub(crate) fn run_daemon(options: &Options) -> Result<u8, String> {
     // holding is retried for a moment and then let go.
     let mut refused_writes = 0u32;
     let mut next_sync = Instant::now() + Duration::from_millis(250);
+    // Whether the display answers, sampled once a second rather than every pass.
+    let mut display_ready_now = display_ready();
+    let mut next_display_check = Instant::now() + Duration::from_secs(1);
 
     loop {
         tray::pump();
@@ -884,7 +887,12 @@ pub(crate) fn run_daemon(options: &Options) -> Result<u8, String> {
         // A display restart takes the clipboard connection with it, and arboard
         // cannot rebuild it inside this process. A new process can, and it
         // rebuilds the tray as well - the same restart broke that too.
-        let display_ready_now = display_ready();
+        // Once a second is enough for a display that comes and goes, and it keeps
+        // the loop from opening a socket to the X server forty times a second.
+        if Instant::now() >= next_display_check {
+            next_display_check = Instant::now() + Duration::from_secs(1);
+            display_ready_now = display_ready();
+        }
         match recovery.decide(
             clipboard_worked,
             display_ready_now,
