@@ -1121,8 +1121,14 @@ impl Engine {
             // dropbox.com URL used to get `?dl=1`, so a pricing page came back
             // with a parameter that means nothing on it.
             let dropbox_path = target.url.path();
+            // `/scl/fi/` and `/scl/fo/` are the share-link shapes Dropbox has handed
+            // out by default for years - a file and a folder - and `dl=1` works on
+            // them. They were missing, so the commonest Dropbox link a user copies
+            // came back untouched while the README promised a direct download.
             if host_matches(&target.host, "dropbox.com")
-                && (dropbox_path.starts_with("/s/") || dropbox_path.starts_with("/sh/"))
+                && (dropbox_path.starts_with("/s/")
+                    || dropbox_path.starts_with("/sh/")
+                    || dropbox_path.starts_with("/scl/"))
             {
                 set_query_pair(&mut target.pairs, "dl", "1");
                 notes.push("rewrote the Dropbox link for a direct download".to_string());
@@ -3388,6 +3394,20 @@ mod tests {
                 .text,
             "https://www.dropbox.com/s/abc/report.pdf?dl=1"
         );
+        // The share-link shape Dropbox has used by default for years, with its
+        // token: a file and a folder.
+        assert_eq!(
+            engine
+                .clean("https://www.dropbox.com/scl/fi/x/y.pdf?rlkey=k&dl=0")
+                .text,
+            "https://www.dropbox.com/scl/fi/x/y.pdf?rlkey=k&dl=1"
+        );
+        assert_eq!(
+            engine
+                .clean("https://www.dropbox.com/scl/fo/abc/DEF?rlkey=k&dl=0")
+                .text,
+            "https://www.dropbox.com/scl/fo/abc/DEF?rlkey=k&dl=1"
+        );
     }
 
     #[test]
@@ -3505,6 +3525,12 @@ mod tests {
                 .clean("https://www.dropbox.com/sh/abc/report.pdf")
                 .text,
             "https://www.dropbox.com/sh/abc/report.pdf?dl=1"
+        );
+        assert_eq!(
+            engine
+                .clean("https://www.dropbox.com/scl/fi/x/y.pdf?rlkey=k")
+                .text,
+            "https://www.dropbox.com/scl/fi/x/y.pdf?rlkey=k&dl=1"
         );
         // A marketing page is not a share and gets no download flag.
         assert_eq!(
