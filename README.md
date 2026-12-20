@@ -73,11 +73,19 @@ The Go implementation is not lost: it is preserved on the `legacy-go` branch and
 
 ## Architecture
 
-One library, one binary, nine files:
+One library, one binary, seventeen files: nine in the library, seven in the binary, and the Windows resource script.
 
 | Path | Responsibility |
 | --- | --- |
-| `src/lib.rs` | The engine: `Config`, the `Engine` struct, URL cleaning rules, smart commands, link transformers, developer tools, the rules updater, the release checker. Unit tests live in the same file. |
+| `src/lib.rs` | Constants, the error type, and the re-exports that make up the crate's public surface |
+| `src/engine.rs` | `Engine`: the object that owns the state, the rules and the pipeline, and the cleaning rules it applies |
+| `src/clean.rs` | The pipeline itself: one link in, one result out, and the steps that get there |
+| `src/rules.rs` | The tracking-rule set, the bundled copy, and when the next refresh is due |
+| `src/config.rs` | `Config` and the files it lives in: reading, parsing and writing them, and the OS config directory |
+| `src/state.rs` | The state behind the lock, and the snapshot a cleaning run reads from it |
+| `src/http.rs` | The request helper and the short-link hop on top of it |
+| `src/text.rs` | Encoders, decoders and the small transforms the commands and the pipeline share |
+| `src/tests.rs` | The engine's unit tests, kept out of the code they test |
 | `src/cli.rs` | Argument parsing and the one-shot and piped modes |
 | `src/daemon.rs` | The tray daemon: single-instance lock, clipboard watcher, menu dispatch, updater workers |
 | `src/session.rs` | What a run needs before it does anything: the parsed options and the engine |
@@ -86,6 +94,8 @@ One library, one binary, nine files:
 | `src/tray.rs` | Tray icon, menu model, platform event pump |
 | `src/main.rs` | Entry point: hands the arguments to the CLI layer |
 | `build.rs` | Windows only: embeds `icon.ico` and the version resource into the `.exe` |
+
+The library modules depend one way: `engine` uses the pipeline, the rules, the state, the config, the text tools and the HTTP client; none of them uses `engine`. `lib.rs` holds no logic, so the shape of the crate is visible in one screen.
 
 `Cargo.toml` declares three kinds of build target:
 
