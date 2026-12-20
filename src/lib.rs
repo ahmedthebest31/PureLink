@@ -268,13 +268,6 @@ impl Default for Config {
     }
 }
 
-/// Read a config file the way the Go loader did.
-///
-/// A key that is absent keeps its default. So does a key that is present as
-/// `null`: the Go encoder writes `null` for an empty slice, so a config written
-/// by v3.0.0 carries `"history": null`, and the struct that decoded it kept the
-/// value it already had. Both cases are handled here by dropping the null keys
-/// before serde fills in the defaults.
 /// Read the config file if it is there and readable.
 ///
 /// `None` covers both "no file yet" and "the file is not valid", and in both
@@ -285,6 +278,13 @@ fn read_config_file(path: &Path) -> Option<Config> {
     parse_config(&text).ok()
 }
 
+/// Parse a config file the way the Go loader did.
+///
+/// A key that is absent keeps its default. So does a key that is present as
+/// `null`: the Go encoder writes `null` for an empty slice, so a config written
+/// by v3.0.0 carries `"history": null`, and the struct that decoded it kept the
+/// value it already had. Both cases are handled here by dropping the null keys
+/// before serde fills in the defaults.
 fn parse_config(text: &str) -> std::result::Result<Config, serde_json::Error> {
     let mut value: JsonValue = serde_json::from_str(text)?;
     if let JsonValue::Object(map) = &mut value {
