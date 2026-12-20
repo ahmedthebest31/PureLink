@@ -42,6 +42,20 @@ jobs:
       - name: Tests
         run: cargo test --all-targets --locked
 
+      # A doc link that no longer resolves, or one that resolves twice, fails
+      # nothing else in this job: `cargo test` runs the doc test, not the doc
+      # build, and a broken link is a warning there. Both builds are here so the
+      # docs cannot rot the way they did after the module split.
+      - name: Docs
+        run: RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --locked
+
+      # The wasm32 half of the library is compiled out of the host build, so a
+      # link to an item that does not exist on that target - or a link on a
+      # private item - only fails here. --document-private-items is what makes
+      # the private ones visible to the check at all.
+      - name: Docs (wasm32)
+        run: RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --document-private-items --locked --target wasm32-unknown-unknown
+
       # check passes with warnings, and the wasm32-only imports a module split
       # leaves behind are exactly that: warnings on a target nothing else builds.
       # Clippy with -D warnings is what makes them fail.
