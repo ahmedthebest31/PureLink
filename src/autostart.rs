@@ -14,6 +14,9 @@ use crate::platform::quiet_command;
 #[cfg(target_os = "macos")]
 const LAUNCH_AGENT_LABEL: &str = "com.ahmedsamy.purelink";
 
+/// The argument every login entry passes, so a start at login is recognisable.
+const STARTUP_ARGUMENT: &str = "--startup";
+
 /// Escape the characters an XML text node cannot carry raw.
 #[cfg(any(target_os = "macos", test))]
 fn xml_escape(value: &str) -> String {
@@ -37,12 +40,17 @@ pub(crate) struct Autostart {
     config_dir: Option<PathBuf>,
 }
 
-/// The arguments a login entry starts the binary with: the binary, then the
-/// config directory when one was chosen.
+/// The arguments a login entry starts the binary with: the binary, the marker
+/// that says this start came from the login entry, and the config directory
+/// when one was chosen.
+///
+/// The marker is what keeps a login start quiet: a copy started at login that
+/// finds PureLink already running exits without a dialog, while a copy a person
+/// started says so. Without it the two are the same command line.
 ///
 /// Pure so the generated text can be tested without writing anything.
 fn entry_arguments(program: &Path, config_dir: Option<&Path>) -> Vec<String> {
-    let mut arguments = vec![program.display().to_string()];
+    let mut arguments = vec![program.display().to_string(), STARTUP_ARGUMENT.to_string()];
     if let Some(dir) = config_dir {
         arguments.push("--config-dir".to_string());
         arguments.push(dir.display().to_string());
@@ -349,28 +357,34 @@ mod tests {
         let dir = Path::new("/home/ahmed/.config/PureLink-test");
         assert_eq!(
             desktop_exec(&program(), Some(dir)),
-            "\"/opt/PureLink/purelink\" \"--config-dir\" \"/home/ahmed/.config/PureLink-test\""
+            "\"/opt/PureLink/purelink\" \"--startup\" \"--config-dir\" \"/home/ahmed/.config/PureLink-test\""
         );
         assert_eq!(
             run_value(&program(), Some(dir)),
-            "\"/opt/PureLink/purelink\" \"--config-dir\" \"/home/ahmed/.config/PureLink-test\""
+            "\"/opt/PureLink/purelink\" \"--startup\" \"--config-dir\" \"/home/ahmed/.config/PureLink-test\""
         );
         assert_eq!(
             plist_arguments(&program(), Some(dir)),
-            "\t\t<string>/opt/PureLink/purelink</string>\n\t\t<string>--config-dir</string>\n\t\t<string>/home/ahmed/.config/PureLink-test</string>\n"
+            "\t\t<string>/opt/PureLink/purelink</string>\n\t\t<string>--startup</string>\n\t\t<string>--config-dir</string>\n\t\t<string>/home/ahmed/.config/PureLink-test</string>\n"
         );
     }
 
     #[test]
-    fn without_a_config_directory_the_entry_is_the_binary_alone() {
-        assert_eq!(desktop_exec(&program(), None), "\"/opt/PureLink/purelink\"");
-        assert_eq!(run_value(&program(), None), "\"/opt/PureLink/purelink\"");
+    fn without_a_config_directory_the_entry_is_the_binary_and_the_marker() {
+        assert_eq!(
+            desktop_exec(&program(), None),
+            "\"/opt/PureLink/purelink\" \"--startup\""
+        );
+        assert_eq!(
+            run_value(&program(), None),
+            "\"/opt/PureLink/purelink\" \"--startup\""
+        );
         assert_eq!(
             plist_arguments(&program(), None),
-            "\t\t<string>/opt/PureLink/purelink</string>\n"
+            "\t\t<string>/opt/PureLink/purelink</string>\n\t\t<string>--startup</string>\n"
         );
         let entry = desktop_entry("PureLink", &program(), None);
-        assert!(entry.contains("Exec=\"/opt/PureLink/purelink\"\n"));
+        assert!(entry.contains("Exec=\"/opt/PureLink/purelink\" \"--startup\"\n"));
         assert!(entry.starts_with("[Desktop Entry]\nType=Application\n"));
     }
 
@@ -397,13 +411,13 @@ mod tests {
         let dir = Path::new(r#"/home/ahmed/50% "quoted" $HOME `date` back\slash"#);
         assert_eq!(
             desktop_exec(&program(), Some(dir)),
-            r#""/opt/PureLink/purelink" "--config-dir" "/home/ahmed/50%% \\"quoted\\" \\$HOME \\`date\\` back\\\\slash""#
+            r#""/opt/PureLink/purelink" "--startup" "--config-dir" "/home/ahmed/50%% \\"quoted\\" \\$HOME \\`date\\` back\\\\slash""#
         );
         // The Run key is a Windows command line: no field codes and no second
         // escape level, so only the quoting applies.
         assert_eq!(
             run_value(&program(), Some(dir)),
-            r#""/opt/PureLink/purelink" "--config-dir" "/home/ahmed/50% "quoted" $HOME `date` back\slash""#
+            r#""/opt/PureLink/purelink" "--startup" "--config-dir" "/home/ahmed/50% "quoted" $HOME `date` back\slash""#
         );
     }
 

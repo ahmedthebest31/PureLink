@@ -79,6 +79,59 @@ struct InstanceLock {
     file: std::fs::File,
 }
 
+/// What the copy holding the single-instance lock left behind for the next one.
+pub(crate) struct RunningCopy {
+    /// The executable the lock file names, when it names one.
+    pub(crate) exe: Option<PathBuf>,
+    /// The settings folder both copies read.
+    pub(crate) config_dir: PathBuf,
+}
+
+/// The copy that holds the lock, as the losing process can see it.
+///
+/// Best effort by design: a copy that does not record itself - an older build,
+/// or a lock file someone emptied - still gives the settings folder back, and the
+/// caller says the path is unknown instead of inventing one.
+pub(crate) fn running_copy(options: &Options) -> Option<RunningCopy> {
+    let engine = match &options.config_dir {
+        Some(dir) => Engine::with_dir(dir.clone()),
+        None => Engine::new(),
+    }
+    .ok()?;
+    let config_dir = engine.config_path().parent()?.to_path_buf();
+    let exe = read_lock_owner(&config_dir.join(LOCK_FILE_NAME));
+    Some(RunningCopy { exe, config_dir })
+}
+
+/// The executable named in the lock file, if any.
+fn read_lock_owner(path: &Path) -> Option<PathBuf> {
+    let text = std::fs::read_to_string(path).ok()?;
+    text.lines()
+        .find_map(|line| line.strip_prefix("exe="))
+        .map(PathBuf::from)
+}
+
+/// Record who holds the lock, so the next copy can name it.
+///
+/// The file is open and locked before this runs, and writing through the handle
+/// that holds the lock is what its owner may do. Every failure is ignored: a copy
+/// that cannot say who it is still holds the lock, and the next one then reports
+/// the path as unknown rather than losing the rest of the message.
+fn record_lock_owner(file: &std::fs::File) {
+    use std::io::{Seek, SeekFrom, Write};
+    let mut handle = file;
+    let mut text = format!("pid={}\n", std::process::id());
+    if let Ok(exe) = std::env::current_exe() {
+        text.push_str("exe=");
+        text.push_str(&exe.display().to_string());
+        text.push('\n');
+    }
+    let _ = handle.set_len(0);
+    let _ = handle.seek(SeekFrom::Start(0));
+    let _ = handle.write_all(text.as_bytes());
+    let _ = handle.flush();
+}
+
 fn acquire_lock(engine: &Engine) -> Result<InstanceLock, String> {
     let path = engine
         .config_path()
@@ -95,6 +148,7 @@ fn acquire_lock(engine: &Engine) -> Result<InstanceLock, String> {
     let already_running = || ALREADY_RUNNING.to_string();
     if std::env::var_os(RESTART_ENV).is_none() {
         file.try_lock_exclusive().map_err(|_| already_running())?;
+        record_lock_owner(&file);
         return Ok(InstanceLock { file });
     }
 
@@ -103,7 +157,10 @@ fn acquire_lock(engine: &Engine) -> Result<InstanceLock, String> {
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
         match file.try_lock_exclusive() {
-            Ok(()) => return Ok(InstanceLock { file }),
+            Ok(()) => {
+                record_lock_owner(&file);
+                return Ok(InstanceLock { file });
+            }
             Err(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(100)),
             Err(_) => return Err(already_running()),
         }
