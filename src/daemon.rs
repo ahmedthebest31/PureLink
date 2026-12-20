@@ -378,6 +378,8 @@ fn handle_action(
     paused: &mut bool,
     last_text: &mut String,
 ) -> Option<u8> {
+    // One owner decides whether a tool rings, and it reads the setting once.
+    let sound = engine.config().sound;
     match action {
         Action::TogglePause => {
             *paused = !*paused;
@@ -397,22 +399,17 @@ fn handle_action(
                 }
             }
         }
-        Action::WhatsApp => {
-            if let Some(text) = read_clipboard() {
-                if let Ok(link) = whatsapp_link(&text) {
-                    write_clipboard(&link);
-                    beep();
-                }
-            }
-        }
-        Action::Telegram => {
-            if let Some(text) = read_clipboard() {
-                if let Ok(link) = telegram_link(&text) {
-                    write_clipboard(&link);
-                    beep();
-                }
-            }
-        }
+        // Both go through the same delivery as the developer tools: a clipboard
+        // that is not a number or a username used to produce nothing at all, so
+        // the click looked broken.
+        Action::WhatsApp => deliver_to_clipboard(
+            clipboard_text().and_then(|text| whatsapp_link(&text).map_err(|err| err.to_string())),
+            sound,
+        ),
+        Action::Telegram => deliver_to_clipboard(
+            clipboard_text().and_then(|text| telegram_link(&text).map_err(|err| err.to_string())),
+            sound,
+        ),
         Action::UpdateFilters => spawn_rules_update(Arc::clone(engine), sender.clone()),
         Action::CheckUpdates => spawn_update_check(Arc::clone(engine), sender.clone(), false, true),
         Action::ReleaseNotes => {
@@ -454,37 +451,49 @@ fn handle_action(
             toggle_flag(engine, |config| &mut config.wsl_mode, true);
             tray.sync(&engine.config());
         }
-        Action::ConvertWsl => deliver_to_clipboard(clipboard_text().and_then(|text| {
-            let converted = convert_to_wsl(&text);
-            if converted != text {
-                return Ok(converted);
-            }
-            // Only claim it is already converted when it really is: every word
-            // on the clipboard used to be told it was a WSL path.
-            if is_wsl_path(&text) {
-                Err("That text is already a WSL path.".to_string())
-            } else {
-                Err("That text is not a Windows path, so there is nothing to convert.".to_string())
-            }
-        })),
+        Action::ConvertWsl => deliver_to_clipboard(
+            clipboard_text().and_then(|text| {
+                let converted = convert_to_wsl(&text);
+                if converted != text {
+                    return Ok(converted);
+                }
+                // Only claim it is already converted when it really is: every word
+                // on the clipboard used to be told it was a WSL path.
+                if is_wsl_path(&text) {
+                    Err("That text is already a WSL path.".to_string())
+                } else {
+                    Err(
+                        "That text is not a Windows path, so there is nothing to convert."
+                            .to_string(),
+                    )
+                }
+            }),
+            sound,
+        ),
         Action::Base64Encode => {
-            deliver_to_clipboard(clipboard_text().map(|text| encode_base64(&text)))
+            deliver_to_clipboard(clipboard_text().map(|text| encode_base64(&text)), sound)
         }
         Action::Base64Decode => deliver_to_clipboard(
             clipboard_text().and_then(|text| decode_base64(&text).map_err(|err| err.to_string())),
+            sound,
         ),
-        Action::GenerateUuid => deliver_to_clipboard(Ok(generate_uuid())),
-        Action::UrlEncode => deliver_to_clipboard(clipboard_text().map(|text| url_encode(&text))),
+        Action::GenerateUuid => deliver_to_clipboard(Ok(generate_uuid()), sound),
+        Action::UrlEncode => {
+            deliver_to_clipboard(clipboard_text().map(|text| url_encode(&text)), sound)
+        }
         Action::UrlDecode => deliver_to_clipboard(
             clipboard_text().and_then(|text| url_decode(&text).map_err(|err| err.to_string())),
+            sound,
         ),
         Action::FormatJson => deliver_to_clipboard(
             clipboard_text().and_then(|text| format_json(&text).map_err(|err| err.to_string())),
+            sound,
         ),
-        Action::UnixTimestamp => deliver_to_clipboard(Ok(unix_timestamp())),
+        Action::UnixTimestamp => deliver_to_clipboard(Ok(unix_timestamp()), sound),
         Action::DecodeJwt => deliver_to_clipboard(
             clipboard_text()
                 .and_then(|text| decode_jwt_payload(&text).map_err(|err| err.to_string())),
+            sound,
         ),
         Action::ToggleSound => {
             toggle_flag(engine, |config| &mut config.sound, true);
