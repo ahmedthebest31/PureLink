@@ -220,6 +220,8 @@ Options, accepted before or after the subcommand:
 
 Exit codes: `0` success, `1` failure, `2` usage error.
 
+One caveat on `--copy` while the tray is running. The copy belongs to the command that made it, and on X11 without a clipboard manager it is gone once the command exits - including `purelink clean --clipboard --copy`, which is the example above. The tray's own tools do not have this problem: they copy from a process that stays alive. If you need a copy that outlives the command, use the tray.
+
 ### Smart commands
 
 Type one of these on the clipboard, pass it to `purelink clean`, or run it with `purelink command`. They fire only at the start of the text. The tray's **Clipboard Commands** toggle (config key `enable_clipboard_commands`) turns them off for the clipboard and for `clean`; `purelink command` always runs, because asking for it is explicit.
