@@ -731,7 +731,12 @@ impl Engine {
             });
         }
 
-        if !trimmed.starts_with("http") {
+        // The scheme is case-insensitive (RFC 3986): `HTTPS://` and `Http://`
+        // are the same scheme, and `Url::parse` accepts both.
+        if !trimmed
+            .get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http"))
+        {
             return Step::Done(CleanResult {
                 text: input.to_string(),
                 kind: CleanKind::Unchanged,
@@ -2988,6 +2993,37 @@ mod tests {
         engine.clean("!upper hello");
         engine.clean(r"C:\Users\ahmed\file.txt");
         assert_eq!(engine.config().total_cleaned, 2);
+    }
+
+    #[test]
+    fn the_scheme_is_matched_without_regard_to_case() {
+        let (_dir, engine) = test_engine();
+        // A plain link, a Shorts link and a redirect wrapper, each in the
+        // shapes a browser or a chat client may hand over.
+        assert_eq!(
+            engine.clean("HTTPS://example.com/a?utm_source=x").text,
+            "https://example.com/a"
+        );
+        assert_eq!(
+            engine.clean("Http://example.com/a?utm_source=x").text,
+            "http://example.com/a"
+        );
+        assert_eq!(
+            engine
+                .clean("HTTPS://WWW.YOUTUBE.COM/shorts/dQw4w9WgXcQ?si=track")
+                .text,
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+        );
+        assert_eq!(
+            engine
+                .clean(
+                    "HTTPS://WWW.GOOGLE.COM/url?q=https%3A%2F%2Fexample.com%2Fa%3Futm_source%3Dx"
+                )
+                .text,
+            "https://example.com/a"
+        );
+        // Mixed case is still not a link when the word is not the scheme.
+        assert_eq!(engine.clean("Http something").text, "Http something");
     }
 
     #[test]
