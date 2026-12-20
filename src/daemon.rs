@@ -301,7 +301,13 @@ pub(crate) fn run_daemon(options: &Options) -> Result<u8, String> {
         // one and gets on with the loop; this is where the answer is handled.
         if let Ok(read) = read_done.try_recv() {
             reading = false;
-            clipboard_worked |= !matches!(read, ClipboardRead::Lost);
+            if !matches!(read, ClipboardRead::Lost) && !clipboard_worked {
+                // The clipboard works in this process, so the replacement has
+                // proved itself: the marker that stops a restart loop is cleared
+                // and a display restart an hour from now can be recovered too.
+                clipboard_worked = true;
+                std::env::remove_var(CLIPBOARD_RESTART_ENV);
+            }
             if let ClipboardRead::Lost = read {
                 clipboard_lost = true;
             }
@@ -413,12 +419,43 @@ fn restart_for_clipboard() -> bool {
     let Ok(exe) = std::env::current_exe() else {
         return false;
     };
-    ProcessCommand::new(exe)
+    let mut command = ProcessCommand::new(exe);
+    command
         .args(std::env::args_os().skip(1))
         .env(RESTART_ENV, "1")
-        .env(CLIPBOARD_RESTART_ENV, "1")
-        .spawn()
-        .is_ok()
+        .env(CLIPBOARD_RESTART_ENV, "1");
+    // A session bus in an abstract socket belongs to whatever launched this
+    // process and dies with it, so passing it on hands the replacement a bus that
+    // is already gone. The login session's bus has a path under XDG_RUNTIME_DIR,
+    // and that one is worth passing on.
+    let bus_is_ours = std::env::var_os("DBUS_SESSION_BUS_ADDRESS")
+        .map(|address| !address.to_string_lossy().contains("unix:path="))
+        .unwrap_or(false);
+    if bus_is_ours {
+        command.env_remove("DBUS_SESSION_BUS_ADDRESS");
+    }
+    let Ok(mut child) = command.spawn() else {
+        return false;
+    };
+    // Give the replacement time to get past its own start before this process
+    // gives up the lock. A restart that leaves nothing running is worse than a
+    // watcher that has stopped watching: the user has no tray and no way back
+    // except a manual start.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                message_error(
+                    "PureLink",
+                    "PureLink could not restart to reconnect to the clipboard. Quit it and start it again.",
+                );
+                return false;
+            }
+            Ok(None) => thread::sleep(Duration::from_millis(100)),
+            Err(_) => break,
+        }
+    }
+    true
 }
 
 /// Whether the display this process talks to is up again.
