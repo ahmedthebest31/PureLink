@@ -93,8 +93,8 @@ enum Command {
     UrlDecode(Vec<String>),
     Json(Vec<String>),
     Timestamp,
-    Jwt(String),
-    Wsl(String),
+    Jwt(Vec<String>),
+    Wsl(Vec<String>),
     Config(ConfigCommand),
     Rules(RulesCommand),
     Update(UpdateCommand),
@@ -173,8 +173,8 @@ fn parse(args: &[OsString]) -> Result<(Options, Command), String> {
         "urldecode" => Command::UrlDecode(rest),
         "json" => Command::Json(rest),
         "timestamp" => Command::Timestamp,
-        "jwt" => Command::Jwt(rest.first().cloned().unwrap_or_default()),
-        "wsl" => Command::Wsl(rest.join(" ")),
+        "jwt" => Command::Jwt(rest),
+        "wsl" => Command::Wsl(rest),
         "config" => Command::Config(parse_config(&rest)?),
         "rules" => Command::Rules(parse_rules(&rest)?),
         "update" => Command::Update(parse_update(&rest)?),
@@ -458,12 +458,17 @@ fn run_once(engine: &Engine, options: &Options, command: &Command) -> Result<u8,
             print_result(options, &formatted, CleanKind::SmartCommand)
         }
         Command::Timestamp => print_result(options, &unix_timestamp(), CleanKind::SmartCommand),
-        Command::Jwt(token) => {
-            let payload = decode_jwt_payload(token).map_err(|err| err.to_string())?;
+        // Both take their input the way every other tool does, so `--clipboard`
+        // and a pipe reach them too. They used to read the positional words
+        // only, and `--clipboard jwt` printed an empty line and exited 0.
+        Command::Jwt(words) => {
+            let token = input_text(options, words)?;
+            let payload = decode_jwt_payload(&token).map_err(|err| err.to_string())?;
             print_result(options, &payload, CleanKind::SmartCommand)
         }
-        Command::Wsl(path) => {
-            let converted = convert_to_wsl(path);
+        Command::Wsl(words) => {
+            let path = input_text(options, words)?;
+            let converted = convert_to_wsl(&path);
             print_result(options, &converted, CleanKind::WindowsPath)
         }
         Command::Config(action) => run_config(engine, options, action),
@@ -764,7 +769,7 @@ mod tests {
         );
         assert_eq!(
             parse(&args(&["jwt", "a.b.c"])).expect("parsed").1,
-            Command::Jwt("a.b.c".to_string())
+            Command::Jwt(vec!["a.b.c".to_string()])
         );
     }
 
