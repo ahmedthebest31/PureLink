@@ -207,8 +207,10 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 /// Persistent user settings, stored as `purelink_config.json`.
 ///
-/// The field order matches the Go struct so existing config files round-trip
-/// byte for byte.
+/// The field order matches the Go struct, so a config file this build reads and
+/// writes keeps its keys in the order the Go build wrote them; keys added since -
+/// `rules_updated_at` is one - are appended, and a file written by this build
+/// carries them, so it is no longer byte for byte the one v4.0.0 wrote.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 // A key that is missing from the file keeps the default below, which is what the
 // Go loader did: it decoded into an already-populated struct, so a partial file

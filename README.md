@@ -31,7 +31,7 @@ The Go implementation is not lost: it is preserved on the `legacy-go` branch and
 ### Privacy Guard
 
 - Strips the tracking parameters listed in `rules.json` - 66 names plus every `hsa_` and `utm_` prefix, among them `utm_source`, `fbclid`, `gclid`, `dclid`, `msclkid`, `mc_eid`, `_ga`, `si`, `igshid`, `srsltid`, `ttclid` and `mkt_tok` - from copied links
-- Everything is processed locally and instantly. Five requests leave the machine, and only these: the shortener's own host when Unshorten is on (the link has to be sent to it to be resolved), `rules.json` from `raw.githubusercontent.com` every 7 days, `api.github.com` at startup for the latest release, and, only when you accept the update it offers, the release's `.sha256` file and the binary itself, both fetched from the address the release API gave for them. The link being cleaned, the ignore list and the history never go anywhere
+- Everything is processed locally and instantly. Five requests leave the machine, and only these: the shortener's own host when Unshorten is on (the link has to be sent to it to be resolved), `rules.json` from `raw.githubusercontent.com` every 7 days (and at startup when that is already overdue), `api.github.com` at startup for the latest release, and, only when you accept the update it offers, the release's `.sha256` file and the binary itself, both fetched from the address the release API gave for them. The link being cleaned, the ignore list and the history never go anywhere
 - Matching ignores case, so `UTM_Source` and `Fbclid` are stripped like their lowercase forms
 - Ignore List: hosts such as `localhost` or `127.0.0.1` are returned completely untouched, configurable in `purelink_config.json`
 
@@ -64,7 +64,7 @@ The Go implementation is not lost: it is preserved on the `legacy-go` branch and
 
 - **Clipboard Watcher**: polls every 500 ms and cleans the text when it differs from the last text it saw, so a link is cleaned once and not re-processed
 - **Recent History**: the last 5 cleaned links, one click away from the clipboard again
-- **Auto-Update Filters**: refreshes the tracking-rule blocklist from GitHub every 7 days in the background
+- **Auto-Update Filters**: refreshes the tracking-rule blocklist from GitHub every 7 days in the background, and at startup when the last refresh is already that old
 - **Self-Update**: checks GitHub releases on startup without interrupting, shows a waiting release in the tooltip, then downloads it, checks its published checksum, swaps the binary and restarts
 - **Single-Instance Lock**: a lock file in the config directory keeps one copy running
 - **Startup Registration**: Windows `Run` key, a launchd agent on macOS, an XDG autostart entry on Linux
