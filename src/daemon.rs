@@ -623,7 +623,14 @@ pub(crate) fn run_daemon(options: &Options) -> Result<u8, String> {
             ticker_engine.config().rules_updated_at,
         );
         if wait > 0 {
-            thread::sleep(Duration::from_secs(wait));
+            // A minute at a time, not the whole wait. The stamp can become due while
+            // this sleeps - `purelink config reset` sets it to zero, which is what the
+            // README documents - and the refresh then waited out the rest of the week.
+            // `thread::sleep` also counts monotonic time, which stops while the machine
+            // is suspended, so a laptop asleep for a week came back with the refresh
+            // still days away. One config read a minute is nothing next to the loop's
+            // forty passes a second.
+            thread::sleep(Duration::from_secs(wait.min(60)));
             continue;
         }
         if let Err(err) = ticker_engine.update_rules(Duration::from_secs(10)) {
