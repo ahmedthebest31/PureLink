@@ -151,49 +151,43 @@ jobs:
             ${{ steps.package.outputs.artifact }}.sha256
           if-no-files-found: error
 
-      - name: Upload to Release
-        if: startsWith(github.ref, 'refs/tags/')
-        uses: softprops/action-gh-release@v2
-        with:
-          files: |
-            ${{ steps.package.outputs.artifact }}
-            ${{ steps.package.outputs.artifact }}.sha256
-          generate_release_notes: true
+  # One release, created once and published at the end.
+  #
+  # Every matrix job used to create the release itself and upload straight into
+  # it, so four jobs raced to create the same release and a run that failed
+  # halfway left a published release with half of its assets.
+  release:
+    name: Publish the release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
 
-      # The updater built into v3.0.0 picks its download by Go's os-arch naming
-      # (windows-amd64, darwin-amd64), so those users would be told no compatible
-      # binary exists. v4.0.0 therefore ships the same files a second time under
-      # the old names, with no checksum of their own.
-      #
-      # APPLIES TO THE v4.0.0 TAG ONLY. It exists so 3.0.0 installs can upgrade
-      # themselves once. Remove this whole step in the next release; leaving it
-      # in place would keep publishing misleading duplicate assets.
-      - name: Upload Go-era asset names (v4.0.0 only)
-        if: github.ref_type == 'tag' && github.ref_name == 'v4.0.0'
-        shell: bash
+      - name: Download the built assets
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Create the draft release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1 || \
+            gh release create "${GITHUB_REF_NAME}" --draft \
+              --title "PureLink ${GITHUB_REF_NAME}" --generate-notes
 
-          case "${{ matrix.target }}" in
-            x86_64-pc-windows-msvc) LEGACY="PureLink-v4.0.0-windows-amd64.exe" ;;
-            x86_64-apple-darwin) LEGACY="PureLink-v4.0.0-darwin-amd64" ;;
-            *) echo "no Go-era alias for ${{ matrix.target }}"; exit 0 ;;
-          esac
+      - name: Upload every asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release upload "${GITHUB_REF_NAME}" dist/* --clobber
 
-          cp "${{ steps.package.outputs.artifact }}" "${LEGACY}"
-
-          # No checksum file for the alias. The bytes are the primary asset's,
-          # whose .sha256 already ships, and a second name carrying the same
-          # os-arch words would make the old updater's first match ambiguous.
-
-          # Another matrix job may still be creating the release, so wait for it.
-          for attempt in $(seq 1 30); do
-            if gh release view v4.0.0 >/dev/null 2>&1; then
-              break
-            fi
-            sleep 10
-          done
-
-          gh release upload v4.0.0 "${LEGACY}" --clobber
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release edit "${GITHUB_REF_NAME}" --draft=false
