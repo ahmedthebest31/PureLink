@@ -1,6 +1,6 @@
 //! The HTTP client: one request helper, and the short-link resolution on top of it.
 //!
-//! Everything that touches the network goes through [`http_request`], so the
+//! Everything that touches the network goes through `http_request`, so the
 //! timeout, the redirect policy and the response cap are decided in one place.
 //!
 //! On wasm32 there is no client: the request helper and the redirect hop are
