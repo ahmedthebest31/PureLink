@@ -660,7 +660,7 @@ pub(crate) fn notify_update(tray_handle: Option<isize>) {
     #[cfg(target_os = "windows")]
     {
         if let Some(handle) = tray_handle {
-            thread::spawn(move || windows_balloon(handle, &title, &body));
+            thread::spawn(move || windows_balloon(handle, &title, body));
         }
     }
     #[cfg(target_os = "macos")]
