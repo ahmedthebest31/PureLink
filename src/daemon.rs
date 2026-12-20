@@ -440,12 +440,19 @@ fn handle_action(
             tray.sync(&engine.config());
         }
         Action::ClearData => {
-            let _ = engine.mutate_config(|config| {
-                config.total_cleaned = 0;
-                config.history.clear();
-            });
-            tray.sync(&engine.config());
-            message("Data Cleared", "Cleaned count and history have been reset.");
+            // The counter and the history are gone for good, so ask first - the
+            // updater asks before it changes anything, and this destroys more.
+            if confirm(
+                "Clear Data & History",
+                "This resets the cleaned count and the recent history. The settings and the filter rules are kept. Continue?",
+            ) {
+                let _ = engine.mutate_config(|config| {
+                    config.total_cleaned = 0;
+                    config.history.clear();
+                });
+                tray.sync(&engine.config());
+                message("Data Cleared", "Cleaned count and history have been reset.");
+            }
         }
         Action::ToggleWslMode => {
             toggle_flag(engine, |config| &mut config.wsl_mode, true);
