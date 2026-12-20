@@ -582,7 +582,9 @@ fn handle_action(
                             "Startup Disabled",
                             "PureLink will no longer run on startup.",
                         );
-                        beep();
+                        if sound {
+                            beep();
+                        }
                     }
                     Err(err) => message("Error", &format!("Failed to disable startup: {err}")),
                 }
@@ -594,7 +596,9 @@ fn handle_action(
                             "Startup Enabled",
                             "PureLink will now run automatically when you log in.",
                         );
-                        beep();
+                        if sound {
+                            beep();
+                        }
                     }
                     Err(err) => message("Error", &format!("Failed to enable startup: {err}")),
                 }
