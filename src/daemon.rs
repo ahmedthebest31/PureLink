@@ -456,7 +456,10 @@ pub(crate) fn run_daemon(options: &Options) -> Result<u8, String> {
             busy = false;
             match answer {
                 ClipboardDone::Read(read) => {
-                    if !matches!(read, ClipboardRead::Lost) {
+                    // Only a read that happened says anything about the connection
+                    // or the clipboard: `Busy` means another thread held the
+                    // handle and nothing was read at all.
+                    if matches!(read, ClipboardRead::Text(_) | ClipboardRead::Empty) {
                         // The connection is back, so a loss seen before this one
                         // is spent: without this, a replacement that saw one bad
                         // read before its first good one restarted again the
@@ -469,10 +472,12 @@ pub(crate) fn run_daemon(options: &Options) -> Result<u8, String> {
                             REPLACEMENT_ON_TRIAL.store(false, Ordering::Relaxed);
                         }
                     }
-                    if let ClipboardRead::Lost = read {
+                    if matches!(read, ClipboardRead::Lost) {
                         clipboard_lost = true;
                     }
-                    if first_read {
+                    if matches!(read, ClipboardRead::Busy) {
+                        // Nothing was read, so the snapshot is still owed.
+                    } else if first_read {
                         // Whatever the clipboard holds when the watcher starts was
                         // there before this process was: it is the snapshot, not
                         // something to clean. This is the first *answer*, not the
@@ -481,7 +486,11 @@ pub(crate) fn run_daemon(options: &Options) -> Result<u8, String> {
                         if let ClipboardRead::Text(text) = &read {
                             last_text = text.clone();
                         }
-                        first_read = false;
+                        // An empty clipboard is a snapshot as well; a lost
+                        // connection is not.
+                        if !matches!(read, ClipboardRead::Lost) {
+                            first_read = false;
+                        }
                     } else if let ClipboardRead::Text(text) = read {
                         // A menu tool that wrote after this read was asked for has
                         // already put its own result on the clipboard, and the

@@ -248,6 +248,8 @@ pub(crate) enum ClipboardRead {
     Text(String),
     /// A clipboard that works and holds nothing this process can read as text.
     Empty,
+    /// Another thread held the handle, so nothing was read.
+    Busy,
     /// The connection to the display is gone, and this process cannot rebuild it.
     ///
     /// arboard keeps its X11 connection in a process-global, and that global is
@@ -267,7 +269,10 @@ pub(crate) fn read_clipboard_state() -> ClipboardRead {
         Ok(text) if !text.is_empty() => ClipboardRead::Text(text),
         Ok(_) => ClipboardRead::Empty,
         Err(ClipError::Refused(error)) if !handle_survives(&error) => ClipboardRead::Lost,
-        // A clipboard that is busy or holds no text is not a lost connection.
+        // Another thread had the handle: nothing was read, and the caller must not
+        // mistake that for an empty clipboard.
+        Err(ClipError::Busy) => ClipboardRead::Busy,
+        // A clipboard that holds no text is not a lost connection.
         Err(_) => ClipboardRead::Empty,
     }
 }
