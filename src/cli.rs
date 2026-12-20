@@ -453,7 +453,9 @@ fn run_once(engine: &Engine, options: &Options, command: &Command) -> Result<u8,
         Command::Config(action) => run_config(engine, options, action),
         Command::Rules(action) => run_rules(engine, options, action),
         Command::Update(action) => run_update(engine, options, action),
-        Command::Tray | Command::Help | Command::Version => Ok(0),
+        // dispatch answers the tray, help and version itself; the compiler still
+        // needs an arm to see this match as exhaustive.
+        _ => Ok(0),
     }
 }
 
