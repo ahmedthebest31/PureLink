@@ -272,12 +272,28 @@ pub(crate) fn read_clipboard_state() -> ClipboardRead {
     }
 }
 
-/// The clipboard text, or the reason there is none.
-pub(crate) fn clipboard_text() -> Result<String, String> {
-    match read_clipboard() {
-        Some(text) if !text.is_empty() => Ok(text),
-        Some(_) => Err("The clipboard is empty.".to_string()),
-        None => Err("The clipboard could not be read.".to_string()),
+/// How long a menu click waits for the clipboard before answering.
+///
+/// A frozen clipboard owner holds a read for up to twenty-four seconds on X11 and
+/// for ever on Wayland; the loop that answers a click is the same one that pumps
+/// the tray, so it gets an answer or gives up.
+pub(crate) const CLICK_WAIT: Duration = Duration::from_secs(2);
+
+/// The clipboard text, or the reason there is none, within `wait`.
+pub(crate) fn clipboard_text_within(wait: Duration) -> Result<String, String> {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    // The thread may outlive the wait: it is blocked in the platform read and ends
+    // when that returns.
+    thread::spawn(move || {
+        let _ = sender.send(read_clipboard());
+    });
+    match receiver.recv_timeout(wait) {
+        Ok(Some(text)) if !text.is_empty() => Ok(text),
+        Ok(Some(_)) => Err("The clipboard is empty.".to_string()),
+        Ok(None) => Err("The clipboard could not be read.".to_string()),
+        Err(_) => {
+            Err("The clipboard did not answer in time: another program is holding it.".to_string())
+        }
     }
 }
 

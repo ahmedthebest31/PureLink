@@ -20,9 +20,9 @@ use crate::autostart::Autostart;
 #[cfg(target_os = "windows")]
 use crate::platform::set_dialog_parent;
 use crate::platform::{
-    beep, clipboard_text, clipboard_writes, confirm, deliver_to_clipboard, message, message_error,
-    notify_update, open_target, read_clipboard, read_clipboard_state, warn, write_clipboard,
-    ClipboardRead,
+    beep, clipboard_text_within, clipboard_writes, confirm, deliver_to_clipboard, message,
+    message_error, notify_update, open_target, read_clipboard_state, warn, write_clipboard,
+    ClipboardRead, CLICK_WAIT,
 };
 use crate::session::{open_engine, Options};
 use crate::tray::{self, Action, Tray};
@@ -774,11 +774,13 @@ fn handle_action(
         // that is not a number or a username used to produce nothing at all, so
         // the click looked broken.
         Action::WhatsApp => deliver_to_clipboard(
-            clipboard_text().and_then(|text| whatsapp_link(&text).map_err(|err| err.to_string())),
+            clipboard_text_within(CLICK_WAIT)
+                .and_then(|text| whatsapp_link(&text).map_err(|err| err.to_string())),
             sound,
         ),
         Action::Telegram => deliver_to_clipboard(
-            clipboard_text().and_then(|text| telegram_link(&text).map_err(|err| err.to_string())),
+            clipboard_text_within(CLICK_WAIT)
+                .and_then(|text| telegram_link(&text).map_err(|err| err.to_string())),
             sound,
         ),
         Action::UpdateFilters => spawn_rules_update(Arc::clone(engine), sender.clone()),
@@ -838,7 +840,7 @@ fn handle_action(
             tray.sync(&engine.config());
         }
         Action::ConvertWsl => deliver_to_clipboard(
-            clipboard_text().and_then(|text| {
+            clipboard_text_within(CLICK_WAIT).and_then(|text| {
                 let converted = convert_to_wsl(&text);
                 if converted != text {
                     return Ok(converted);
@@ -856,28 +858,33 @@ fn handle_action(
             }),
             sound,
         ),
-        Action::Base64Encode => {
-            deliver_to_clipboard(clipboard_text().map(|text| encode_base64(&text)), sound)
-        }
+        Action::Base64Encode => deliver_to_clipboard(
+            clipboard_text_within(CLICK_WAIT).map(|text| encode_base64(&text)),
+            sound,
+        ),
         Action::Base64Decode => deliver_to_clipboard(
-            clipboard_text().and_then(|text| decode_base64(&text).map_err(|err| err.to_string())),
+            clipboard_text_within(CLICK_WAIT)
+                .and_then(|text| decode_base64(&text).map_err(|err| err.to_string())),
             sound,
         ),
         Action::GenerateUuid => deliver_to_clipboard(Ok(generate_uuid()), sound),
-        Action::UrlEncode => {
-            deliver_to_clipboard(clipboard_text().map(|text| url_encode(&text)), sound)
-        }
+        Action::UrlEncode => deliver_to_clipboard(
+            clipboard_text_within(CLICK_WAIT).map(|text| url_encode(&text)),
+            sound,
+        ),
         Action::UrlDecode => deliver_to_clipboard(
-            clipboard_text().and_then(|text| url_decode(&text).map_err(|err| err.to_string())),
+            clipboard_text_within(CLICK_WAIT)
+                .and_then(|text| url_decode(&text).map_err(|err| err.to_string())),
             sound,
         ),
         Action::FormatJson => deliver_to_clipboard(
-            clipboard_text().and_then(|text| format_json(&text).map_err(|err| err.to_string())),
+            clipboard_text_within(CLICK_WAIT)
+                .and_then(|text| format_json(&text).map_err(|err| err.to_string())),
             sound,
         ),
         Action::UnixTimestamp => deliver_to_clipboard(Ok(unix_timestamp()), sound),
         Action::DecodeJwt => deliver_to_clipboard(
-            clipboard_text()
+            clipboard_text_within(CLICK_WAIT)
                 .and_then(|text| decode_jwt_payload(&text).map_err(|err| err.to_string())),
             sound,
         ),
@@ -932,7 +939,7 @@ fn handle_action(
     // the tray wrote something. Doing it after every action recorded the raw
     // link a user had just copied, and the daemon then never cleaned it.
     if clipboard_writes() != writes_before {
-        if let Some(text) = read_clipboard() {
+        if let Ok(text) = clipboard_text_within(CLICK_WAIT) {
             *last_text = text;
         }
     }
