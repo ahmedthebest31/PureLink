@@ -1030,6 +1030,11 @@ pub(crate) fn run_daemon(options: &Options) -> Result<u8, String> {
         // copy is running.
         if !display_ready_now && recovery.lost_for().is_some_and(|gone| gone >= LOST_GIVE_UP) {
             warn("the display did not come back; exiting so the next launch can start");
+            // The lock goes first: the whole point of stopping is that the next launch
+            // can start, and a dialog that is never dismissed - or a zenity that can
+            // reach a display this process cannot - would otherwise keep the process
+            // alive, invisible, holding the lock this exit exists to release.
+            lock.take();
             // The last message before this process ends, so it waits: `message_error`
             // shows the dialog on a detached thread, and the return on the next line
             // races it - this is the one notice that explains why the tray vanished.
