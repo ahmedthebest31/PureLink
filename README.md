@@ -65,9 +65,9 @@ The Go implementation is not lost: it is preserved on the `legacy-go` branch and
 - **Clipboard Watcher**: polls every 500 ms with a 1 second debounce, so a link is cleaned once and not re-processed
 - **Recent History**: the last 5 cleaned links, one click away from the clipboard again
 - **Auto-Update Filters**: refreshes the tracking-rule blocklist from GitHub every 7 days in the background
-- **Self-Update**: checks GitHub releases on startup, then downloads, swaps the binary and restarts
+- **Self-Update**: checks GitHub releases on startup without interrupting, shows a waiting release in the tooltip, then downloads it, checks its published checksum, swaps the binary and restarts
 - **Single-Instance Lock**: a lock file in the config directory keeps one copy running
-- **Startup Registration**: Windows `Run` key, XDG autostart entry on Linux and macOS
+- **Startup Registration**: Windows `Run` key, a launchd agent on macOS, an XDG autostart entry on Linux
 
 ---
 
@@ -93,7 +93,7 @@ One library, one binary, four files:
 cargo check --lib --target wasm32-unknown-unknown
 ```
 
-On wasm the network helpers (`update_rules`, `check_for_updates`, `download_and_install`) are present but return `Error::Unsupported`; every cleaning rule, command and tool works unchanged.
+On wasm the network paths (`update_rules`, `check_for_updates`, `download_and_install` and the shortener hop) are present but return `Error::Unsupported`; every cleaning rule, command and tool works unchanged.
 
 State lives in one `Engine` behind an `RwLock`: the tray, the clipboard watcher and the command line all share a single configuration. Settings are JSON in the OS config directory:
 
@@ -266,7 +266,7 @@ Links whose host contains any ignored entry are returned completely untouched.
 
 **Rules.** The blocklist is refreshed from `rules.json` on `main` every 7 days, or immediately from "Update Filters Now" / `purelink rules update`. An empty or malformed payload is rejected and the current rules stay in place.
 
-**Application.** On startup PureLink asks GitHub for the latest release. When a newer tag exists it offers to update, remembers a release you decline in `skipped_version`, downloads the matching asset to `<exe>.new.tmp`, marks it executable, moves the running binary to `<exe>.old`, puts the new one in place and restarts. Leftover `.old` files are deleted on the next start. `purelink update check` and `purelink update install` do the same from the command line, without restarting your shell.
+**Application.** On startup PureLink asks GitHub for the latest release in the background. Nothing pops up: a waiting release shows in the tray tooltip and in "Check for App Updates", which is where the update is offered, and a release you decline is remembered in `skipped_version`. The updater picks the asset whose name matches this build exactly, downloads it to `<exe>.new.tmp`, checks it against the `.sha256` published beside it, marks it executable, moves the running binary to `<exe>.old`, puts the new one in place and restarts. Leftover `.old` files are deleted on the next start. `purelink update check` and `purelink update install` do the same from the command line, without restarting your shell.
 
 ---
 
