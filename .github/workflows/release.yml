@@ -84,7 +84,10 @@ jobs:
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             binary: purelink.exe
-          - os: ubuntu-latest
+          # 22.04 and not ubuntu-latest: the asset has to run on the oldest
+          # glibc still in common use, and ubuntu-latest builds against a libc
+          # that excludes Ubuntu 22.04 and Debian 12 entirely.
+          - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             binary: purelink
           - os: macos-latest
