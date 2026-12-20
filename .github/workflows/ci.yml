@@ -54,6 +54,8 @@ jobs:
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
 
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
@@ -65,3 +67,9 @@ jobs:
       # target. This job is the only place that code is compiled before a tag.
       - name: Check the Windows build
         run: cargo check --all-targets --locked
+
+      # The unused imports this branch left behind were invisible on Linux and
+      # in the compile check, which warns but does not fail. Clippy here is what
+      # makes them fail.
+      - name: Clippy (Windows)
+        run: cargo clippy --all-targets --locked -- -D warnings

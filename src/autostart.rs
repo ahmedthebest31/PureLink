@@ -1,6 +1,7 @@
 //! Startup registration: a launchd agent on macOS, an XDG desktop entry on the
 //! other Unix systems, a Run key on Windows.
 
+#[cfg(not(target_os = "windows"))]
 use std::io;
 use std::path::PathBuf;
 

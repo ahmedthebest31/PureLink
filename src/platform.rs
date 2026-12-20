@@ -4,6 +4,7 @@
 //! Each platform picks its own tool behind the same function, so the command
 //! line and the daemon never carry a `cfg` block of their own.
 
+#[cfg(not(target_os = "windows"))]
 use std::io;
 use std::process::Command as ProcessCommand;
 #[cfg(target_os = "windows")]
@@ -341,7 +342,6 @@ pub(crate) fn set_dialog_parent(handle: isize) {
 
 #[cfg(target_os = "windows")]
 fn show_windows_message(title: &str, body: &str, kind: Dialog) -> bool {
-    use std::ptr;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         MessageBoxW, IDYES, MB_DEFBUTTON2, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONQUESTION,
         MB_OK, MB_YESNO,
