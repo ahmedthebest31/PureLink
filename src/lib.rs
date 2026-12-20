@@ -1166,10 +1166,13 @@ fn write_json_file<T: Serialize>(path: &Path, value: &T) -> Result<()> {
 pub fn is_windows_path(input: &str) -> bool {
     let check = input.trim_matches('"');
     let bytes = check.as_bytes();
-    if bytes.len() < 2 {
-        return false;
-    }
-    if bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+    // A drive letter only starts a path when a separator follows it. Without
+    // that, "A: text" and "Note: something" were treated as paths and rewritten.
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+    {
         return true;
     }
     check.starts_with("\\\\")
@@ -2687,9 +2690,14 @@ mod tests {
     #[test]
     fn windows_paths_are_detected() {
         assert!(is_windows_path(r"C:\Users\ahmed"));
+        assert!(is_windows_path("C:/Users/ahmed"));
         assert!(is_windows_path(r"\\server\share\file"));
         assert!(!is_windows_path("https://example.com"));
         assert!(!is_windows_path("a"));
+        // A drive letter alone is a sentence, not a location.
+        assert!(!is_windows_path("A: text"));
+        assert!(!is_windows_path("Note: something"));
+        assert!(!is_windows_path("C:"));
     }
 
     #[test]
