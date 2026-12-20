@@ -32,3 +32,17 @@ cargo clippy -- -D warnings                                      # the host, for
 ```
 
 It is a check, not a build: it links nothing for those targets and runs nothing.
+
+## Out of scope: `tray.rs`
+
+`src/tray.rs` has Windows and macOS code too - `pump_windows`, `pump_macos` with its
+CoreFoundation and AppKit externs, and the `window_handle` the update balloon hangs
+off - and this tool does not cover it. `tray.rs` takes `Config` and `Engine` from
+the engine crate, and the whole point of the stub here is that the real crate cannot
+be built for those targets on a Linux host: `ring` needs the MSVC and Apple
+toolchains. Stubbing the engine API that `tray.rs` uses would be a second
+implementation of it, and the check would then be testing the stub.
+
+So the macOS tray build is compiled by `release.yml` and by nothing else: a branch
+that breaks it stays green until a tag is pushed. If that matters, the fix is a
+macOS runner on the pull request, not more of this tool.
