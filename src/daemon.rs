@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 use fs2::FileExt;
 use purelink::{
     convert_to_wsl, decode_base64, decode_jwt_payload, encode_base64, format_json, generate_uuid,
-    telegram_link, unix_timestamp, url_decode, url_encode, whatsapp_link, Config, Engine,
-    UpdateCheck, APP_VERSION, LOCK_FILE_NAME, PROJECT_URL, RELEASE_NOTES_URL,
+    telegram_link, unix_timestamp, url_decode, url_encode, whatsapp_link, CleanResult, Config,
+    Engine, UpdateCheck, APP_VERSION, LOCK_FILE_NAME, PROJECT_URL, RELEASE_NOTES_URL,
 };
 
 use crate::autostart::Autostart;
@@ -118,6 +118,23 @@ fn cleanup_old_binaries() {
     let mut backup = exe.into_os_string();
     backup.push(".old");
     let _ = std::fs::remove_file(PathBuf::from(backup));
+}
+
+/// One piece of work for the clipboard thread.
+enum ClipboardJob {
+    /// Read the clipboard.
+    Read,
+    /// Clean this text, which the watcher has just decided is new.
+    Clean(String),
+}
+
+/// What that thread sends back.
+enum ClipboardDone {
+    Read(ClipboardRead),
+    Cleaned {
+        original: String,
+        result: CleanResult,
+    },
 }
 
 /// Notices the daemon main loop shows on behalf of worker threads.
@@ -302,19 +319,35 @@ pub(crate) fn run_daemon(options: &Options) -> Result<u8, String> {
     // timeout at all, so reading from this loop meant one frozen clipboard owner
     // could hold the daemon - tray and menu included - for half a minute per
     // poll. Requests go out one at a time and the ticks in between are skipped.
-    let (read_requests, read_jobs) = mpsc::channel::<()>();
-    let (read_results, read_done) = mpsc::channel::<ClipboardRead>();
+    let (jobs, job_rx) = mpsc::channel::<ClipboardJob>();
+    let (done, done_rx) = mpsc::channel::<ClipboardDone>();
+    let worker_engine = Arc::clone(&engine);
     thread::spawn(move || {
-        for () in read_jobs {
-            if read_results.send(read_clipboard_state()).is_err() {
+        for job in job_rx {
+            let answer = match job {
+                ClipboardJob::Read => ClipboardDone::Read(read_clipboard_state()),
+                ClipboardJob::Clean(text) => {
+                    let result = worker_engine.clean(&text);
+                    ClipboardDone::Cleaned {
+                        original: text,
+                        result,
+                    }
+                }
+            };
+            if done.send(answer).is_err() {
                 break;
             }
         }
     });
-    let mut reading = false;
-    // The write counter when the read was asked for: a tool that wrote to the
-    // clipboard after that has already dealt with the text this read brings back.
-    let mut read_writes = clipboard_writes();
+    // One job in flight at a time: the thread is busy until it answers, so a
+    // frozen clipboard owner costs a poll instead of the loop.
+    let mut busy = false;
+    // The write counter when the job was handed over: a tool that wrote after
+    // that has already dealt with the text the answer brings back.
+    let mut job_writes = clipboard_writes();
+    // The clipboard was already there when the watcher started, so the first
+    // read is the snapshot and nothing is cleaned from it.
+    let mut first_read = true;
     // Whether this process has ever read the clipboard. A process that never
     // managed it is not restarted: it is the replacement, and its display is not
     // back yet.
@@ -337,7 +370,7 @@ pub(crate) fn run_daemon(options: &Options) -> Result<u8, String> {
     } else {
         "Status: Active"
     });
-    let mut last_text = read_clipboard().unwrap_or_default();
+    let mut last_text = String::new();
     let mut next_clipboard = Instant::now();
     // A clipboard another program is holding refuses the write; say so once
     // rather than rewriting and beeping at it every tick.
@@ -370,39 +403,59 @@ pub(crate) fn run_daemon(options: &Options) -> Result<u8, String> {
             }
         }
 
-        // A read that came back since the last pass. The watcher below asks for
-        // one and gets on with the loop; this is where the answer is handled.
-        if let Ok(read) = read_done.try_recv() {
-            reading = false;
-            if !matches!(read, ClipboardRead::Lost) {
-                // The connection is back, so a loss seen before this one is spent:
-                // without this, a replacement that saw one bad read before its
-                // first good one restarted again the moment it worked.
-                clipboard_lost = false;
-            }
-            if !matches!(read, ClipboardRead::Lost) && !clipboard_worked {
-                // The clipboard works in this process, so a replacement has proved
-                // itself: a display restart an hour from now may restart again.
-                clipboard_worked = true;
-                REPLACEMENT_ON_TRIAL.store(false, Ordering::Relaxed);
-            }
-            if let ClipboardRead::Lost = read {
-                clipboard_lost = true;
-            }
-            if let ClipboardRead::Text(text) = read {
-                // A menu tool that wrote after this read was asked for has
-                // already put its own result on the clipboard, and the loop has
-                // recorded it as the text it last saw. Cleaning the pre-click
-                // text now would overwrite that result and make the watcher
-                // forget what it just delivered.
-                let stale = clipboard_writes() != read_writes;
-                // Only text that is not the one this loop last saw is cleaned,
-                // which is what "cleaned once" means: a second clause here used
-                // to re-clean the same text every second, for a result that
-                // could only be identical.
-                if !paused && !stale && !text.is_empty() && text != last_text {
-                    let result = engine.clean(&text);
-                    if result.text != text {
+        // What the clipboard thread finished since the last pass.
+        if let Ok(answer) = done_rx.try_recv() {
+            busy = false;
+            match answer {
+                ClipboardDone::Read(read) => {
+                    if !matches!(read, ClipboardRead::Lost) {
+                        // The connection is back, so a loss seen before this one
+                        // is spent: without this, a replacement that saw one bad
+                        // read before its first good one restarted again the
+                        // moment it worked.
+                        clipboard_lost = false;
+                        if !clipboard_worked {
+                            // A replacement has proved itself: a display restart
+                            // an hour from now may restart again.
+                            clipboard_worked = true;
+                            REPLACEMENT_ON_TRIAL.store(false, Ordering::Relaxed);
+                        }
+                    }
+                    if let ClipboardRead::Lost = read {
+                        clipboard_lost = true;
+                    }
+                    if let ClipboardRead::Text(text) = read {
+                        // A menu tool that wrote after this read was asked for has
+                        // already put its own result on the clipboard, and the
+                        // loop recorded it as the text it last saw. Cleaning the
+                        // pre-click text now would overwrite that result.
+                        let stale = clipboard_writes() != job_writes;
+                        if first_read {
+                            last_text = text;
+                            first_read = false;
+                        } else if !stale && !paused {
+                            // Only text that is not the one this loop last saw is
+                            // cleaned, which is what "cleaned once" means.
+                            if !text.is_empty() && text != last_text {
+                                // The cleaning runs on the worker too: with
+                                // Unshorten on it is a HEAD plus a GET fallback,
+                                // seconds each, and a short link used to freeze the
+                                // tray for all of them.
+                                job_writes = clipboard_writes();
+                                if jobs.send(ClipboardJob::Clean(text.clone())).is_err() {
+                                    last_text = text;
+                                }
+                            } else {
+                                last_text = text;
+                            }
+                        }
+                    }
+                }
+                ClipboardDone::Cleaned { original, result } => {
+                    if clipboard_writes() != job_writes {
+                        // A tool wrote while the clean was running: its result is
+                        // the clipboard now.
+                    } else if result.text != original {
                         if write_clipboard(&result.text) {
                             last_text = result.text.clone();
                             refused_writes = 0;
@@ -413,18 +466,15 @@ pub(crate) fn run_daemon(options: &Options) -> Result<u8, String> {
                             }
                         } else {
                             // The write was refused, so the raw link is still on
-                            // the clipboard: leave `last_text` alone and try
-                            // again on the next ticks. Recording it as seen
-                            // instead gave up the cleaning for good - the link
-                            // was still there when the other program let go, and
-                            // nothing ever looked at it again.
+                            // the clipboard: leave `last_text` alone and try again
+                            // on the next ticks. Recording it as seen instead gave
+                            // up the cleaning for good.
                             refused_writes += 1;
                             if refused_writes >= WRITE_ATTEMPTS {
-                                // Refused for a few seconds on end: accept the
-                                // raw text so the loop stops rewriting at a
-                                // clipboard that will not take it. A new copy
-                                // starts the count over.
-                                last_text = text;
+                                // Refused for a few seconds on end: accept the raw
+                                // text so the loop stops rewriting at a clipboard
+                                // that will not take it.
+                                last_text = original;
                             }
                             if !clipboard_warned {
                                 clipboard_warned = true;
@@ -435,7 +485,7 @@ pub(crate) fn run_daemon(options: &Options) -> Result<u8, String> {
                             }
                         }
                     } else {
-                        last_text = text;
+                        last_text = original;
                     }
                 }
             }
@@ -447,13 +497,10 @@ pub(crate) fn run_daemon(options: &Options) -> Result<u8, String> {
         // compositor stays alive, invisible, holding the single-instance lock -
         // so the next launch says "already running" and the tray can never come
         // back. Only the cleaning of the text is skipped.
-        if !reading && now >= next_clipboard {
+        if !busy && now >= next_clipboard {
             next_clipboard = now + Duration::from_millis(500);
-            // One read in flight at a time. The worker stays busy until the
-            // platform answers, so a frozen clipboard owner costs the poll and
-            // not the loop: the tray keeps pumping and the menu keeps working.
-            read_writes = clipboard_writes();
-            reading = read_requests.send(()).is_ok();
+            job_writes = clipboard_writes();
+            busy = jobs.send(ClipboardJob::Read).is_ok();
         }
 
         // A display restart takes the clipboard connection with it, and arboard
