@@ -4,7 +4,16 @@
 //! module before the split, with the same names.
 
 use super::*;
+use crate::clean::*;
+use crate::config::*;
+use crate::rules::*;
+use crate::text::*;
 use crate::updater::{looks_like_executable, parse_checksum, sha256_hex};
+use base64::Engine as _;
+use serde_json::Value as JsonValue;
+use std::fs;
+use std::path::{Path, PathBuf};
+use url::Url;
 
 #[test]
 fn a_rule_file_written_by_another_process_is_picked_up() {
