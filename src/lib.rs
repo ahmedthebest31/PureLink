@@ -245,6 +245,13 @@ pub struct Config {
     pub extra_prefixes: Vec<String>,
     /// Allow `!wa`, `!tg`, `!b64e`, `!b64d` and `!uuid` clipboard commands.
     pub enable_clipboard_commands: bool,
+    /// When the tracking-rule list was last refreshed, in Unix seconds. Zero
+    /// means it never was, and the list in force is the one compiled in.
+    ///
+    /// Kept in the file rather than in memory: the refresh is due seven days
+    /// after the last one, and a machine that restarts every day used to restart
+    /// the seven-day wait with it, so the list never refreshed at all.
+    pub rules_updated_at: u64,
 }
 
 impl Default for Config {
@@ -264,6 +271,7 @@ impl Default for Config {
             extra_blocklist: Vec::new(),
             extra_prefixes: Vec::new(),
             enable_clipboard_commands: true,
+            rules_updated_at: 0,
         }
     }
 }
@@ -441,6 +449,34 @@ fn file_signature(path: &Path) -> Option<FileSignature> {
 /// command output as cleaned links. The `history` key is documented as the last
 /// cleaned *links*, and the tray menu that shows it is called "Recent History",
 /// so a link the cleaner changed is the only thing that goes in.
+/// How long the tracking-rule list stays current: the README's seven days.
+pub const RULES_REFRESH_SECONDS: u64 = 7 * 24 * 60 * 60;
+
+/// The current time in Unix seconds, or zero when the clock is before the epoch.
+pub fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0)
+}
+
+/// Seconds until the tracking-rule list is due for a refresh; zero means now.
+///
+/// `updated_at` is [`Config::rules_updated_at`], so zero - never refreshed - is
+/// due immediately. Pure, because the answer is the whole feature: the daemon
+/// sleeps for it and the README promises it.
+pub fn rules_refresh_in(now: u64, updated_at: u64) -> u64 {
+    if updated_at == 0 {
+        return 0;
+    }
+    RULES_REFRESH_SECONDS.saturating_sub(now.saturating_sub(updated_at))
+}
+
+/// Whether the tracking-rule list is due for a refresh.
+pub fn rules_refresh_due(now: u64, updated_at: u64) -> bool {
+    rules_refresh_in(now, updated_at) == 0
+}
+
 fn belongs_in_history(result: &CleanResult, original: &str) -> bool {
     result.kind == CleanKind::Url && result.changed(original)
 }
@@ -1041,7 +1077,12 @@ impl Engine {
         }
         let incoming = accept_downloaded_rules(self.rules_version(), response.text()?)?;
         self.set_rules(incoming)
-            .map_err(|err| Error::Message(format!("failed to persist rules: {err}")))
+            .map_err(|err| Error::Message(format!("failed to persist rules: {err}")))?;
+        // Recorded only once the list is on disk: this is what the next start
+        // reads to decide whether a refresh is due.
+        let now = unix_now();
+        self.mutate_config(|config| config.rules_updated_at = now)?;
+        Ok(())
     }
 
     /// Ask GitHub for the latest release.
@@ -2436,6 +2477,27 @@ pub fn is_newer_version(current: &str, latest: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_rule_refresh_is_due_seven_days_after_the_last_one() {
+        const DAY: u64 = 24 * 60 * 60;
+        let now = 1_800_000_000;
+        // Never refreshed: due at once.
+        assert!(rules_refresh_due(now, 0));
+        assert_eq!(rules_refresh_in(now, 0), 0);
+        // Eight days ago: due.
+        assert!(rules_refresh_due(now, now - 8 * DAY));
+        // An hour ago: not due, and the wait is what is left of the week.
+        assert!(!rules_refresh_due(now, now - 3600));
+        assert_eq!(
+            rules_refresh_in(now, now - 3600),
+            RULES_REFRESH_SECONDS - 3600
+        );
+        // Exactly seven days: due.
+        assert!(rules_refresh_due(now, now - RULES_REFRESH_SECONDS));
+        // A clock that went backwards waits the whole week rather than for ever.
+        assert_eq!(rules_refresh_in(now, now + 10 * DAY), RULES_REFRESH_SECONDS);
+    }
     use base64::engine::general_purpose::URL_SAFE_NO_PAD as TEST_URL_SAFE;
 
     /// Scratch config directory that cleans itself up.

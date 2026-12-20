@@ -560,11 +560,25 @@ pub(crate) fn run_daemon(options: &Options) -> Result<u8, String> {
     // the user already declined is not offered again until they ask.
     spawn_update_check(Arc::clone(&engine), sender.clone(), true, false);
 
+    // The rule list is refreshed on the clock, not seven days after this process
+    // started: a desktop that reboots every day restarted that wait with it, so
+    // the list never refreshed and the README's "every 7 days" was never true on
+    // any machine that is not left running for a week.
     let ticker_engine = Arc::clone(&engine);
     thread::spawn(move || loop {
-        thread::sleep(Duration::from_secs(7 * 24 * 60 * 60));
+        let wait = purelink::rules_refresh_in(
+            purelink::unix_now(),
+            ticker_engine.config().rules_updated_at,
+        );
+        if wait > 0 {
+            thread::sleep(Duration::from_secs(wait));
+            continue;
+        }
         if let Err(err) = ticker_engine.update_rules(Duration::from_secs(10)) {
             warn(&format!("rules update failed: {err}"));
+            // A failed refresh must not turn into a busy loop: an hour, then try
+            // again.
+            thread::sleep(Duration::from_secs(60 * 60));
         }
     });
 
