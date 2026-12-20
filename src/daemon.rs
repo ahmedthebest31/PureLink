@@ -574,6 +574,52 @@ fn spawn_update_offer(
     });
 }
 
+/// How long the rule ticker waits before looking again when nothing is due.
+const TICKER_POLL: Duration = Duration::from_secs(60);
+
+/// How long it waits after a refresh that failed, or one that left the list due.
+const TICKER_RETRY: Duration = Duration::from_secs(60 * 60);
+
+/// One pass of the rule ticker: refresh the list when it is due, and answer how long to
+/// wait before the next pass.
+///
+/// The thread body is one call to this in a loop, so the decision can be read - and,
+/// when nothing is due, tested - without a network or a week of waiting.
+fn ticker_pass(engine: &Engine, now: u64) -> Duration {
+    if !purelink::rules_refresh_due(now, engine.config().rules_updated_at) {
+        // A minute at a time, not the whole wait. The stamp can become due while this
+        // sleeps - `purelink config reset` sets it to zero, which is what the README
+        // documents - and `thread::sleep` counts monotonic time, which stops while the
+        // machine is suspended, so a laptop asleep for a week came back with the refresh
+        // still days away. One config read a minute is nothing next to the loop's forty
+        // passes a second.
+        return TICKER_POLL;
+    }
+    if let Err(err) = engine.update_rules(Duration::from_secs(10)) {
+        warn(&format!("rules update failed: {err}"));
+        // A failed refresh must not turn into a busy loop: an hour, then try again.
+        return TICKER_RETRY;
+    }
+    // A successful refresh normally moves the stamp, so the next pass finds nothing to
+    // do. It does not always: the stamp write is best-effort, so a read-only config
+    // directory, a full disk or a lock on the file leaves it where it was - and before
+    // the epoch `unix_now` is zero, which means "never refreshed". Recomputing then
+    // answered "now" again and fetched at once, over and over, limited only by the HTTP
+    // timeout: the host and the disk hammered for as long as the daemon ran.
+    if purelink::rules_refresh_due(purelink::unix_now(), engine.config().rules_updated_at) {
+        return TICKER_RETRY;
+    }
+    TICKER_POLL
+}
+
+/// Refresh the tracking-rule list when it is due, for as long as the daemon runs.
+fn rules_ticker(engine: Arc<Engine>) {
+    loop {
+        let wait = ticker_pass(&engine, purelink::unix_now());
+        thread::sleep(wait);
+    }
+}
+
 /// The tray daemon: tray icon, clipboard watcher, menu dispatch, updater.
 pub(crate) fn run_daemon(options: &Options) -> Result<u8, String> {
     cleanup_old_binaries();
@@ -644,46 +690,11 @@ pub(crate) fn run_daemon(options: &Options) -> Result<u8, String> {
     spawn_update_check(Arc::clone(&engine), sender.clone(), true, false);
 
     // The rule list is refreshed on the clock, not seven days after this process
-    // started: a desktop that reboots every day restarted that wait with it, so
-    // the list never refreshed and the README's "every 7 days" was never true on
-    // any machine that is not left running for a week.
+    // started: a desktop that reboots every day restarted that wait with it, so the
+    // list never refreshed and the README's "every 7 days" was never true on any
+    // machine that is not left running for a week.
     let ticker_engine = Arc::clone(&engine);
-    thread::spawn(move || loop {
-        if !purelink::rules_refresh_due(
-            purelink::unix_now(),
-            ticker_engine.config().rules_updated_at,
-        ) {
-            // A minute at a time, not the whole wait. The stamp can become due while
-            // this sleeps - `purelink config reset` sets it to zero, which is what the
-            // README documents - and the refresh then waited out the rest of the week.
-            // `thread::sleep` also counts monotonic time, which stops while the machine
-            // is suspended, so a laptop asleep for a week came back with the refresh
-            // still days away. One config read a minute is nothing next to the loop's
-            // forty passes a second.
-            thread::sleep(Duration::from_secs(60));
-            continue;
-        }
-        if let Err(err) = ticker_engine.update_rules(Duration::from_secs(10)) {
-            warn(&format!("rules update failed: {err}"));
-            // A failed refresh must not turn into a busy loop: an hour, then try
-            // again.
-            thread::sleep(Duration::from_secs(60 * 60));
-            continue;
-        }
-        // A successful refresh normally moves the stamp, so the next pass sleeps
-        // the rest of the week. It does not always: the stamp write is
-        // best-effort, so a read-only config directory, a full disk or a lock on
-        // the file leaves it where it was - and before the epoch `unix_now` is
-        // zero, which means "never refreshed". Recomputing then answered "now"
-        // again and fetched at once, over and over, limited only by the HTTP
-        // timeout: the host and the disk hammered for as long as the daemon ran.
-        if purelink::rules_refresh_due(
-            purelink::unix_now(),
-            ticker_engine.config().rules_updated_at,
-        ) {
-            thread::sleep(Duration::from_secs(60 * 60));
-        }
-    });
+    thread::spawn(move || rules_ticker(ticker_engine));
 
     // The watcher owns everything the loop remembers about the clipboard: the worker
     // thread, the text it last saw, the read schedule and the recovery state. The loop
@@ -1806,6 +1817,23 @@ mod tests {
         // A child that was started and then abandoned does answer the loss.
         recovery.record_attempt();
         assert_eq!(recovery.decide(true, true, false), Restart::No);
+    }
+
+    #[test]
+    fn the_rule_ticker_waits_a_minute_when_the_list_is_current() {
+        let dir = std::env::temp_dir().join(format!("purelink-ticker-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let engine = Engine::with_dir(&dir).expect("engine");
+        engine.load().expect("load");
+        let now = purelink::unix_now();
+        engine
+            .mutate_config(|config| config.rules_updated_at = now)
+            .expect("stamp");
+        // Nothing is due, so the pass does no network work and asks to be woken in a
+        // minute - which is what makes a stamp that becomes due while it sleeps, or a
+        // machine that was suspended, noticed.
+        assert_eq!(ticker_pass(&engine, now), TICKER_POLL);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
