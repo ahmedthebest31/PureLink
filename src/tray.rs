@@ -515,8 +515,10 @@ impl Tray {
     }
 }
 
-/// Shorten a history entry for the menu, keeping the full text in the tooltip
-/// position (the Go build cut at 47 characters and appended an ellipsis).
+/// Shorten a history entry for the menu: 47 characters and an ellipsis, the cut
+/// the Go build made. The entry has no tooltip, so the full text is not shown
+/// anywhere - it stays in the config and comes back the next time the entry is
+/// cleaned.
 fn truncate_label(entry: &str) -> String {
     if entry.chars().count() > 50 {
         let mut short: String = entry.chars().take(47).collect();

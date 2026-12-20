@@ -320,7 +320,6 @@ fn open_engine(options: &Options) -> Result<(Engine, Option<String>, bool), Stri
     Ok((engine, warning, existed))
 }
 
-/// Read the text a one-shot command should work on.
 /// Split a stdin payload into the entries to clean, one per non-empty line.
 fn split_input_lines(text: &str) -> Vec<String> {
     text.lines()

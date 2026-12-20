@@ -24,12 +24,13 @@
 //!
 //! ## Behaviour contract
 //!
-//! Every rule in this file mirrors the original Go implementation of PureLink
-//! (v3.0.0) one for one: the same tracking parameters, the same ignore list
-//! check, the same short-link heuristics, the same smart-command grammar, the
-//! same config layout and the same rules-update endpoint. Where a Rust type had
-//! to diverge (Go returns raw bytes, Rust returns `String`), the difference is
-//! documented on the function.
+//! The engine began as a port of the Go implementation of PureLink (v3.0.0) and
+//! still shares its config layout, its tracking-parameter list, its smart-command
+//! grammar and its rules endpoint. It is not a line-for-line copy any more: the
+//! cleaning rules have been fixed since (query fragments, host matching, the
+//! spelling of kept parameters), the updater verifies checksums, and the network
+//! paths answer [`Error::Unsupported`] on wasm32. Where behaviour deliberately
+//! differs from the Go build, the function says so.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -1350,7 +1351,7 @@ fn host_with_port(url: &Url) -> String {
     }
 }
 
-/// True when the URL is a known shortener, or short enough to be worth a probe.
+/// True when the URL's host is a known shortener.
 pub fn is_short_link(input: &str) -> bool {
     let Ok(url) = Url::parse(input) else {
         return false;
@@ -2667,7 +2668,7 @@ mod tests {
     }
 
     #[test]
-    fn sorts_query_parameters_like_go() {
+    fn keeps_query_parameters_in_their_original_order() {
         let (_dir, engine) = test_engine();
         assert_eq!(
             engine.clean_text("https://example.com/?z=1&utm_source=x&a=2"),
