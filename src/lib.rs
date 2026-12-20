@@ -868,7 +868,13 @@ impl Engine {
         }
 
         if snapshot.cloud_boost {
-            if host_matches(&target.host, "dropbox.com") {
+            // Only a share link can be turned into a direct download. Every
+            // dropbox.com URL used to get `?dl=1`, so a pricing page came back
+            // with a parameter that means nothing on it.
+            let dropbox_path = target.url.path();
+            if host_matches(&target.host, "dropbox.com")
+                && (dropbox_path.starts_with("/s/") || dropbox_path.starts_with("/sh/"))
+            {
                 set_query_pair(&mut target.pairs, "dl", "1");
                 notes.push("rewrote the Dropbox link for a direct download".to_string());
                 rewritten = true;
@@ -2993,6 +2999,34 @@ mod tests {
         engine.clean("!upper hello");
         engine.clean(r"C:\Users\ahmed\file.txt");
         assert_eq!(engine.config().total_cleaned, 2);
+    }
+
+    #[test]
+    fn cloud_boost_leaves_a_non_share_dropbox_link_alone() {
+        let (_dir, engine) = test_engine();
+        assert_eq!(
+            engine
+                .clean("https://www.dropbox.com/s/abc/report.pdf?dl=0")
+                .text,
+            "https://www.dropbox.com/s/abc/report.pdf?dl=1"
+        );
+        assert_eq!(
+            engine
+                .clean("https://www.dropbox.com/sh/abc/report.pdf")
+                .text,
+            "https://www.dropbox.com/sh/abc/report.pdf?dl=1"
+        );
+        // A marketing page is not a share and gets no download flag.
+        assert_eq!(
+            engine
+                .clean("https://www.dropbox.com/business/pricing")
+                .text,
+            "https://www.dropbox.com/business/pricing"
+        );
+        assert_eq!(
+            engine.clean("https://www.dropbox.com/").text,
+            "https://www.dropbox.com/"
+        );
     }
 
     #[test]
