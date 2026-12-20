@@ -569,7 +569,9 @@ fn handle_action(
         }
         Action::OpenConfig => open_target(&engine.config_path().display().to_string()),
         Action::Quit => {
-            let _ = engine.save();
+            // Nothing to flush: every change saves itself. A save here would
+            // write this process's copy over a `purelink config set` made from
+            // the command line while the daemon was running.
             return Some(0);
         }
     }
