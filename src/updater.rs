@@ -11,12 +11,12 @@ use std::time::Duration;
 use serde::Deserialize;
 
 use crate::{
-    append_suffix, http_request, set_executable, Engine, Error, Method, Result, APP_VERSION,
-    RELEASE_NOTES_URL,
+    append_suffix, http_request, set_executable, Engine, Error, Method, ReleaseAsset, Result,
+    UpdateCheck, APP_VERSION, RELEASE_NOTES_URL,
 };
 
 /// GitHub API endpoint used by the self-updater.
-pub const GITHUB_RELEASE_URL: &str =
+pub(crate) const GITHUB_RELEASE_URL: &str =
     "https://api.github.com/repos/ahmedthebest31/PureLink/releases/latest";
 
 impl Engine {
@@ -256,53 +256,15 @@ pub(crate) fn parse_checksum(text: &str) -> Option<String> {
     }
 }
 
-/// One downloadable file attached to a GitHub release.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
-pub struct ReleaseAsset {
-    /// File name, e.g. `PureLink-v3.0.0-x86_64-unknown-linux-gnu`.
-    #[serde(default)]
-    pub name: String,
-    /// Direct download URL.
-    #[serde(default)]
-    pub browser_download_url: String,
-}
-
 /// Subset of the GitHub "latest release" payload the updater needs.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
-pub struct GithubRelease {
+pub(crate) struct GithubRelease {
     /// Release tag, e.g. `v3.0.1`.
     #[serde(default)]
     pub tag_name: String,
     /// Attached binaries.
     #[serde(default)]
     pub assets: Vec<ReleaseAsset>,
-}
-
-/// Outcome of an update check.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum UpdateCheck {
-    /// The running version is current.
-    UpToDate {
-        /// Version reported by the binary.
-        current: String,
-    },
-    /// The user dismissed this release earlier and it was not forced.
-    Skipped {
-        /// Release tag that was skipped.
-        latest: String,
-    },
-    /// A newer release exists.
-    Available {
-        /// Version reported by the binary.
-        current: String,
-        /// Newer tag found on GitHub.
-        latest: String,
-        /// Binary matching this platform, when the release ships one.
-        asset: Option<ReleaseAsset>,
-        /// URL of the `.sha256` file published next to that binary, when the
-        /// release ships one. The v4.0.0 Go-era aliases do not.
-        checksum: Option<String>,
-    },
 }
 
 /// The URL of the `.sha256` file that belongs to `asset_name`, if the release

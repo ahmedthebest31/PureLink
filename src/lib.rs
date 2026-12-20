@@ -39,11 +39,15 @@ use std::path::{Path, PathBuf};
 #[cfg(not(target_arch = "wasm32"))]
 mod updater;
 
+#[cfg(not(target_arch = "wasm32"))]
 pub use updater::*;
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::OnceLock;
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::Duration;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::engine::general_purpose::{STANDARD as BASE64_STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine as _;
@@ -74,6 +78,7 @@ pub const LOCK_FILE_NAME: &str = "purelink.lock";
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_RESPONSE_BYTES: u64 = 256 * 1024 * 1024;
 /// Remote blocklist refreshed by the background updater.
+#[cfg(not(target_arch = "wasm32"))]
 pub const UPDATE_URL: &str =
     "https://raw.githubusercontent.com/ahmedthebest31/PureLink/main/rules.json";
 /// Human-facing release page.
@@ -205,6 +210,44 @@ impl From<serde_json::Error> for Error {
 
 /// Result alias used across the crate.
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// One downloadable file attached to a GitHub release.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct ReleaseAsset {
+    /// File name, e.g. `PureLink-v3.0.0-x86_64-unknown-linux-gnu`.
+    #[serde(default)]
+    pub name: String,
+    /// Direct download URL.
+    #[serde(default)]
+    pub browser_download_url: String,
+}
+
+/// Outcome of an update check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateCheck {
+    /// The running version is current.
+    UpToDate {
+        /// Version reported by the binary.
+        current: String,
+    },
+    /// The user dismissed this release earlier and it was not forced.
+    Skipped {
+        /// Release tag that was skipped.
+        latest: String,
+    },
+    /// A newer release exists.
+    Available {
+        /// Version reported by the binary.
+        current: String,
+        /// Newer tag found on GitHub.
+        latest: String,
+        /// Binary matching this platform, when the release ships one.
+        asset: Option<ReleaseAsset>,
+        /// URL of the `.sha256` file published next to that binary, when the
+        /// release ships one. The v4.0.0 Go-era aliases do not.
+        checksum: Option<String>,
+    },
+}
 
 /// Persistent user settings, stored as `purelink_config.json`.
 ///
@@ -1338,6 +1381,22 @@ impl Engine {
         let now = unix_now();
         let _ = self.mutate_config(|config| config.rules_updated_at = now);
         Ok(())
+    }
+
+    /// Not available on wasm32: the browser target has no HTTP client.
+    #[cfg(target_arch = "wasm32")]
+    pub fn check_for_updates(&self, _force: bool) -> Result<UpdateCheck> {
+        Err(Error::Unsupported)
+    }
+
+    /// Not available on wasm32: replacing a running binary makes no sense there.
+    #[cfg(target_arch = "wasm32")]
+    pub fn download_and_install(
+        &self,
+        _download_url: &str,
+        _checksum_url: Option<&str>,
+    ) -> Result<PathBuf> {
+        Err(Error::Unsupported)
     }
 
     fn snapshot(&self) -> Snapshot {
