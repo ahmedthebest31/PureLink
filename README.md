@@ -62,7 +62,7 @@ The Go implementation is not lost: it is preserved on the `legacy-go` branch and
 
 ### Background Daemon
 
-- **Clipboard Watcher**: polls every 500 ms with a 1 second debounce, so a link is cleaned once and not re-processed
+- **Clipboard Watcher**: polls every 500 ms and cleans the text when it differs from the last text it saw, so a link is cleaned once and not re-processed
 - **Recent History**: the last 5 cleaned links, one click away from the clipboard again
 - **Auto-Update Filters**: refreshes the tracking-rule blocklist from GitHub every 7 days in the background
 - **Self-Update**: checks GitHub releases on startup without interrupting, shows a waiting release in the tooltip, then downloads it, checks its published checksum, swaps the binary and restarts
