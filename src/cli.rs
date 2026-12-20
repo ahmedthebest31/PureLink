@@ -356,9 +356,8 @@ fn run_once(engine: &Engine, options: &Options, command: &Command) -> Result<u8,
             if inputs.len() > 1 && options.copy {
                 return Err("cannot copy several results to the clipboard".to_string());
             }
-            for input in &inputs {
+            for (result, notes) in engine.process_batch(&inputs) {
                 if options.explain {
-                    let (result, notes) = engine.process_explained(input);
                     println!("{}", result.text);
                     if notes.is_empty() {
                         println!("  nothing to change");
@@ -368,7 +367,6 @@ fn run_once(engine: &Engine, options: &Options, command: &Command) -> Result<u8,
                     }
                     continue;
                 }
-                let result = engine.process(input);
                 emit(options, &result.text, result.kind)?;
             }
             Ok(0)

@@ -582,6 +582,29 @@ impl Engine {
     /// The text is the same as [`Engine::process`] returns; the notes are what
     /// `purelink clean --explain` prints.
     pub fn process_explained(&self, input: &str) -> (CleanResult, Vec<String>) {
+        self.process_inner(input, true)
+    }
+
+    /// Clean several inputs, recording the history once at the end.
+    ///
+    /// The one-shot CLI called [`Engine::process`] per line and every call
+    /// rewrote the config file, so piping a thousand links meant a thousand
+    /// writes of the same file. This records the whole run in one write.
+    pub fn process_batch(&self, inputs: &[String]) -> Vec<(CleanResult, Vec<String>)> {
+        let results: Vec<(CleanResult, Vec<String>)> = inputs
+            .iter()
+            .map(|input| self.process_inner(input, false))
+            .collect();
+        let changed = inputs
+            .iter()
+            .zip(results.iter())
+            .filter(|(input, (result, _))| &result.text != *input)
+            .map(|(_, (result, _))| result.text.as_str());
+        self.record_many(changed);
+        results
+    }
+
+    fn process_inner(&self, input: &str, record: bool) -> (CleanResult, Vec<String>) {
         let mut notes: Vec<String> = Vec::new();
         let trimmed = input.trim();
         if trimmed.is_empty() {
@@ -771,7 +794,7 @@ impl Engine {
             strip_empty_path_slash(&mut result);
         }
 
-        if result != input {
+        if record && result != input {
             self.record_cleaned(&result);
         }
 
@@ -1018,18 +1041,30 @@ impl Engine {
     }
 
     fn record_cleaned(&self, result: &str) {
+        self.record_many(std::iter::once(result));
+    }
+
+    /// Record cleaned links and save once, however many there are.
+    fn record_many<'a>(&self, results: impl Iterator<Item = &'a str>) {
         let mut state = self.write_state();
         let config = &mut state.config;
-        config.total_cleaned += 1;
-        let mut history: Vec<String> = config
-            .history
-            .iter()
-            .filter(|item| item.as_str() != result)
-            .cloned()
-            .collect();
-        history.insert(0, result.to_string());
-        history.truncate(HISTORY_LIMIT);
-        config.history = history;
+        let mut any = false;
+        for result in results {
+            config.total_cleaned += 1;
+            let mut history: Vec<String> = config
+                .history
+                .iter()
+                .filter(|item| item.as_str() != result)
+                .cloned()
+                .collect();
+            history.insert(0, result.to_string());
+            history.truncate(HISTORY_LIMIT);
+            config.history = history;
+            any = true;
+        }
+        if !any {
+            return;
+        }
         // The Go build ignored write errors here as well: a failed save must
         // never break cleaning.
         let _ = write_json_file(&self.config_path, &state.config);
