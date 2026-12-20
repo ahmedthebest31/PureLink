@@ -1368,7 +1368,15 @@ fn clean_fragment(fragment: &str, snapshot: &Snapshot) -> Option<(String, Vec<St
     if fragment.starts_with('/') || !fragment.contains('=') {
         return None;
     }
-    let pieces: Vec<&str> = fragment.split('&').collect();
+    // `#?utm_source=a` writes a query after the hash with its `?` marker. The
+    // marker is not part of the first parameter name, so it is split off before
+    // the names are compared and put back on the rebuilt fragment: the site
+    // that wrote a query fragment keeps getting one.
+    let (marker, body) = match fragment.strip_prefix('?') {
+        Some(rest) => ("?", rest),
+        None => ("", fragment),
+    };
+    let pieces: Vec<&str> = body.split('&').collect();
     if pieces
         .iter()
         .any(|piece| piece.is_empty() || !piece.contains('='))
@@ -1388,7 +1396,12 @@ fn clean_fragment(fragment: &str, snapshot: &Snapshot) -> Option<(String, Vec<St
     if dropped.is_empty() {
         return None;
     }
-    Some((kept.join("&"), dropped))
+    // Everything in the fragment was tracking, so the fragment goes away
+    // entirely instead of leaving a bare `#` or `#?` behind.
+    if kept.is_empty() {
+        return Some((String::new(), dropped));
+    }
+    Some((format!("{marker}{}", kept.join("&")), dropped))
 }
 
 /// Decoded query pairs in their original order.
@@ -2283,6 +2296,25 @@ mod tests {
         assert_eq!(
             engine.clean_text("https://example.com/a#fbclid=1&gclid=2"),
             "https://example.com/a"
+        );
+        // A query written after the hash carries its `?` marker, which is not
+        // part of the first parameter name.
+        assert_eq!(
+            engine.clean_text("https://example.com/a#?utm_source=x"),
+            "https://example.com/a"
+        );
+        assert_eq!(
+            engine.clean_text("https://example.com/a#?utm_source=x&id=7"),
+            "https://example.com/a#?id=7"
+        );
+        assert_eq!(
+            engine.clean_text("https://example.com/a#?utm_source=x&utm_medium=y"),
+            "https://example.com/a"
+        );
+        // A parameter that is not tracking keeps the fragment as it was.
+        assert_eq!(
+            engine.clean_text("https://example.com/a#?id=7&page=2"),
+            "https://example.com/a#?id=7&page=2"
         );
         // Plain anchors and hash routes are never rewritten.
         assert_eq!(
