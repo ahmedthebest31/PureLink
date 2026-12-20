@@ -8,7 +8,10 @@ use crate::clean::*;
 use crate::config::*;
 use crate::rules::*;
 use crate::text::*;
-use crate::updater::{looks_like_executable, parse_checksum, sha256_hex};
+use crate::updater::{
+    asset_for_platform, checksum_url_for, is_newer_version, looks_like_executable, parse_checksum,
+    sha256_hex,
+};
 use base64::Engine as _;
 use serde_json::Value as JsonValue;
 use std::fs;

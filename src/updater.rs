@@ -5,15 +5,36 @@
 //! own refresh stays with the rules it installs.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::Deserialize;
 
-use crate::{
-    append_suffix, http_request, set_executable, Engine, Error, Method, ReleaseAsset, Result,
-    UpdateCheck, APP_VERSION, RELEASE_NOTES_URL,
-};
+use crate::http::{http_request, Method};
+use crate::{Engine, Error, ReleaseAsset, Result, UpdateCheck, APP_VERSION, RELEASE_NOTES_URL};
+
+/// Append a suffix to a path's final component (`exe` -> `exe.old`).
+pub(crate) fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+/// Mark a file as executable on Unix; a no-op elsewhere.
+pub(crate) fn set_executable(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let permissions = fs::Permissions::from_mode(0o755);
+        fs::set_permissions(path, permissions)
+            .map_err(|err| Error::Message(format!("cannot set executable permission: {err}")))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
 
 /// GitHub API endpoint used by the self-updater.
 pub(crate) const GITHUB_RELEASE_URL: &str =
@@ -252,7 +273,7 @@ pub(crate) struct GithubRelease {
 /// checksums and none for the chosen asset is rejected by the update check rather
 /// than accepted on the header alone, so `None` here means the release publishes
 /// no checksums at all.
-pub fn checksum_url_for(assets: &[ReleaseAsset], asset_name: &str) -> Option<String> {
+pub(crate) fn checksum_url_for(assets: &[ReleaseAsset], asset_name: &str) -> Option<String> {
     let wanted = format!("{asset_name}.sha256");
     assets
         .iter()
@@ -324,7 +345,7 @@ pub fn host_target() -> &'static str {
 /// The Rust releases name their files `PureLink-<tag>-<target>`, with `.exe` on
 /// Windows. The Go-era `os`/`arch` names are still accepted, so an older release
 /// stays installable.
-pub fn asset_for_platform(assets: &[ReleaseAsset], tag: &str) -> Option<ReleaseAsset> {
+pub(crate) fn asset_for_platform(assets: &[ReleaseAsset], tag: &str) -> Option<ReleaseAsset> {
     let exe = if cfg!(windows) { ".exe" } else { "" };
     let candidates = [
         format!("PureLink-{tag}-{}{exe}", host_target()),
@@ -355,7 +376,7 @@ fn go_era_asset_name(tag: &str) -> String {
 ///
 /// Non-numeric segments count as zero, which keeps tags such as `v3.1.0-beta`
 /// comparable with `v3.0.0`.
-pub fn is_newer_version(current: &str, latest: &str) -> bool {
+pub(crate) fn is_newer_version(current: &str, latest: &str) -> bool {
     let current = current.strip_prefix('v').unwrap_or(current);
     let latest = latest.strip_prefix('v').unwrap_or(latest);
     let current_parts: Vec<&str> = current.split('.').collect();

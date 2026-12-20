@@ -169,31 +169,6 @@ pub(crate) fn text_hash(text: &str) -> u64 {
     hasher.finish()
 }
 
-/// Append a suffix to a path's final component (`exe` -> `exe.old`).
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
-    let mut name = path.as_os_str().to_os_string();
-    name.push(suffix);
-    PathBuf::from(name)
-}
-
-/// Mark a file as executable on Unix; a no-op elsewhere.
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn set_executable(path: &Path) -> Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let permissions = fs::Permissions::from_mode(0o755);
-        fs::set_permissions(path, permissions)
-            .map_err(|err| Error::Message(format!("cannot set executable permission: {err}")))?;
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-    }
-    Ok(())
-}
-
 /// Write a value as pretty JSON with a trailing newline (Go's `SetIndent("", "  ")`).
 ///
 /// The bytes go to a sibling file that is renamed into place, so a crash or a

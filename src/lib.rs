@@ -45,7 +45,7 @@ mod text;
 mod updater;
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use updater::*;
+pub use updater::{host_target, should_announce_update};
 
 // The crate's public surface, re-exported from the modules that now own it, so
 // `purelink::Engine` and friends read the same from outside as they did when
@@ -60,10 +60,6 @@ pub use text::{
 };
 
 // What the modules and the updater reach for by way of the crate root.
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) use config::{append_suffix, set_executable};
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) use http::{http_request, Method};
 
 use serde::Deserialize;
 
