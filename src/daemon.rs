@@ -20,7 +20,7 @@ use crate::autostart::Autostart;
 use crate::platform::set_dialog_parent;
 use crate::platform::{
     beep, clipboard_text, clipboard_writes, confirm, deliver_to_clipboard, message, message_error,
-    notify_update, open_target, read_clipboard, read_clipboard_state, write_clipboard,
+    notify_update, open_target, read_clipboard, read_clipboard_state, warn, write_clipboard,
     ClipboardRead,
 };
 use crate::session::{open_engine, Options};
@@ -232,7 +232,7 @@ pub(crate) fn run_daemon(options: &Options) -> Result<u8, String> {
     thread::spawn(move || loop {
         thread::sleep(Duration::from_secs(7 * 24 * 60 * 60));
         if let Err(err) = ticker_engine.update_rules(Duration::from_secs(10)) {
-            eprintln!("rules update failed: {err}");
+            warn(&format!("rules update failed: {err}"));
         }
     });
 
@@ -484,7 +484,7 @@ fn show_notice(
                         // No dialog at startup, but the user has to be able to
                         // find out: the tray tooltip carries the notice until
                         // "Check for App Updates" is used.
-                        eprintln!("update available: {current} -> {latest}");
+                        warn(&format!("update available: {current} -> {latest}"));
                         tray.set_update_available(&latest);
                         return None;
                     }

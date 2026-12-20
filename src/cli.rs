@@ -28,7 +28,8 @@ use purelink::{
 
 use crate::daemon::{run_daemon, ALREADY_RUNNING};
 use crate::platform::{
-    attach_console, message_and_wait, read_clipboard, started_from_a_terminal, write_clipboard_for,
+    attach_console, message_and_wait, read_clipboard, started_from_a_terminal, warn,
+    write_clipboard_for,
 };
 use crate::session::{open_engine, Options};
 
@@ -233,9 +234,9 @@ pub fn run(args: Vec<OsString>) -> ExitCode {
         Ok(parsed) => parsed,
         Err(message) => {
             attach_console();
-            eprintln!("error: {message}");
-            eprintln!();
-            eprint!("{USAGE}");
+            warn(&format!("error: {message}"));
+            warn("");
+            let _ = write!(io::stderr(), "{USAGE}");
             return ExitCode::from(EXIT_USAGE);
         }
     };
@@ -255,11 +256,11 @@ pub fn run(args: Vec<OsString>) -> ExitCode {
             // Say so only when a person could be reading it.
             if daemon && message == ALREADY_RUNNING {
                 if started_from_a_terminal() {
-                    eprintln!("{ALREADY_RUNNING}");
+                    warn(ALREADY_RUNNING);
                 }
                 return ExitCode::SUCCESS;
             }
-            eprintln!("error: {message}");
+            warn(&format!("error: {message}"));
             // A daemon that cannot start has no terminal to complain on: the
             // window is the only place the user will see it.
             if daemon {
@@ -286,7 +287,7 @@ fn dispatch(options: &Options, command: &Command) -> Result<u8, String> {
         _ => {
             let (engine, warning, _) = open_engine(options)?;
             if let Some(warning) = warning {
-                eprintln!("warning: {warning}");
+                warn(&format!("warning: {warning}"));
             }
             run_once(&engine, options, command)
         }

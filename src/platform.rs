@@ -407,6 +407,17 @@ pub(crate) fn quiet_command(program: &str) -> ProcessCommand {
     command
 }
 
+/// Say something on stderr without risking the process.
+///
+/// The release profile is `panic = "abort"` and `eprintln!` panics on a closed
+/// stderr, so a daemon whose error stream was redirected to something that went
+/// away would abort on its next warning - the 7-day rules ticker is the first
+/// place that could happen, hours after anyone was watching.
+pub(crate) fn warn(message: &str) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr(), "{message}");
+}
+
 /// Start a helper process and reap it on a thread of its own.
 ///
 /// Rust does not reap a `Child` that is dropped, so every spawn-and-forget left a
@@ -499,7 +510,7 @@ fn show_unix_message(title: &str, body: &str) {
             .args(["--info", "--title", title, "--text", body])
             .status();
         if status.is_err() {
-            eprintln!("{title}: {body}");
+            warn(&format!("{title}: {body}"));
         }
     }
 }
@@ -544,7 +555,9 @@ pub(crate) fn confirm(title: &str, body: &str) -> bool {
         {
             Ok(status) => status.success(),
             Err(_) => {
-                eprintln!("{title}: {body} (no dialog tool available, assuming no)");
+                warn(&format!(
+                    "{title}: {body} (no dialog tool available, assuming no)"
+                ));
                 false
             }
         }
