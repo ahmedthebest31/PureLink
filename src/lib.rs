@@ -643,7 +643,8 @@ impl Engine {
     /// and only the second was left alone. A stat per poll is cheap and the file
     /// is parsed only when its size or its timestamp moved.
     ///
-    /// Returns whether the settings in force were replaced.
+    /// Returns whether a parsed file replaced the settings in force. A file that
+    /// changed but does not parse leaves them alone and returns false.
     pub fn refresh_config(&self) -> bool {
         let signature = file_signature(&self.config_path);
         if self.read_state().config_signature == signature {
@@ -662,12 +663,16 @@ impl Engine {
         // A file that does not parse is left where it is - it is being edited,
         // and moving it aside would fight the editor - but the signature is
         // recorded so the parse is not repeated until the file changes again.
-        if let Ok(config) = parse_config(&text) {
-            state.config = config;
-            state.refold();
-        }
+        let installed = match parse_config(&text) {
+            Ok(config) => {
+                state.config = config;
+                state.refold();
+                true
+            }
+            Err(_) => false,
+        };
         state.config_signature = signature;
-        true
+        installed
     }
 
     /// Mutate the settings through `f`, persist them, and return the new
