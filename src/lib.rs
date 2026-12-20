@@ -630,11 +630,7 @@ impl Engine {
 
         let mut final_url = trimmed.to_string();
         if snapshot.unshorten && is_short_link(trimmed) {
-            if let Some(resolved) = resolve_url(trimmed) {
-                if resolved != trimmed {
-                    final_url = resolved;
-                }
-            }
+            final_url = apply_short_link_hop(trimmed, resolve_url, &mut notes);
         }
 
         let mut url = match Url::parse(&final_url) {
@@ -1225,13 +1221,17 @@ pub fn is_short_link(input: &str) -> bool {
 ///
 /// Mirrors the Go resolver: a HEAD request that refuses to follow redirects,
 /// falling back to GET when HEAD fails at the transport level, and a 3 second
-/// timeout. Returns `None` when the host is unreachable.
+/// timeout. Returns the address to clean: the redirect target, or the short link
+/// itself when the host does not redirect or cannot be reached.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn resolve_url(short_url: &str) -> Option<String> {
+pub fn resolve_url(short_url: &str) -> Result<String> {
     let timeout = Duration::from_secs(3);
     let response = match http_request(Method::Head, short_url, timeout, 0) {
         Ok(response) => response,
-        Err(_) => http_request(Method::Get, short_url, timeout, 0).ok()?,
+        Err(_) => match http_request(Method::Get, short_url, timeout, 0) {
+            Ok(response) => response,
+            Err(_) => return Ok(short_url.to_string()),
+        },
     };
     if (300..400).contains(&response.status) {
         if let Some(location) = response.location {
@@ -1242,20 +1242,45 @@ pub fn resolve_url(short_url: &str) -> Option<String> {
                     // same address, leaves the original URL alone.
                     let is_web = matches!(target.scheme(), "http" | "https");
                     if is_web && target.as_str() != short_url {
-                        return Some(target.to_string());
+                        return Ok(target.to_string());
                     }
                 }
             }
         }
     }
-    Some(short_url.to_string())
+    Ok(short_url.to_string())
 }
 
-/// Link unshortening needs an HTTP client, which the wasm32 target does not
-/// have; the URL is returned unchanged.
+/// Following a short link needs an HTTP client, and the browser target has none.
+///
+/// It answers with [`Error::Unsupported`] exactly like the three other network
+/// helpers (`update_rules`, `check_for_updates`, `download_and_install`), so a
+/// wasm32 host is never told "the shortener did not redirect" when the truth is
+/// "this build cannot ask". That matters in a browser: a host that believes the
+/// hop was tried and failed may try it itself, from the page's origin.
 #[cfg(target_arch = "wasm32")]
-pub fn resolve_url(_short_url: &str) -> Option<String> {
-    None
+pub fn resolve_url(_short_url: &str) -> Result<String> {
+    Err(Error::Unsupported)
+}
+
+/// Apply one shortener hop to `link` and record why it was skipped.
+///
+/// The hop is a parameter so both answers can be exercised on a host build: a
+/// build with no network reports `Unsupported` and the link is left exactly as
+/// it was, while a host build gets whatever the resolver found.
+fn apply_short_link_hop(
+    link: &str,
+    resolve: impl FnOnce(&str) -> Result<String>,
+    notes: &mut Vec<String>,
+) -> String {
+    match resolve(link) {
+        Ok(resolved) => resolved,
+        Err(Error::Unsupported) => {
+            notes.push("short link left as is: this build has no network access".to_string());
+            link.to_string()
+        }
+        Err(_) => link.to_string(),
+    }
 }
 
 /// Return the address a known redirect wrapper points at.
@@ -2876,6 +2901,34 @@ mod tests {
             sha256_hex(b"abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+    }
+
+    #[test]
+    fn a_build_without_network_leaves_short_links_alone() {
+        // The wasm32 build answers Unsupported, exactly like the three network
+        // helpers, so the link stays byte for byte what it was and the reason is
+        // recorded instead of the hop being reported as "did not redirect".
+        let mut notes = Vec::new();
+        let link = apply_short_link_hop(
+            "https://bit.ly/abc",
+            |_| Err(Error::Unsupported),
+            &mut notes,
+        );
+        assert_eq!(link, "https://bit.ly/abc");
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].contains("no network"));
+    }
+
+    #[test]
+    fn a_short_link_hop_replaces_the_link_when_it_resolves() {
+        let mut notes = Vec::new();
+        let link = apply_short_link_hop(
+            "https://bit.ly/abc",
+            |_| Ok("https://example.com/x?utm_source=a".to_string()),
+            &mut notes,
+        );
+        assert_eq!(link, "https://example.com/x?utm_source=a");
+        assert!(notes.is_empty());
     }
 
     #[test]
