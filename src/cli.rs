@@ -40,6 +40,13 @@ const RESTART_ENV: &str = "PURELINK_RESTART";
 
 const EXIT_USAGE: u8 = 2;
 
+/// Reported when a second copy loses the single-instance lock.
+///
+/// It is not a failure: the Run key and the macOS launch agent both start a copy
+/// at login, and a launch agent that is loaded while PureLink is already running
+/// starts another one immediately.
+const ALREADY_RUNNING: &str = "PureLink is already running!";
+
 const USAGE: &str = "\
 PureLink - privacy guard and clipboard cleaner
 
@@ -249,6 +256,11 @@ pub fn run(args: Vec<OsString>) -> ExitCode {
     match dispatch(&options, &command) {
         Ok(code) => ExitCode::from(code),
         Err(message) => {
+            // A second copy losing the lock is normal and expected: the launch
+            // agent on macOS starts one as soon as it is loaded. Exit quietly.
+            if daemon && message == ALREADY_RUNNING {
+                return ExitCode::SUCCESS;
+            }
             eprintln!("error: {message}");
             // A daemon that cannot start has no terminal to complain on: the
             // window is the only place the user will see it.
@@ -1239,7 +1251,7 @@ fn acquire_lock(engine: &Engine) -> Result<InstanceLock, String> {
         .open(&path)
         .map_err(|err| format!("cannot open the lock file: {err}"))?;
 
-    let already_running = || format!("{APP_NAME} is already running!");
+    let already_running = || ALREADY_RUNNING.to_string();
     if std::env::var_os(RESTART_ENV).is_none() {
         file.try_lock_exclusive().map_err(|_| already_running())?;
         return Ok(InstanceLock { file });
