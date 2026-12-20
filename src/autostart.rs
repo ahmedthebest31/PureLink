@@ -25,6 +25,9 @@ fn xml_escape(value: &str) -> String {
 
 /// The login entry itself: the name it registers under and the binary it starts.
 pub(crate) struct Autostart {
+    /// The name the entry registers under: the desktop entry's `Name=` and the
+    /// Run key's value name. macOS registers by label, so it has no use for it.
+    #[cfg(not(target_os = "macos"))]
     name: String,
     exec: PathBuf,
     /// The config directory in use. It does not move the entry - the XDG spec
@@ -49,6 +52,11 @@ fn entry_arguments(program: &Path, config_dir: Option<&Path>) -> Vec<String> {
 
 /// The `Exec=` value of a desktop entry: every argument quoted, so a path with a
 /// space in it starts what it names.
+///
+/// Compiled where the desktop entry is written, and in tests so the text can be
+/// checked on any machine: Windows has no desktop entry and would otherwise carry
+/// two functions nothing calls.
+#[cfg(any(all(unix, not(target_os = "macos")), test))]
 fn desktop_exec(program: &Path, config_dir: Option<&Path>) -> String {
     entry_arguments(program, config_dir)
         .iter()
@@ -58,6 +66,7 @@ fn desktop_exec(program: &Path, config_dir: Option<&Path>) -> String {
 }
 
 /// The desktop entry itself, as written to the autostart directory.
+#[cfg(any(all(unix, not(target_os = "macos")), test))]
 fn desktop_entry(name: &str, program: &Path, config_dir: Option<&Path>) -> String {
     format!(
         "[Desktop Entry]\nType=Application\nName={name}\nExec={exec}\nHidden=false\nNoDisplay=false\nX-GNOME-Autostart-enabled=true\n",
@@ -89,6 +98,7 @@ impl Autostart {
     pub(crate) fn new(config_dir: Option<&Path>) -> Self {
         let exec = std::env::current_exe().unwrap_or_else(|_| PathBuf::from(APP_NAME));
         Self {
+            #[cfg(not(target_os = "macos"))]
             name: APP_NAME.to_string(),
             exec,
             config_dir: config_dir.map(Path::to_path_buf),
