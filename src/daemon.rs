@@ -226,7 +226,6 @@ pub(crate) fn run_daemon(options: &Options) -> Result<u8, String> {
 
     let mut paused = false;
     let mut last_text = read_clipboard().unwrap_or_default();
-    let mut last_seen = Instant::now();
     let mut next_clipboard = Instant::now();
     let mut next_sync = Instant::now() + Duration::from_millis(250);
 
@@ -257,11 +256,11 @@ pub(crate) fn run_daemon(options: &Options) -> Result<u8, String> {
         if !paused && now >= next_clipboard {
             next_clipboard = now + Duration::from_millis(500);
             if let Some(text) = read_clipboard() {
-                let now = Instant::now();
-                if !text.is_empty()
-                    && (text != last_text || now - last_seen >= Duration::from_secs(1))
-                {
-                    last_seen = now;
+                // Only text that is not the one this loop last saw is cleaned,
+                // which is what "cleaned once" means: a second clause here used
+                // to re-clean the same text every second, for a result that
+                // could only be identical.
+                if !text.is_empty() && text != last_text {
                     let result = engine.clean(&text);
                     if result.text != text {
                         write_clipboard(&result.text);
