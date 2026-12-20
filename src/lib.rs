@@ -881,10 +881,24 @@ impl Engine {
                 current: APP_VERSION.to_string(),
             });
         }
-        let asset = asset_for_platform(&release.assets);
+        let asset = asset_for_platform(&release.assets, &release.tag_name);
         let checksum = asset
             .as_ref()
             .and_then(|asset| checksum_url_for(&release.assets, &asset.name));
+        // A release that publishes checksums for its files and not for this one
+        // is a broken release, not an invitation to skip the check.
+        if let Some(chosen) = &asset {
+            let publishes_checksums = release
+                .assets
+                .iter()
+                .any(|candidate| candidate.name.ends_with(".sha256"));
+            if publishes_checksums && checksum.is_none() {
+                return Err(Error::Update(format!(
+                    "release {} publishes checksums but none for {}",
+                    release.tag_name, chosen.name
+                )));
+            }
+        }
         Ok(UpdateCheck::Available {
             current: APP_VERSION.to_string(),
             latest: release.tag_name,
@@ -2092,21 +2106,30 @@ pub fn host_target() -> &'static str {
 
 /// Pick the release asset for this platform.
 ///
-/// The Rust releases name their files after the target triple, so the triple is
-/// tried first. The Go-era `os`/`arch` naming (`linux-amd64`, `darwin-arm64`) is
-/// still accepted as a fallback so older releases stay installable.
-pub fn asset_for_platform(assets: &[ReleaseAsset]) -> Option<ReleaseAsset> {
-    // Checksum files sit next to every binary and carry the same target triple,
-    // so they must never be mistaken for the binary itself.
-    let is_binary = |asset: &&ReleaseAsset| !asset.name.ends_with(".sha256");
-    let triple = host_target();
-    if let Some(asset) = assets
-        .iter()
-        .filter(is_binary)
-        .find(|asset| asset.name.contains(triple))
-    {
-        return Some(asset.clone());
+/// The name has to match exactly. A `contains` test picked up anything that
+/// carried the target triple, a `.tar.gz` next to the binary included, and the
+/// Go-era words were even weaker: any file with "windows" and "amd64" in it
+/// would do.
+///
+/// The Rust releases name their files `PureLink-<tag>-<target>`, with `.exe` on
+/// Windows. The Go-era `os`/`arch` names are still accepted, so an older release
+/// stays installable.
+pub fn asset_for_platform(assets: &[ReleaseAsset], tag: &str) -> Option<ReleaseAsset> {
+    let exe = if cfg!(windows) { ".exe" } else { "" };
+    let candidates = [
+        format!("PureLink-{tag}-{}{exe}", host_target()),
+        go_era_asset_name(tag),
+    ];
+    for name in candidates {
+        if let Some(asset) = assets.iter().find(|asset| asset.name == name) {
+            return Some(asset.clone());
+        }
     }
+    None
+}
+
+/// The name the Go build gave its own asset (`PureLink-v3.0.0-windows-amd64.exe`).
+fn go_era_asset_name(tag: &str) -> String {
     let os = std::env::consts::OS;
     let goos = if os == "macos" { "darwin" } else { os };
     let goarch = match std::env::consts::ARCH {
@@ -2114,11 +2137,8 @@ pub fn asset_for_platform(assets: &[ReleaseAsset]) -> Option<ReleaseAsset> {
         "aarch64" => "arm64",
         other => other,
     };
-    assets
-        .iter()
-        .filter(is_binary)
-        .find(|asset| asset.name.contains(goos) && asset.name.contains(goarch))
-        .cloned()
+    let exe = if cfg!(windows) { ".exe" } else { "" };
+    format!("PureLink-{tag}-{goos}-{goarch}{exe}")
 }
 
 /// Compare two `v`-prefixed dotted versions the way the Go updater did.
@@ -2936,41 +2956,45 @@ mod tests {
     }
 
     #[test]
-    fn release_asset_matching_prefers_the_target_triple() {
+    fn release_asset_matching_is_exact() {
+        let tag = "v9.9.9";
+        let binary = format!("PureLink-{tag}-{}", host_target());
         let assets = vec![
             ReleaseAsset {
-                name: "PureLink-v9.9.9-windows-amd64.exe".to_string(),
+                name: format!("PureLink-{tag}-windows-amd64.exe"),
                 browser_download_url: "windows".to_string(),
             },
             ReleaseAsset {
-                name: format!("PureLink-v9.9.9-{}", host_target()),
+                name: binary.clone(),
                 browser_download_url: "host".to_string(),
             },
         ];
         assert_eq!(
-            asset_for_platform(&assets).map(|asset| asset.browser_download_url),
+            asset_for_platform(&assets, tag).map(|asset| asset.browser_download_url),
             Some("host".to_string())
         );
+        // The checksum beside it is not the binary.
         let with_checksum = vec![
             ReleaseAsset {
-                name: format!("PureLink-v9.9.9-{}.sha256", host_target()),
+                name: format!("{binary}.sha256"),
                 browser_download_url: "checksum".to_string(),
             },
             ReleaseAsset {
-                name: format!("PureLink-v9.9.9-{}", host_target()),
+                name: binary.clone(),
                 browser_download_url: "binary".to_string(),
             },
         ];
         assert_eq!(
-            asset_for_platform(&with_checksum).map(|asset| asset.browser_download_url),
+            asset_for_platform(&with_checksum, tag).map(|asset| asset.browser_download_url),
             Some("binary".to_string())
         );
-        assert!(asset_for_platform(&[]).is_none());
-        assert!(asset_for_platform(&[ReleaseAsset {
-            name: "unrelated.txt".to_string(),
-            browser_download_url: String::new(),
-        }])
-        .is_none());
+        // A name that only contains the triple is not the binary either.
+        let decoy = vec![ReleaseAsset {
+            name: format!("{binary}.tar.gz"),
+            browser_download_url: "decoy".to_string(),
+        }];
+        assert!(asset_for_platform(&decoy, tag).is_none());
+        assert!(asset_for_platform(&[], tag).is_none());
     }
 
     #[test]
