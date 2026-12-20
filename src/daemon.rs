@@ -19,8 +19,8 @@ use crate::autostart::Autostart;
 #[cfg(target_os = "windows")]
 use crate::platform::set_dialog_parent;
 use crate::platform::{
-    beep, clipboard_text, confirm, deliver_to_clipboard, message, message_error, notify_update,
-    open_target, read_clipboard, write_clipboard,
+    beep, clipboard_text, clipboard_writes, confirm, deliver_to_clipboard, message, message_error,
+    notify_update, open_target, read_clipboard, write_clipboard,
 };
 use crate::session::{open_engine, Options};
 use crate::tray::{self, Action, Tray};
@@ -389,6 +389,9 @@ fn handle_action(
 ) -> Option<u8> {
     // One owner decides whether a tool rings, and it reads the setting once.
     let sound = engine.config().sound;
+    // What the clipboard held before this action, so the watcher's bookkeeping
+    // below only runs for an action that actually wrote to it.
+    let writes_before = clipboard_writes();
     match action {
         Action::TogglePause => {
             *paused = !*paused;
@@ -552,9 +555,13 @@ fn handle_action(
             return Some(0);
         }
     }
-    // Keep the watcher from re-cleaning what the tray just wrote.
-    if let Some(text) = read_clipboard() {
-        *last_text = text;
+    // Keep the watcher from re-cleaning what the tray just wrote - but only when
+    // the tray wrote something. Doing it after every action recorded the raw
+    // link a user had just copied, and the daemon then never cleaned it.
+    if clipboard_writes() != writes_before {
+        if let Some(text) = read_clipboard() {
+            *last_text = text;
+        }
     }
     None
 }

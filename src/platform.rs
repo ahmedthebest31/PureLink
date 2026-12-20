@@ -7,6 +7,7 @@
 #[cfg(not(target_os = "windows"))]
 use std::io;
 use std::process::Command as ProcessCommand;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 #[cfg(target_os = "windows")]
 use std::thread;
@@ -14,6 +15,9 @@ use std::thread;
 use std::time::Duration;
 
 use purelink::APP_VERSION;
+
+/// Counts the writes [`write_clipboard`] has made.
+static WRITES: AtomicU64 = AtomicU64::new(0);
 
 /// Give a one-shot command a console to print on.
 ///
@@ -216,7 +220,19 @@ pub(crate) fn deliver_to_clipboard(outcome: Result<String, String>, beep_on_succ
 
 /// Write the clipboard, reporting whether it worked.
 pub(crate) fn write_clipboard(text: &str) -> bool {
-    with_clipboard(|clipboard| clipboard.set_text(text.to_string()).ok()).is_some()
+    let written = with_clipboard(|clipboard| clipboard.set_text(text.to_string()).ok()).is_some();
+    if written {
+        // Lets a caller that did not make the write itself - the daemon's menu
+        // dispatch - see that the clipboard changed.
+        WRITES.fetch_add(1, Ordering::Relaxed);
+    }
+    written
+}
+
+/// How many writes this process has made, so a caller can tell whether the
+/// action it just ran put something on the clipboard.
+pub(crate) fn clipboard_writes() -> u64 {
+    WRITES.load(Ordering::Relaxed)
 }
 
 /// Short audible confirmation.
