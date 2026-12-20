@@ -1037,10 +1037,14 @@ fn spawn_rules_update(engine: Arc<Engine>, sender: Sender<Notice>) {
 }
 
 /// Spawn a worker that asks GitHub for a new release.
-fn spawn_update_check(engine: Arc<Engine>, sender: Sender<Notice>, silent: bool) {
+///
+/// `silent` keeps the answer off the screen (that is the startup check), and
+/// `force` decides whether a release the user already declined may be offered
+/// again.
+fn spawn_update_check(engine: Arc<Engine>, sender: Sender<Notice>, silent: bool, force: bool) {
     thread::spawn(move || {
         let result = engine
-            .check_for_updates(true)
+            .check_for_updates(force)
             .map_err(|err| err.to_string());
         let _ = sender.send(Notice::UpdateCheck { result, silent });
     });
@@ -1094,7 +1098,9 @@ fn run_daemon(options: &Options) -> Result<u8, String> {
     }
 
     let (sender, receiver) = mpsc::channel::<Notice>();
-    spawn_update_check(Arc::clone(&engine), sender.clone(), true);
+    // Silent and not forced: a new release never interrupts a launch, and one
+    // the user already declined is not offered again until they ask.
+    spawn_update_check(Arc::clone(&engine), sender.clone(), true, false);
 
     let ticker_engine = Arc::clone(&engine);
     thread::spawn(move || loop {
@@ -1198,12 +1204,21 @@ fn show_notice(notice: Notice, engine: &Arc<Engine>, sender: &Sender<Notice>) ->
                     }
                 }
                 Ok(UpdateCheck::Available {
+                    current,
                     latest,
                     asset,
                     checksum,
-                    ..
                 }) => {
-                    let body = format!("Update {latest} is available.\nDo you want to download and install it now?");
+                    // The startup check only records what it found. Asking the
+                    // question is the job of the explicit menu entry, so a
+                    // freshly installed build is never greeted by a dialog.
+                    if silent {
+                        eprintln!("update available: {current} -> {latest}");
+                        return None;
+                    }
+                    let body = format!(
+                        "You are on {current}. Update {latest} is available.\nDo you want to download and install it now?"
+                    );
                     if !confirm("Update Available", &body) {
                         let _ = engine.skip_version(&latest);
                         return None;
@@ -1286,7 +1301,7 @@ fn handle_action(
             }
         }
         Action::UpdateFilters => spawn_rules_update(Arc::clone(engine), sender.clone()),
-        Action::CheckUpdates => spawn_update_check(Arc::clone(engine), sender.clone(), false),
+        Action::CheckUpdates => spawn_update_check(Arc::clone(engine), sender.clone(), false, true),
         Action::ReleaseNotes => {
             open_target(RELEASE_NOTES_URL);
             // Opening the notes is the acknowledgement, so the marker clears
