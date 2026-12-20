@@ -383,6 +383,9 @@ impl Workers {
                     // block on arboard, and the answer the user cares about is
                     // whether the clipboard still holds what was cleaned.
                     let current = read_clipboard_state();
+                    // The read and the write are two calls, so a copy that lands
+                    // between them is still written over: arboard has no
+                    // compare-and-swap, and this is as close as it gets.
                     let wrote = may_write_cleaned(&result.text, &text, &current)
                         && write_clipboard(&result.text);
                     let outcome = decide_clean_outcome(&result.text, &text, &current, wrote);
