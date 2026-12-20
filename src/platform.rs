@@ -421,6 +421,38 @@ pub(crate) fn message(title: &str, body: &str) {
     {
         show_windows_message(title, body, Dialog::Info);
     }
+    #[cfg(not(target_os = "windows"))]
+    {
+        // The dialog helper below blocks until the box is dismissed, and the
+        // daemon calls this from the loop that watches the clipboard and pumps
+        // the menu: an open notice used to stop cleaning and queue every menu
+        // click behind it. It runs on a thread of its own instead.
+        //
+        // Windows stays synchronous: MessageBoxW pumps this thread's messages
+        // itself, so the tray keeps working while the box is up.
+        let title = title.to_string();
+        let body = body.to_string();
+        thread::spawn(move || show_unix_message(&title, &body));
+    }
+}
+
+/// Show a notice and wait for it to be dismissed.
+///
+/// For a caller that is about to exit: the daemon's failed start has no console
+/// on Windows and nothing else to say, so the box is the whole message and the
+/// process has to stay alive until it has been read.
+pub(crate) fn message_and_wait(title: &str, body: &str) {
+    #[cfg(target_os = "windows")]
+    {
+        show_windows_message(title, body, Dialog::Info);
+    }
+    #[cfg(not(target_os = "windows"))]
+    show_unix_message(title, body);
+}
+
+/// The blocking half of [`message`], on the thread that shows it.
+#[cfg(not(target_os = "windows"))]
+fn show_unix_message(title: &str, body: &str) {
     #[cfg(target_os = "macos")]
     {
         let script = format!(

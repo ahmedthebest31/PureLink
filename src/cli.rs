@@ -28,7 +28,7 @@ use purelink::{
 
 use crate::daemon::{run_daemon, ALREADY_RUNNING};
 use crate::platform::{
-    attach_console, message_error, read_clipboard, started_from_a_terminal, write_clipboard_for,
+    attach_console, message_and_wait, read_clipboard, started_from_a_terminal, write_clipboard_for,
 };
 use crate::session::{open_engine, Options};
 
@@ -263,7 +263,9 @@ pub fn run(args: Vec<OsString>) -> ExitCode {
             // A daemon that cannot start has no terminal to complain on: the
             // window is the only place the user will see it.
             if daemon {
-                message_error(APP_NAME, &message);
+                // Waited for: the process ends here, and a dialog on a thread
+                // would go with it.
+                message_and_wait(APP_NAME, &message);
             }
             ExitCode::from(EXIT_FAILURE)
         }
