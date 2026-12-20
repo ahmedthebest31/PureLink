@@ -13,7 +13,7 @@
 //! nor muda/tray-icon changes the policy; nothing here should switch it to
 //! `Accessory`.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::fmt;
 
 use tray_icon::menu::{
@@ -265,6 +265,12 @@ pub struct Tray {
     /// list really changed. Rebuilding it on every tick destroyed and recreated
     /// five menu items four times a second.
     shown_history: RefCell<Vec<String>>,
+    /// Whether filtering is paused, kept here so the tooltip can be composed
+    /// from it and from the update notice.
+    paused: Cell<bool>,
+    /// A release found by the silent startup check. It is not a dialog: it is
+    /// the line in the tooltip that tells the user an update exists at all.
+    update_available: RefCell<Option<String>>,
 }
 
 impl Tray {
@@ -435,6 +441,8 @@ impl Tray {
             icon: tray_icon,
             items,
             shown_history: RefCell::new(Vec::new()),
+            paused: Cell::new(false),
+            update_available: RefCell::new(None),
         };
         tray.sync(&config);
         Ok(tray)
@@ -493,13 +501,36 @@ impl Tray {
 
     /// Reflect the pause state in the menu label and the tooltip.
     pub fn set_paused(&self, paused: bool) {
+        self.paused.set(paused);
         if paused {
             self.items.pause.set_text("Resume Protection");
-            let _ = self.icon.set_tooltip(Some(TOOLTIP_PAUSED));
         } else {
             self.items.pause.set_text("Pause Protection");
-            let _ = self.icon.set_tooltip(Some(TOOLTIP_ACTIVE));
         }
+        self.refresh_tooltip();
+    }
+
+    /// Note that a release is waiting.
+    ///
+    /// The startup check is silent by design, but silence is not the same as
+    /// invisible: the tooltip is where the finding shows up without a dialog.
+    pub fn set_update_available(&self, latest: &str) {
+        *self.update_available.borrow_mut() = Some(latest.to_string());
+        self.refresh_tooltip();
+    }
+
+    /// Compose the tooltip from the pause state and any waiting release.
+    fn refresh_tooltip(&self) {
+        let state = if self.paused.get() {
+            TOOLTIP_PAUSED
+        } else {
+            TOOLTIP_ACTIVE
+        };
+        let tip = match &*self.update_available.borrow() {
+            Some(latest) => format!("{state} - update {latest} available"),
+            None => state.to_string(),
+        };
+        let _ = self.icon.set_tooltip(Some(&tip));
     }
 
     /// Update the status line at the top of the menu.

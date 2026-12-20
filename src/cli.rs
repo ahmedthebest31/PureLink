@@ -1299,7 +1299,7 @@ fn run_daemon(options: &Options) -> Result<u8, String> {
         }
 
         while let Ok(notice) = receiver.try_recv() {
-            if let Some(code) = show_notice(notice, &engine, &sender) {
+            if let Some(code) = show_notice(notice, &engine, &tray, &sender) {
                 return Ok(code);
             }
         }
@@ -1338,7 +1338,12 @@ fn run_daemon(options: &Options) -> Result<u8, String> {
 }
 
 /// Show a worker notice, returning an exit code when the daemon must stop.
-fn show_notice(notice: Notice, engine: &Arc<Engine>, sender: &Sender<Notice>) -> Option<u8> {
+fn show_notice(
+    notice: Notice,
+    engine: &Arc<Engine>,
+    tray: &Tray,
+    sender: &Sender<Notice>,
+) -> Option<u8> {
     match notice {
         Notice::Info { title, body } => {
             message(&title, &body);
@@ -1378,7 +1383,11 @@ fn show_notice(notice: Notice, engine: &Arc<Engine>, sender: &Sender<Notice>) ->
                     // question is the job of the explicit menu entry, so a
                     // freshly installed build is never greeted by a dialog.
                     if silent {
+                        // No dialog at startup, but the user has to be able to
+                        // find out: the tray tooltip carries the notice until
+                        // "Check for App Updates" is used.
                         eprintln!("update available: {current} -> {latest}");
+                        tray.set_update_available(&latest);
                         return None;
                     }
                     let body = format!(
