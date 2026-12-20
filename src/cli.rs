@@ -28,9 +28,18 @@ use purelink::{
 
 use crate::daemon::{run_daemon, ALREADY_RUNNING};
 use crate::platform::{
-    attach_console, message_error, read_clipboard, started_from_a_terminal, write_clipboard,
+    attach_console, message_error, read_clipboard, started_from_a_terminal, write_clipboard_for,
 };
 use crate::session::{open_engine, Options};
+
+/// How long `--copy` keeps serving the clipboard before the command exits.
+///
+/// The daemon holds its handle for as long as it runs; a one-shot command cannot,
+/// and on X11 and Wayland the content is served by the process that set it. Long
+/// enough for a clipboard manager to take it over (it does so in milliseconds)
+/// and for a paste made in that window to be answered, short enough that the
+/// command still returns at once.
+const COPY_HOLD: Duration = Duration::from_millis(500);
 
 const EXIT_FAILURE: u8 = 1;
 
@@ -366,7 +375,7 @@ fn print_result(options: &Options, value: &str, kind: CleanKind) -> Result<u8, S
     } else {
         println!("{value}");
     }
-    if options.copy && !write_clipboard(value) {
+    if options.copy && !write_clipboard_for(value, COPY_HOLD) {
         return Err("cannot write to the clipboard".to_string());
     }
     Ok(0)
@@ -399,7 +408,7 @@ fn run_once(engine: &Engine, options: &Options, command: &Command) -> Result<u8,
                     }
                     // `--copy` asked for the result on the clipboard, and the
                     // explanation goes to the screen: both happen.
-                    if options.copy && !write_clipboard(&result.text) {
+                    if options.copy && !write_clipboard_for(&result.text, COPY_HOLD) {
                         return Err("cannot write to the clipboard".to_string());
                     }
                     continue;

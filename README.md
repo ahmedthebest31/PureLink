@@ -214,7 +214,7 @@ Options, accepted before or after the subcommand:
 | --- | --- |
 | `--config-dir <DIR>` | Use a different config directory |
 | `--clipboard` | Read the input from the clipboard instead of arguments or stdin |
-| `--copy` | Copy the result back to the clipboard. Refused when a piped file gives more than one result |
+| `--copy` | Copy the result back to the clipboard, holding it for half a second on Linux so the desktop can take it over before the command exits. Refused when a piped file gives more than one result |
 | `--json` | Machine-readable output (`{"kind": ..., "output": ...}` - keys are sorted). With a piped file, one object per line |
 | `--explain` | With `clean`: print the cleaned link, then every change and the rule behind it |
 

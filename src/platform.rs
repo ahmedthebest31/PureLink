@@ -291,6 +291,37 @@ pub(crate) fn write_clipboard(text: &str) -> bool {
     written
 }
 
+/// Write the clipboard and keep serving it for `hold` before returning.
+///
+/// The daemon can write and carry on: its handle lives as long as it does. A
+/// one-shot command cannot, and on X11 and Wayland the content is served by the
+/// process that set it. Writing and exiting at once therefore left an empty
+/// clipboard behind - `--copy` printed the cleaned link, exited 0, and the paste
+/// came back with nothing - because there was no longer anyone to answer the
+/// request. Holding the write open is what lets a clipboard manager take the
+/// content over, and what answers a paste made inside that window on a desktop
+/// that has no manager.
+pub(crate) fn write_clipboard_for(text: &str, hold: Duration) -> bool {
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let written = {
+        use arboard::SetExtLinux;
+        let deadline = Instant::now() + hold;
+        with_clipboard(|clipboard| clipboard.set().wait_until(deadline).text(text.to_string()))
+            .is_ok()
+    };
+    #[cfg(not(all(unix, not(target_os = "macos"))))]
+    let written = {
+        // The other platforms copy the content into the system clipboard, so
+        // there is nothing left to serve once the call returns.
+        let _ = hold;
+        write_clipboard(text)
+    };
+    if written {
+        WRITES.fetch_add(1, Ordering::Relaxed);
+    }
+    written
+}
+
 /// How many writes this process has made, so a caller can tell whether the
 /// action it just ran put something on the clipboard.
 pub(crate) fn clipboard_writes() -> u64 {
