@@ -559,6 +559,9 @@ fn show_notice(
                     }
                 }
                 Ok(UpdateCheck::UpToDate { current }) => {
+                    // The answer is "nothing waiting", so the entry that said
+                    // otherwise goes back to its plain label.
+                    tray.clear_update_available();
                     if !silent {
                         message(
                             "Up to Date",

@@ -596,6 +596,20 @@ impl Tray {
         self.refresh_tooltip();
     }
 
+    /// Note that there is no release waiting after all.
+    ///
+    /// The entry said "update available" until the process restarted, so a check
+    /// that came back up to date left the menu claiming the opposite.
+    pub fn clear_update_available(&self) {
+        *self.update_available.borrow_mut() = None;
+        if let Some(item) = self.items.item(ID_CHECK_UPDATES) {
+            if item.text() != CHECK_UPDATES_LABEL {
+                item.set_text(CHECK_UPDATES_LABEL);
+            }
+        }
+        self.refresh_tooltip();
+    }
+
     /// Compose the tooltip from the pause state and any waiting release.
     fn refresh_tooltip(&self) {
         let state = if self.paused.get() {
