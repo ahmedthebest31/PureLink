@@ -7,6 +7,7 @@
 #[cfg(not(target_os = "windows"))]
 use std::io;
 use std::process::Command as ProcessCommand;
+use std::sync::Mutex;
 #[cfg(target_os = "windows")]
 use std::thread;
 #[cfg(target_os = "windows")]
@@ -145,9 +146,33 @@ pub(crate) fn started_from_a_terminal() -> bool {
     std::io::stdout().is_terminal() || std::io::stderr().is_terminal()
 }
 
+/// The process's clipboard handle, created on first use.
+///
+/// It has to outlive the write. On X11 the handle owns the selection: the
+/// content is served by the process that set it, and dropping the handle hands
+/// it to a clipboard manager if one is running and destroys it when none is. A
+/// handle per call therefore loses every write on a desktop without a clipboard
+/// manager - the cleaned link is written, the handle drops, and the paste comes
+/// back empty - and it opened and closed an X connection twice a second in the
+/// daemon besides.
+static CLIPBOARD: Mutex<Option<arboard::Clipboard>> = Mutex::new(None);
+
+/// Run `action` with the clipboard handle, creating it if this is the first use.
+fn with_clipboard<T>(action: impl FnOnce(&mut arboard::Clipboard) -> Option<T>) -> Option<T> {
+    let mut guard = match CLIPBOARD.lock() {
+        Ok(guard) => guard,
+        // A panic in one caller must not cost the process its clipboard.
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if guard.is_none() {
+        *guard = arboard::Clipboard::new().ok();
+    }
+    action(guard.as_mut()?)
+}
+
 /// Read the clipboard, if the platform lets us.
 pub(crate) fn read_clipboard() -> Option<String> {
-    arboard::Clipboard::new().ok()?.get_text().ok()
+    with_clipboard(|clipboard| clipboard.get_text().ok())
 }
 
 /// The clipboard text, or the reason there is none.
@@ -191,10 +216,7 @@ pub(crate) fn deliver_to_clipboard(outcome: Result<String, String>, beep_on_succ
 
 /// Write the clipboard, reporting whether it worked.
 pub(crate) fn write_clipboard(text: &str) -> bool {
-    match arboard::Clipboard::new() {
-        Ok(mut clipboard) => clipboard.set_text(text.to_string()).is_ok(),
-        Err(_) => false,
-    }
+    with_clipboard(|clipboard| clipboard.set_text(text.to_string()).ok()).is_some()
 }
 
 /// Short audible confirmation.
