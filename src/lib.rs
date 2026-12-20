@@ -36,7 +36,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::engine::general_purpose::{STANDARD as BASE64_STANDARD, URL_SAFE_NO_PAD};
@@ -382,9 +382,11 @@ pub fn user_config_dir() -> Option<PathBuf> {
 /// Mutable state guarded by one reader-writer lock, mirroring the Go `App` mutex.
 struct State {
     config: Config,
-    blocklist: Vec<String>,
-    prefixes: Vec<String>,
-    rules_version: u64,
+    /// The rule set exactly as it was loaded or downloaded.
+    rules: RuleConfig,
+    /// The same set, folded and merged with the user's own names, ready for
+    /// matching.
+    folded: Arc<Folded>,
 }
 
 /// Whether a finished run belongs in the recent history and the counter.
@@ -440,27 +442,56 @@ enum Step {
     Link(Target),
 }
 
+/// The rule set as matching uses it: every name folded to lowercase once, with
+/// the user's own extra names already merged in.
+///
+/// It sits behind an `Arc` in the state so a clipboard event clones a pointer
+/// instead of rebuilding and re-folding seventy strings.
+struct Folded {
+    blocklist: Vec<String>,
+    prefixes: Vec<String>,
+}
+
 impl State {
     /// A fresh state: the default settings and the rules compiled into this
     /// build.
     fn new(config: Config) -> Self {
         let mut state = Self {
             config,
-            blocklist: Vec::new(),
-            prefixes: Vec::new(),
-            rules_version: 0,
+            rules: RuleConfig::default(),
+            folded: Arc::new(Folded {
+                blocklist: Vec::new(),
+                prefixes: Vec::new(),
+            }),
         };
         state.install(bundled_rules());
         state
     }
 
     /// Make `rules` the active rule set. Every path that loads, downloads or
-    /// falls back to a rule set goes through here, so the three fields can
-    /// never disagree about which set is in force.
+    /// falls back to a rule set goes through here, so the raw set and the folded
+    /// one can never disagree about which set is in force.
     fn install(&mut self, rules: RuleConfig) {
-        self.blocklist = rules.blocklist;
-        self.prefixes = rules.prefixes;
-        self.rules_version = rules.version;
+        self.rules = rules;
+        self.refold();
+    }
+
+    /// Rebuild the folded rule set from the rules in force and the user's own
+    /// extra names.
+    ///
+    /// Only called when one of those changes: a rule set is installed, a config
+    /// file is read, or a setting is written. Never on a read.
+    fn refold(&mut self) {
+        let fold = |extra: &[String], base: &[String]| -> Vec<String> {
+            base.iter()
+                .chain(extra.iter())
+                .map(|name| name.to_lowercase())
+                .collect()
+        };
+        self.folded = Arc::new(Folded {
+            blocklist: fold(&self.config.extra_blocklist, &self.rules.blocklist),
+            prefixes: fold(&self.config.extra_prefixes, &self.rules.prefixes),
+        });
     }
 }
 
@@ -472,8 +503,9 @@ struct Snapshot {
     cloud_boost: bool,
     youtube_shorts: bool,
     ignore_list: Vec<String>,
-    blocklist: Vec<String>,
-    prefixes: Vec<String>,
+    /// Shared with the state rather than rebuilt: the folded set only changes
+    /// when the rules or the user's extra names do.
+    rules: Arc<Folded>,
 }
 
 /// The PureLink engine: settings, tracking rules and every cleaning rule.
@@ -532,17 +564,17 @@ impl Engine {
 
     /// Snapshot of the active blocklist.
     pub fn rules(&self) -> Vec<String> {
-        self.read_state().blocklist.clone()
+        self.read_state().rules.blocklist.clone()
     }
 
     /// Version of the rule set currently in force.
     pub fn rules_version(&self) -> u64 {
-        self.read_state().rules_version
+        self.read_state().rules.version
     }
 
     /// Snapshot of the active prefixes.
     pub fn rule_prefixes(&self) -> Vec<String> {
-        self.read_state().prefixes.clone()
+        self.read_state().rules.prefixes.clone()
     }
 
     /// Read config and rules from disk.
@@ -571,6 +603,8 @@ impl Engine {
     {
         let mut state = self.write_state();
         f(&mut state.config);
+        // The user's own extra names are part of the folded set.
+        state.refold();
         write_json_file(&self.config_path, &state.config)?;
         Ok(state.config.clone())
     }
@@ -1060,22 +1094,7 @@ impl Engine {
             cloud_boost: state.config.cloud_boost,
             youtube_shorts: state.config.youtube_shorts,
             ignore_list: state.config.ignore_list.clone(),
-            // Matching is case-insensitive, so the snapshot carries the names
-            // folded once instead of folding them on every parameter. The
-            // user's own names are merged in here, so they survive every rules
-            // update.
-            blocklist: state
-                .blocklist
-                .iter()
-                .chain(state.config.extra_blocklist.iter())
-                .map(|name| name.to_lowercase())
-                .collect(),
-            prefixes: state
-                .prefixes
-                .iter()
-                .chain(state.config.extra_prefixes.iter())
-                .map(|prefix| prefix.to_lowercase())
-                .collect(),
+            rules: Arc::clone(&state.folded),
         }
     }
 
@@ -1117,7 +1136,10 @@ impl Engine {
         };
         match parse_config(&text) {
             Ok(config) => {
-                self.write_state().config = config;
+                let mut state = self.write_state();
+                state.config = config;
+                // The file may carry different extra names than the defaults.
+                state.refold();
                 Ok(())
             }
             Err(err) => {
@@ -1545,8 +1567,13 @@ fn capitalize_words(value: &str) -> String {
 /// Whether a parameter name is on the tracking list, case-insensitively.
 fn is_tracking_parameter(name: &str, snapshot: &Snapshot) -> bool {
     let folded = name.to_lowercase();
-    let exact = snapshot.blocklist.iter().any(|blocked| blocked == &folded);
+    let exact = snapshot
+        .rules
+        .blocklist
+        .iter()
+        .any(|blocked| blocked == &folded);
     let prefixed = snapshot
+        .rules
         .prefixes
         .iter()
         .any(|prefix| !prefix.is_empty() && folded.starts_with(prefix.as_str()));
@@ -2531,6 +2558,16 @@ mod tests {
 
         let result = engine.process("https://example.com/p?mytoken=abc&mc_cid=1&keep=2");
         assert_eq!(result.text, "https://example.com/p?keep=2");
+
+        // The folded set is rebuilt when the settings are written, so a name
+        // added later is honoured straight away.
+        engine
+            .mutate_config(|config| config.extra_blocklist.push("Later".to_string()))
+            .expect("config saved");
+        assert_eq!(
+            engine.clean_text("https://example.com/p?later=1&mytoken=2&keep=3"),
+            "https://example.com/p?keep=3"
+        );
     }
 
     #[test]
