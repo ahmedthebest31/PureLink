@@ -8,9 +8,6 @@ use serde_json::Value as JsonValue;
 use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Check a downloaded release binary before it is allowed to replace the
-/// running executable.
-///
 /// The current time in Unix seconds, or zero when the clock is before the epoch.
 pub fn unix_now() -> u64 {
     std::time::SystemTime::now()
