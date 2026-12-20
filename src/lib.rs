@@ -1390,7 +1390,10 @@ fn write_json_file<T: Serialize>(path: &Path, value: &T) -> Result<()> {
 /// The Go version inspected `rune(check[0])` with `unicode.IsLetter`; here the
 /// first byte must be ASCII, which covers every real Windows drive letter.
 pub fn is_windows_path(input: &str) -> bool {
-    let check = input.trim_matches('"');
+    // The same quotes `unquote_path` strips: a single-quoted path was not
+    // recognised at all, so it was returned unchanged even though the
+    // conversion would have handled it.
+    let check = input.trim_matches(|character| character == '"' || character == '\'');
     let bytes = check.as_bytes();
     // A drive letter only starts a path when a separator follows it. Without
     // that, "A: text" and "Note: something" were treated as paths and rewritten.
