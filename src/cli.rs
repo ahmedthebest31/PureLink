@@ -782,7 +782,7 @@ fn read_clipboard() -> Option<String> {
     arboard::Clipboard::new().ok()?.get_text().ok()
 }
 
-/// Whether the text is already a `/mnt/<drive>/...` path.
+/// Whether the text is already a `/mnt/<drive>` path, with or without the rest.
 fn is_wsl_path(text: &str) -> bool {
     let trimmed = text.trim();
     let Some(rest) = trimmed.strip_prefix("/mnt/") else {
@@ -790,7 +790,7 @@ fn is_wsl_path(text: &str) -> bool {
     };
     let mut characters = rest.chars();
     matches!(characters.next(), Some(letter) if letter.is_ascii_alphabetic())
-        && matches!(characters.next(), Some('/'))
+        && matches!(characters.next(), None | Some('/'))
 }
 
 /// The clipboard text, or the reason there is none.
@@ -1910,6 +1910,17 @@ mod tests {
             parse(&args(&["jwt", "a.b.c"])).expect("parsed").1,
             Command::Jwt("a.b.c".to_string())
         );
+    }
+
+    #[test]
+    fn a_bare_mnt_drive_is_a_wsl_path() {
+        assert!(is_wsl_path("/mnt/c"));
+        assert!(is_wsl_path("/mnt/c/Users/ahmed"));
+        assert!(is_wsl_path("  /mnt/d  "));
+        assert!(!is_wsl_path("/mnt/"));
+        assert!(!is_wsl_path("/mnt/1/x"));
+        assert!(!is_wsl_path("/media/c"));
+        assert!(!is_wsl_path("C:/Users/ahmed"));
     }
 
     #[test]
