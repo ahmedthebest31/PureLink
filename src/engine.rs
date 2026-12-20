@@ -637,6 +637,15 @@ impl Engine {
     }
 
     /// Not available on wasm32: the browser target has no HTTP client.
+    ///
+    /// The three network entry points answer [`Error::Unsupported`] here rather
+    /// than being absent, so a caller never has to know which target it is on.
+    #[cfg(target_arch = "wasm32")]
+    pub fn update_rules(&self, _timeout: Duration) -> Result<()> {
+        Err(Error::Unsupported)
+    }
+
+    /// Not available on wasm32: the browser target has no HTTP client.
     #[cfg(target_arch = "wasm32")]
     pub fn check_for_updates(&self, _force: bool) -> Result<crate::UpdateCheck> {
         Err(Error::Unsupported)

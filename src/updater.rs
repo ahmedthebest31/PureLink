@@ -144,28 +144,6 @@ impl Engine {
         }
         Ok(exe)
     }
-
-    /// Not available on wasm32: the browser target has no HTTP client.
-    #[cfg(target_arch = "wasm32")]
-    pub fn update_rules(&self, _timeout: Duration) -> Result<()> {
-        Err(Error::Unsupported)
-    }
-
-    /// Not available on wasm32: the browser target has no HTTP client.
-    #[cfg(target_arch = "wasm32")]
-    pub fn check_for_updates(&self, _force: bool) -> Result<UpdateCheck> {
-        Err(Error::Unsupported)
-    }
-
-    /// Not available on wasm32: replacing a running binary makes no sense there.
-    #[cfg(target_arch = "wasm32")]
-    pub fn download_and_install(
-        &self,
-        _download_url: &str,
-        _checksum_url: Option<&str>,
-    ) -> Result<PathBuf> {
-        Err(Error::Unsupported)
-    }
 }
 
 /// Check a downloaded release binary before it is allowed to replace the
