@@ -645,8 +645,8 @@ fn attach_console() {
         OPEN_EXISTING,
     };
     use windows_sys::Win32::System::Console::{
-        AllocConsole, AttachConsole, SetStdHandle, ATTACH_PARENT_PROCESS, STD_ERROR_HANDLE,
-        STD_OUTPUT_HANDLE,
+        AllocConsole, AttachConsole, GetStdHandle, SetStdHandle, ATTACH_PARENT_PROCESS,
+        STD_ERROR_HANDLE, STD_OUTPUT_HANDLE,
     };
 
     static ONCE: Once = Once::new();
@@ -655,6 +655,14 @@ fn attach_console() {
         // that outlives the call, and the handle is only installed as the
         // process's standard handle.
         unsafe {
+            // A handle that is already there means a console, or a file someone
+            // redirected to: `purelink clean url > out.txt` has to land in the
+            // file, and rebinding would send it to the console instead (and pop
+            // a window for a process that had none).
+            let existing = GetStdHandle(STD_OUTPUT_HANDLE);
+            if !existing.is_null() && existing != INVALID_HANDLE_VALUE {
+                return;
+            }
             if AttachConsole(ATTACH_PARENT_PROCESS) == 0 {
                 AllocConsole();
             }
