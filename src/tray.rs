@@ -261,6 +261,10 @@ pub struct Items {
 pub struct Tray {
     icon: TrayIcon,
     items: Items,
+    /// The history the submenu currently shows, so it is only rebuilt when the
+    /// list really changed. Rebuilding it on every tick destroyed and recreated
+    /// five menu items four times a second.
+    shown_history: RefCell<Vec<String>>,
 }
 
 impl Tray {
@@ -430,6 +434,7 @@ impl Tray {
         let tray = Self {
             icon: tray_icon,
             items,
+            shown_history: RefCell::new(Vec::new()),
         };
         tray.sync(&config);
         Ok(tray)
@@ -459,7 +464,9 @@ impl Tray {
         self.items.wsl_mode.set_checked(config.wsl_mode);
         self.items.sound.set_checked(config.sound);
         self.items.unshorten.set_checked(config.unshorten);
-        self.sync_history(&config.history);
+        if *self.shown_history.borrow() != config.history {
+            self.sync_history(&config.history);
+        }
     }
 
     /// Rebuild the "Recent History" submenu from the stored entries.
@@ -468,6 +475,7 @@ impl Tray {
     /// one; the menu API used here cannot hide an entry, so the submenu is
     /// rebuilt with exactly the entries that exist.
     pub fn sync_history(&self, history: &[String]) {
+        *self.shown_history.borrow_mut() = history.to_vec();
         let mut current = self.items.history_items.borrow_mut();
         for item in current.iter() {
             let _ = self.items.history.remove(item);
