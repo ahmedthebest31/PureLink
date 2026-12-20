@@ -474,10 +474,11 @@ pub fn unix_now() -> u64 {
 /// Seconds until the tracking-rule list is due for a refresh; zero means now.
 ///
 /// `updated_at` is [`Config::rules_updated_at`], so zero - never refreshed - is
-/// due immediately. Pure, because the answer is the whole feature: the daemon
-/// sleeps for it and the README promises it. It says "due", not "fetch now": a
-/// caller that has just refreshed has to notice when the answer is still zero and
-/// back off, or a stamp that does not advance becomes a request loop.
+/// due immediately. Pure, because the answer is the whole feature: [`rules_refresh_due`]
+/// is the question the daemon's ticker asks once a minute, and the README promises
+/// the result. It says "due", not "fetch now": a caller that has just refreshed has to
+/// notice when the answer is still zero and back off, or a stamp that does not advance
+/// becomes a request loop.
 pub fn rules_refresh_in(now: u64, updated_at: u64) -> u64 {
     // Zero is "never refreshed". So is a stamp further ahead than a whole period:
     // a clock that was wrong at the moment of one successful refresh and was then
