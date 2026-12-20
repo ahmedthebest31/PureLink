@@ -73,9 +73,30 @@ jobs:
           fi
           echo "tag ${{ github.ref_name }} matches Cargo.toml version ${VERSION}"
 
+  # The checks job runs on Linux, so every `cfg(windows)` line was compiled for
+  # the first time on a tag - which is exactly when a compile error costs a
+  # release. This job compiles the Windows target on every run instead.
+  windows-check:
+    name: Windows compile check
+    runs-on: windows-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-check
+
+      - name: Check the Windows build
+        run: cargo check --all-targets --locked
+
   build:
     name: Build ${{ matrix.target }}
-    needs: [checks, version-check]
+    needs: [checks, version-check, windows-check]
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false

@@ -79,6 +79,10 @@ winres = "0.1"
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
+    # CreateFileW lives behind this one: its signature names SECURITY_ATTRIBUTES,
+    # and windows-sys gates the whole item on the Security feature. Without it the
+    # Windows build does not compile at all.
+    "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_Console",
     "Win32_System_Diagnostics_Debug",
