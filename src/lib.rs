@@ -656,7 +656,7 @@ impl Engine {
     /// The one-shot CLI called [`Engine::clean`] per line and every call
     /// rewrote the config file, so piping a thousand links meant a thousand
     /// writes of the same file. This records the whole run in one write, under
-    /// the same [`belongs_in_history`] rule as a single run.
+    /// the same rule as a single run: a link was cleaned and the text changed.
     pub fn clean_batch(&self, inputs: &[String]) -> Vec<(CleanResult, Vec<String>)> {
         let results: Vec<(CleanResult, Vec<String>)> =
             inputs.iter().map(|input| self.clean_once(input)).collect();
