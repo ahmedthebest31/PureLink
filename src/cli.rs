@@ -1081,7 +1081,17 @@ fn run_daemon(options: &Options) -> Result<u8, String> {
 
     let tray = Tray::build(&engine).map_err(|err| err.to_string())?;
     let autostart = Autostart::new();
-    tray.set_startup_checked(autostart.is_enabled());
+    let startup_enabled = autostart.is_enabled();
+    tray.set_startup_checked(startup_enabled);
+    // A winget upgrade or a download from the releases page leaves the old
+    // startup entry pointing at the copy that used to be installed. That copy
+    // then starts with Windows, the new one exits with "already running", and
+    // the tray the user sees is the old build. Point the entry at this binary.
+    if startup_enabled {
+        if let Err(err) = autostart.enable() {
+            eprintln!("warning: could not refresh the startup entry: {err}");
+        }
+    }
 
     // One system notification for a new version: never on a first install, and
     // never twice for the same version.
