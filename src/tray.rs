@@ -3,7 +3,7 @@
 //! The menu mirrors the Go systray layout one entry at a time, including the
 //! submenu structure, the checkbox toggles and the five-entry recent history.
 //!
-//! Everything here runs on the main thread: the daemon loop in [`crate::cli`]
+//! Everything here runs on the main thread: the daemon loop in [`crate::daemon`]
 //! pumps platform events, drains [`MenuEvent`]s, and applies menu changes. That
 //! is a hard requirement on macOS, where AppKit menus may only be touched from
 //! the main thread.
@@ -13,11 +13,12 @@
 //! nor muda/tray-icon changes the policy; nothing here should switch it to
 //! `Accessory`.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::fmt;
 
 use tray_icon::menu::{
-    CheckMenuItem, ContextMenu, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu,
+    CheckMenuItem, ContextMenu, IsMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem,
+    Submenu,
 };
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
@@ -34,6 +35,8 @@ const ID_HISTORY_ITEM: &str = "history-item-";
 const ID_WHATSAPP: &str = "whatsapp";
 const ID_TELEGRAM: &str = "telegram";
 const ID_UPDATE_FILTERS: &str = "update-filters";
+/// The menu entry that asks GitHub, and the same entry once a release is waiting.
+const CHECK_UPDATES_LABEL: &str = "Check for App Updates";
 const ID_CHECK_UPDATES: &str = "check-updates";
 const ID_RELEASE_NOTES: &str = "release-notes";
 const ID_YOUTUBE_SHORTS: &str = "youtube-shorts";
@@ -61,6 +64,10 @@ const ID_QUIT: &str = "quit";
 /// Release-notes label, and the one used until the user opens it.
 const RELEASE_NOTES_LABEL: &str = "View Release Notes";
 const RELEASE_NOTES_NEW_LABEL: &str = "View Release Notes (new)";
+/// The update entry says so in its own text, not only in the tooltip: a tooltip
+/// is not announced by a screen reader, and the tooltip is the only other place a
+/// waiting release shows up.
+const CHECK_UPDATES_NEW_LABEL: &str = "Check for App Updates (update available)";
 
 const TOOLTIP_ACTIVE: &str = "PureLink - Filtering Active";
 const TOOLTIP_PAUSED: &str = "PureLink - Filtering Paused";
@@ -96,12 +103,15 @@ impl From<tray_icon::Error> for TrayError {
 }
 
 /// Every user action the menu can trigger.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     /// Pause or resume clipboard cleaning.
     TogglePause,
-    /// Copy the history entry at this index back to the clipboard.
-    HistoryItem(usize),
+    /// Copy this history entry back to the clipboard.
+    ///
+    /// The text, not its position: a clean between the menu being built and the
+    /// click shifted every entry after it, so a click copied a different link.
+    HistoryItem(String),
     /// Format the clipboard as a WhatsApp link.
     WhatsApp,
     /// Format the clipboard as a Telegram link.
@@ -154,212 +164,296 @@ pub enum Action {
     Quit,
 }
 
+/// Where an entry sits in the menu.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Group {
+    /// The status line at the very top.
+    Status,
+    /// The "Social Tools" submenu.
+    Social,
+    /// The "Updates & Rules" submenu.
+    Updates,
+    /// The "Advanced Settings" submenu.
+    Advanced,
+    /// The "Developer Tools" submenu.
+    Developer,
+    /// The toggles above the last separator.
+    Options,
+    /// The entries below the last separator.
+    Footer,
+}
+
+/// What a menu entry is.
+#[derive(Clone, Copy)]
+enum Kind {
+    /// A plain, clickable entry.
+    Item,
+    /// A checkbox showing one setting from the config.
+    Setting(fn(&Config) -> bool),
+    /// A checkbox whose state is set from outside the config: "Run on Startup"
+    /// shows whether the login entry exists, which the daemon asks the platform.
+    External,
+    /// A label that cannot be clicked, for the status line.
+    Label,
+}
+
+/// One entry of the tray menu: the only list an entry appears in.
+///
+/// The id, the label, the action it fires, what kind of entry it is and where it
+/// lives. The menu is built from this table, an id is looked up in it, and the
+/// settings sync walks it, so adding an entry is one row here and nothing else.
+struct Entry {
+    id: &'static str,
+    label: &'static str,
+    action: Option<Action>,
+    kind: Kind,
+    group: Group,
+}
+
+impl Entry {
+    /// A plain, clickable entry.
+    const fn item(id: &'static str, label: &'static str, action: Action, group: Group) -> Self {
+        Self {
+            id,
+            label,
+            action: Some(action),
+            kind: Kind::Item,
+            group,
+        }
+    }
+
+    /// A checkbox showing one setting.
+    const fn setting(
+        id: &'static str,
+        label: &'static str,
+        action: Action,
+        setting: fn(&Config) -> bool,
+        group: Group,
+    ) -> Self {
+        Self {
+            id,
+            label,
+            action: Some(action),
+            kind: Kind::Setting(setting),
+            group,
+        }
+    }
+
+    /// A checkbox whose state does not come from the config.
+    const fn checkbox(id: &'static str, label: &'static str, action: Action, group: Group) -> Self {
+        Self {
+            id,
+            label,
+            action: Some(action),
+            kind: Kind::External,
+            group,
+        }
+    }
+
+    /// A label that cannot be clicked.
+    const fn label(id: &'static str, text: &'static str, group: Group) -> Self {
+        Self {
+            id,
+            label: text,
+            action: None,
+            kind: Kind::Label,
+            group,
+        }
+    }
+}
+
+/// The menu, top to bottom and submenu by submenu.
+///
+/// One row per entry: the whole menu is readable at once, and an entry is added
+/// by adding a row. The layout is hand-kept because rustfmt would put every
+/// argument on its own line.
+#[rustfmt::skip]
+const ENTRIES: &[Entry] = &[
+    Entry::label(ID_STATUS, "Status: Active", Group::Status),
+    Entry::item(ID_WHATSAPP, "Convert to WhatsApp", Action::WhatsApp, Group::Social),
+    Entry::item(ID_TELEGRAM, "Convert to Telegram", Action::Telegram, Group::Social),
+    Entry::item(ID_UPDATE_FILTERS, "Update Filters Now", Action::UpdateFilters, Group::Updates),
+    Entry::item(ID_CHECK_UPDATES, CHECK_UPDATES_LABEL, Action::CheckUpdates, Group::Updates),
+    Entry::item(
+        ID_RELEASE_NOTES, RELEASE_NOTES_NEW_LABEL, Action::ReleaseNotes, Group::Updates,
+    ),
+    Entry::setting(
+        ID_YOUTUBE_SHORTS, "YouTube Shorts Fix", Action::ToggleYoutubeShorts,
+        |c| c.youtube_shorts, Group::Advanced,
+    ),
+    Entry::setting(
+        ID_CLOUD_BOOST, "Cloud Boost", Action::ToggleCloudBoost,
+        |c| c.cloud_boost, Group::Advanced,
+    ),
+    Entry::setting(
+        ID_CLIPBOARD_COMMANDS, "Clipboard Commands", Action::ToggleCommands,
+        |c| c.enable_clipboard_commands, Group::Advanced,
+    ),
+    Entry::item(ID_CLEAR_DATA, "Clear Data & History", Action::ClearData, Group::Advanced),
+    Entry::setting(
+        ID_WSL_MODE, "WSL Path Mode", Action::ToggleWslMode,
+        |c| c.wsl_mode, Group::Developer,
+    ),
+    Entry::item(
+        ID_CONVERT_WSL, "Convert Clipboard to WSL Path", Action::ConvertWsl, Group::Developer,
+    ),
+    Entry::item(ID_BASE64_ENCODE, "Base64 Encode", Action::Base64Encode, Group::Developer),
+    Entry::item(ID_BASE64_DECODE, "Base64 Decode", Action::Base64Decode, Group::Developer),
+    Entry::item(ID_UUID, "Generate UUID", Action::GenerateUuid, Group::Developer),
+    Entry::item(ID_URL_ENCODE, "URL Encode", Action::UrlEncode, Group::Developer),
+    Entry::item(ID_URL_DECODE, "URL Decode", Action::UrlDecode, Group::Developer),
+    Entry::item(ID_FORMAT_JSON, "Format JSON", Action::FormatJson, Group::Developer),
+    Entry::item(ID_UNIX_TIMESTAMP, "Unix Timestamp", Action::UnixTimestamp, Group::Developer),
+    Entry::item(ID_DECODE_JWT, "Decode JWT Payload", Action::DecodeJwt, Group::Developer),
+    Entry::item(ID_PAUSE, "Pause Protection", Action::TogglePause, Group::Options),
+    Entry::setting(
+        ID_SOUND, "Play Sound", Action::ToggleSound,
+        |c| c.sound, Group::Options,
+    ),
+    Entry::setting(
+        ID_UNSHORTEN, "Unshorten Links", Action::ToggleUnshorten,
+        |c| c.unshorten, Group::Options,
+    ),
+    Entry::checkbox(ID_STARTUP, "Run on Startup", Action::ToggleStartup, Group::Options),
+    Entry::item(ID_OPEN_PROJECT, "Open Project Page", Action::OpenProject, Group::Footer),
+    Entry::item(ID_OPEN_CONFIG, "Open Config File", Action::OpenConfig, Group::Footer),
+    Entry::item(ID_QUIT, "Quit", Action::Quit, Group::Footer),
+];
+
 /// Map a menu id back to its action.
 pub fn action_for(id: &MenuId) -> Option<Action> {
     let raw: &str = id.as_ref();
-    if let Some(index) = raw.strip_prefix(ID_HISTORY_ITEM) {
-        return index.parse::<usize>().ok().map(Action::HistoryItem);
+    if let Some(entry) = raw.strip_prefix(ID_HISTORY_ITEM) {
+        return Some(Action::HistoryItem(entry.to_string()));
     }
-    Some(match raw {
-        ID_WHATSAPP => Action::WhatsApp,
-        ID_TELEGRAM => Action::Telegram,
-        ID_UPDATE_FILTERS => Action::UpdateFilters,
-        ID_CHECK_UPDATES => Action::CheckUpdates,
-        ID_RELEASE_NOTES => Action::ReleaseNotes,
-        ID_YOUTUBE_SHORTS => Action::ToggleYoutubeShorts,
-        ID_CLOUD_BOOST => Action::ToggleCloudBoost,
-        ID_CLIPBOARD_COMMANDS => Action::ToggleCommands,
-        ID_CLEAR_DATA => Action::ClearData,
-        ID_WSL_MODE => Action::ToggleWslMode,
-        ID_CONVERT_WSL => Action::ConvertWsl,
-        ID_BASE64_ENCODE => Action::Base64Encode,
-        ID_BASE64_DECODE => Action::Base64Decode,
-        ID_UUID => Action::GenerateUuid,
-        ID_URL_ENCODE => Action::UrlEncode,
-        ID_URL_DECODE => Action::UrlDecode,
-        ID_FORMAT_JSON => Action::FormatJson,
-        ID_UNIX_TIMESTAMP => Action::UnixTimestamp,
-        ID_DECODE_JWT => Action::DecodeJwt,
-        ID_PAUSE => Action::TogglePause,
-        ID_SOUND => Action::ToggleSound,
-        ID_UNSHORTEN => Action::ToggleUnshorten,
-        ID_STARTUP => Action::ToggleStartup,
-        ID_OPEN_CONFIG => Action::OpenConfig,
-        ID_OPEN_PROJECT => Action::OpenProject,
-        ID_QUIT => Action::Quit,
-        _ => return None,
-    })
+    ENTRIES
+        .iter()
+        .find(|entry| entry.id == raw)
+        .and_then(|entry| entry.action.clone())
 }
 
-/// Handles to every menu entry, so the daemon loop can update them in place.
+/// A created entry: the menu API has one type per kind, so both are kept here.
+enum Widget {
+    Item(MenuItem),
+    Check(CheckMenuItem),
+}
+
+impl Widget {
+    /// The widget in the form the menu API takes.
+    fn as_menu_item(&self) -> &dyn IsMenuItem {
+        match self {
+            Self::Item(item) => item,
+            Self::Check(item) => item,
+        }
+    }
+}
+
+/// Handles to the menu entries the daemon changes after the menu is built.
 ///
-/// Entries that are only ever read through a menu event (the one-shot tools,
-/// for example) still keep their handle here: the tray owns them for its whole
-/// lifetime, and holding the handle is what keeps that ownership obvious.
-#[allow(dead_code)]
-pub struct Items {
-    /// "Status: Active" label.
-    pub status: MenuItem,
+/// Every entry from [`ENTRIES`] is created once and kept here in the same order,
+/// so the settings sync can walk the table and the widgets together. The entries
+/// whose label or state changes on their own are reached by id.
+struct MenuHandles {
     /// Recent history submenu.
     pub history: Submenu,
     history_items: RefCell<Vec<MenuItem>>,
-    /// Convert to WhatsApp.
-    pub whatsapp: MenuItem,
-    /// Convert to Telegram.
-    pub telegram: MenuItem,
-    /// Update Filters Now.
-    pub update_filters: MenuItem,
-    /// Check for App Updates.
-    pub check_updates: MenuItem,
-    /// View Release Notes.
-    pub release_notes: MenuItem,
-    /// YouTube Shorts Fix.
-    pub youtube_shorts: CheckMenuItem,
-    /// Cloud Boost.
-    pub cloud_boost: CheckMenuItem,
-    /// Clipboard Commands.
-    pub clipboard_commands: CheckMenuItem,
-    /// Clear Data and History.
-    pub clear_data: MenuItem,
-    /// WSL Path Mode.
-    pub wsl_mode: CheckMenuItem,
-    /// Convert Clipboard to WSL Path.
-    pub convert_wsl: MenuItem,
-    /// Base64 Encode.
-    pub base64_encode: MenuItem,
-    /// Base64 Decode.
-    pub base64_decode: MenuItem,
-    /// Generate UUID.
-    pub uuid: MenuItem,
-    /// URL Encode.
-    pub url_encode: MenuItem,
-    /// URL Decode.
-    pub url_decode: MenuItem,
-    /// Format JSON.
-    pub format_json: MenuItem,
-    /// Unix Timestamp.
-    pub unix_timestamp: MenuItem,
-    /// Decode JWT Payload.
-    pub decode_jwt: MenuItem,
-    /// Pause/Resume Protection.
-    pub pause: MenuItem,
-    /// Play Sound.
-    pub sound: CheckMenuItem,
-    /// Unshorten Links.
-    pub unshorten: CheckMenuItem,
-    /// Run on Startup.
-    pub startup: CheckMenuItem,
-    /// Open Config File.
-    pub open_config: MenuItem,
-    /// Open Project Page.
-    pub open_project: MenuItem,
-    /// Quit.
-    pub quit: MenuItem,
+    /// Every entry from [`ENTRIES`], in table order.
+    widgets: Vec<Widget>,
+}
+
+impl MenuHandles {
+    /// The plain entry with this id.
+    fn item(&self, id: &str) -> Option<&MenuItem> {
+        ENTRIES
+            .iter()
+            .zip(self.widgets.iter())
+            .find(|(entry, _)| entry.id == id)
+            .and_then(|(_, widget)| match widget {
+                Widget::Item(item) => Some(item),
+                Widget::Check(_) => None,
+            })
+    }
+
+    /// The checkbox with this id.
+    fn check(&self, id: &str) -> Option<&CheckMenuItem> {
+        ENTRIES
+            .iter()
+            .zip(self.widgets.iter())
+            .find(|(entry, _)| entry.id == id)
+            .and_then(|(_, widget)| match widget {
+                Widget::Check(item) => Some(item),
+                Widget::Item(_) => None,
+            })
+    }
+
+    /// The entries of one group, in table order.
+    fn in_group(&self, group: Group) -> Vec<&dyn IsMenuItem> {
+        ENTRIES
+            .iter()
+            .zip(self.widgets.iter())
+            .filter(|(entry, _)| entry.group == group)
+            .map(|(_, widget)| widget.as_menu_item())
+            .collect()
+    }
 }
 
 /// The live tray icon plus its menu handles.
 pub struct Tray {
     icon: TrayIcon,
-    items: Items,
+    items: MenuHandles,
+    /// The history the submenu currently shows, so it is only rebuilt when the
+    /// list really changed. Rebuilding it on every tick destroyed and recreated
+    /// five menu items four times a second.
+    shown_history: RefCell<Vec<String>>,
+    /// Whether filtering is paused, kept here so the tooltip can be composed
+    /// from it and from the update notice.
+    paused: Cell<bool>,
+    /// A release found by the silent startup check. It is not a dialog: it is
+    /// the line in the tooltip that tells the user an update exists at all.
+    update_available: RefCell<Option<String>>,
 }
 
 impl Tray {
     /// Build the tray icon and the full menu.
     pub fn build(engine: &Engine) -> Result<Self, TrayError> {
-        let status = MenuItem::with_id(ID_STATUS, "Status: Active", false, None);
-        let history = Submenu::with_id(ID_HISTORY, "Recent History", true);
-
-        let whatsapp = MenuItem::with_id(ID_WHATSAPP, "Convert to WhatsApp", true, None);
-        let telegram = MenuItem::with_id(ID_TELEGRAM, "Convert to Telegram", true, None);
-        let social = Submenu::with_items("Social Tools", true, &[&whatsapp, &telegram])?;
-
-        let update_filters = MenuItem::with_id(ID_UPDATE_FILTERS, "Update Filters Now", true, None);
-        let check_updates =
-            MenuItem::with_id(ID_CHECK_UPDATES, "Check for App Updates", true, None);
-        let release_notes =
-            MenuItem::with_id(ID_RELEASE_NOTES, RELEASE_NOTES_NEW_LABEL, true, None);
-        let updates = Submenu::with_items(
-            "Updates & Rules",
-            true,
-            &[&update_filters, &check_updates, &release_notes],
-        )?;
-
         let config = engine.config();
-        let youtube_shorts = CheckMenuItem::with_id(
-            ID_YOUTUBE_SHORTS,
-            "YouTube Shorts Fix",
-            true,
-            config.youtube_shorts,
-            None,
-        );
-        let cloud_boost = CheckMenuItem::with_id(
-            ID_CLOUD_BOOST,
-            "Cloud Boost",
-            true,
-            config.cloud_boost,
-            None,
-        );
-        let clipboard_commands = CheckMenuItem::with_id(
-            ID_CLIPBOARD_COMMANDS,
-            "Clipboard Commands",
-            true,
-            config.enable_clipboard_commands,
-            None,
-        );
-        let clear_data = MenuItem::with_id(ID_CLEAR_DATA, "Clear Data & History", true, None);
-        let advanced = Submenu::with_items(
-            "Advanced Settings",
-            true,
-            &[
-                &youtube_shorts,
-                &cloud_boost,
-                &clipboard_commands,
-                &clear_data,
-            ],
-        )?;
 
-        let wsl_mode =
-            CheckMenuItem::with_id(ID_WSL_MODE, "WSL Path Mode", true, config.wsl_mode, None);
-        let convert_wsl =
-            MenuItem::with_id(ID_CONVERT_WSL, "Convert Clipboard to WSL Path", true, None);
-        let base64_encode = MenuItem::with_id(ID_BASE64_ENCODE, "Base64 Encode", true, None);
-        let base64_decode = MenuItem::with_id(ID_BASE64_DECODE, "Base64 Decode", true, None);
-        let uuid = MenuItem::with_id(ID_UUID, "Generate UUID", true, None);
-        let url_encode = MenuItem::with_id(ID_URL_ENCODE, "URL Encode", true, None);
-        let url_decode = MenuItem::with_id(ID_URL_DECODE, "URL Decode", true, None);
-        let format_json = MenuItem::with_id(ID_FORMAT_JSON, "Format JSON", true, None);
-        let unix_timestamp = MenuItem::with_id(ID_UNIX_TIMESTAMP, "Unix Timestamp", true, None);
-        let decode_jwt = MenuItem::with_id(ID_DECODE_JWT, "Decode JWT Payload", true, None);
-        let developer = Submenu::with_items(
-            "Developer Tools",
-            true,
-            &[
-                &wsl_mode,
-                &convert_wsl,
-                &base64_encode,
-                &base64_decode,
-                &uuid,
-                &url_encode,
-                &url_decode,
-                &format_json,
-                &unix_timestamp,
-                &decode_jwt,
-            ],
-        )?;
+        // One pass over the table creates every entry, in table order.
+        let mut widgets: Vec<Widget> = Vec::with_capacity(ENTRIES.len());
+        for entry in ENTRIES {
+            widgets.push(match entry.kind {
+                Kind::Item => Widget::Item(MenuItem::with_id(entry.id, entry.label, true, None)),
+                Kind::Label => Widget::Item(MenuItem::with_id(entry.id, entry.label, false, None)),
+                Kind::Setting(setting) => Widget::Check(CheckMenuItem::with_id(
+                    entry.id,
+                    entry.label,
+                    true,
+                    setting(&config),
+                    None,
+                )),
+                Kind::External => Widget::Check(CheckMenuItem::with_id(
+                    entry.id,
+                    entry.label,
+                    true,
+                    false,
+                    None,
+                )),
+            });
+        }
 
-        let pause = MenuItem::with_id(ID_PAUSE, "Pause Protection", true, None);
-        let sound = CheckMenuItem::with_id(ID_SOUND, "Play Sound", true, config.sound, None);
-        let unshorten = CheckMenuItem::with_id(
-            ID_UNSHORTEN,
-            "Unshorten Links",
-            true,
-            config.unshorten,
-            None,
-        );
-        let startup = CheckMenuItem::with_id(ID_STARTUP, "Run on Startup", true, false, None);
-        let open_config = MenuItem::with_id(ID_OPEN_CONFIG, "Open Config File", true, None);
-        let open_project = MenuItem::with_id(ID_OPEN_PROJECT, "Open Project Page", true, None);
-        let quit = MenuItem::with_id(ID_QUIT, "Quit", true, None);
+        let items = MenuHandles {
+            history: Submenu::with_id(ID_HISTORY, "Recent History", true),
+            history_items: RefCell::new(Vec::new()),
+            widgets,
+        };
+
+        let social = Submenu::with_items("Social Tools", true, &items.in_group(Group::Social))?;
+        let updates =
+            Submenu::with_items("Updates & Rules", true, &items.in_group(Group::Updates))?;
+        let advanced =
+            Submenu::with_items("Advanced Settings", true, &items.in_group(Group::Advanced))?;
+        let developer =
+            Submenu::with_items("Developer Tools", true, &items.in_group(Group::Developer))?;
 
         let separator_one = PredefinedMenuItem::separator();
         let separator_two = PredefinedMenuItem::separator();
@@ -367,25 +461,22 @@ impl Tray {
         let separator_four = PredefinedMenuItem::separator();
 
         let menu = Menu::new();
-        menu.append_items(&[
-            &status,
-            &separator_one,
-            &history,
-            &separator_two,
-            &social,
-            &updates,
-            &advanced,
-            &developer,
-            &separator_three,
-            &pause,
-            &sound,
-            &unshorten,
-            &startup,
-            &separator_four,
-            &open_project,
-            &open_config,
-            &quit,
-        ])?;
+        {
+            let mut top: Vec<&dyn IsMenuItem> = Vec::new();
+            top.extend(items.in_group(Group::Status));
+            top.push(&separator_one);
+            top.push(&items.history);
+            top.push(&separator_two);
+            top.push(&social);
+            top.push(&updates);
+            top.push(&advanced);
+            top.push(&developer);
+            top.push(&separator_three);
+            top.extend(items.in_group(Group::Options));
+            top.push(&separator_four);
+            top.extend(items.in_group(Group::Footer));
+            menu.append_items(&top)?;
+        }
 
         let icon = load_icon().ok_or_else(|| TrayError::new("cannot decode the tray icon"))?;
         let tray_icon = TrayIconBuilder::new()
@@ -395,41 +486,12 @@ impl Tray {
             .with_icon(icon)
             .build()?;
 
-        let items = Items {
-            status,
-            history,
-            history_items: RefCell::new(Vec::new()),
-            whatsapp,
-            telegram,
-            update_filters,
-            check_updates,
-            release_notes,
-            youtube_shorts,
-            cloud_boost,
-            clipboard_commands,
-            clear_data,
-            wsl_mode,
-            convert_wsl,
-            base64_encode,
-            base64_decode,
-            uuid,
-            url_encode,
-            url_decode,
-            format_json,
-            unix_timestamp,
-            decode_jwt,
-            pause,
-            sound,
-            unshorten,
-            startup,
-            open_config,
-            open_project,
-            quit,
-        };
-
         let tray = Self {
             icon: tray_icon,
             items,
+            shown_history: RefCell::new(Vec::new()),
+            paused: Cell::new(false),
+            update_available: RefCell::new(None),
         };
         tray.sync(&config);
         Ok(tray)
@@ -442,24 +504,35 @@ impl Tray {
         self.icon.window_handle() as isize
     }
 
-    /// Apply the current engine settings to the menu labels and checkboxes.
+    /// Apply the current engine settings to the menu.
+    ///
+    /// Only what changed is written: this runs four times a second, and a
+    /// widget that already shows the value is left alone.
     pub fn sync(&self, config: &Config) {
         // A version whose notes have not been opened yet stays marked, across
         // restarts, until the user clicks it once.
-        if config.acknowledged_version == APP_VERSION {
-            self.items.release_notes.set_text(RELEASE_NOTES_LABEL);
+        let notes = if config.acknowledged_version == APP_VERSION {
+            RELEASE_NOTES_LABEL
         } else {
-            self.items.release_notes.set_text(RELEASE_NOTES_NEW_LABEL);
+            RELEASE_NOTES_NEW_LABEL
+        };
+        if let Some(item) = self.items.item(ID_RELEASE_NOTES) {
+            if item.text() != notes {
+                item.set_text(notes);
+            }
         }
-        self.items.youtube_shorts.set_checked(config.youtube_shorts);
-        self.items.cloud_boost.set_checked(config.cloud_boost);
-        self.items
-            .clipboard_commands
-            .set_checked(config.enable_clipboard_commands);
-        self.items.wsl_mode.set_checked(config.wsl_mode);
-        self.items.sound.set_checked(config.sound);
-        self.items.unshorten.set_checked(config.unshorten);
-        self.sync_history(&config.history);
+        for (entry, widget) in ENTRIES.iter().zip(self.items.widgets.iter()) {
+            let (Kind::Setting(setting), Widget::Check(item)) = (entry.kind, widget) else {
+                continue;
+            };
+            let wanted = setting(config);
+            if item.is_checked() != wanted {
+                item.set_checked(wanted);
+            }
+        }
+        if *self.shown_history.borrow() != config.history {
+            self.sync_history(&config.history);
+        }
     }
 
     /// Rebuild the "Recent History" submenu from the stored entries.
@@ -468,15 +541,25 @@ impl Tray {
     /// one; the menu API used here cannot hide an entry, so the submenu is
     /// rebuilt with exactly the entries that exist.
     pub fn sync_history(&self, history: &[String]) {
+        *self.shown_history.borrow_mut() = history.to_vec();
         let mut current = self.items.history_items.borrow_mut();
+        // An item that could not be taken out of the submenu is still in it, so
+        // it stays in the list of what the submenu holds: forgetting it made the
+        // next rebuild add a second copy of the same entry.
+        let mut kept = Vec::new();
         for item in current.iter() {
-            let _ = self.items.history.remove(item);
+            if self.items.history.remove(item).is_err() {
+                kept.push(item.clone());
+            }
         }
         current.clear();
+        current.extend(kept);
 
-        for (index, entry) in history.iter().take(HISTORY_LIMIT).enumerate() {
+        for entry in history.iter().take(HISTORY_LIMIT) {
             let label = truncate_label(entry);
-            let item = MenuItem::with_id(format!("{ID_HISTORY_ITEM}{index}"), label, true, None);
+            // The id carries the entry itself, so the click cannot land on a
+            // different one.
+            let item = MenuItem::with_id(format!("{ID_HISTORY_ITEM}{entry}"), label, true, None);
             if self.items.history.append(&item).is_ok() {
                 current.push(item);
             }
@@ -485,23 +568,78 @@ impl Tray {
 
     /// Reflect the pause state in the menu label and the tooltip.
     pub fn set_paused(&self, paused: bool) {
-        if paused {
-            self.items.pause.set_text("Resume Protection");
-            let _ = self.icon.set_tooltip(Some(TOOLTIP_PAUSED));
+        self.paused.set(paused);
+        let label = if paused {
+            "Resume Protection"
         } else {
-            self.items.pause.set_text("Pause Protection");
-            let _ = self.icon.set_tooltip(Some(TOOLTIP_ACTIVE));
+            "Pause Protection"
+        };
+        if let Some(item) = self.items.item(ID_PAUSE) {
+            if item.text() != label {
+                item.set_text(label);
+            }
         }
+        self.refresh_tooltip();
+    }
+
+    /// Note that a release is waiting.
+    ///
+    /// The startup check is silent by design, but silence is not the same as
+    /// invisible: the tooltip is where the finding shows up without a dialog.
+    pub fn set_update_available(&self, latest: &str) {
+        *self.update_available.borrow_mut() = Some(latest.to_string());
+        if let Some(item) = self.items.item(ID_CHECK_UPDATES) {
+            if item.text() != CHECK_UPDATES_NEW_LABEL {
+                item.set_text(CHECK_UPDATES_NEW_LABEL);
+            }
+        }
+        self.refresh_tooltip();
+    }
+
+    /// Note that there is no release waiting after all.
+    ///
+    /// The entry said "update available" until the process restarted, so a check
+    /// that came back up to date left the menu claiming the opposite.
+    pub fn clear_update_available(&self) {
+        *self.update_available.borrow_mut() = None;
+        if let Some(item) = self.items.item(ID_CHECK_UPDATES) {
+            if item.text() != CHECK_UPDATES_LABEL {
+                item.set_text(CHECK_UPDATES_LABEL);
+            }
+        }
+        self.refresh_tooltip();
+    }
+
+    /// Compose the tooltip from the pause state and any waiting release.
+    fn refresh_tooltip(&self) {
+        let state = if self.paused.get() {
+            TOOLTIP_PAUSED
+        } else {
+            TOOLTIP_ACTIVE
+        };
+        let tip = match &*self.update_available.borrow() {
+            Some(latest) => format!("{state} - update {latest} available"),
+            None => state.to_string(),
+        };
+        let _ = self.icon.set_tooltip(Some(&tip));
     }
 
     /// Update the status line at the top of the menu.
     pub fn set_status_text(&self, text: &str) {
-        self.items.status.set_text(text);
+        if let Some(item) = self.items.item(ID_STATUS) {
+            if item.text() != text {
+                item.set_text(text);
+            }
+        }
     }
 
     /// Update the "Run on Startup" checkbox.
     pub fn set_startup_checked(&self, checked: bool) {
-        self.items.startup.set_checked(checked);
+        if let Some(item) = self.items.check(ID_STARTUP) {
+            if item.is_checked() != checked {
+                item.set_checked(checked);
+            }
+        }
     }
 
     /// Pop one pending menu action, if any.
@@ -519,8 +657,10 @@ impl Tray {
     }
 }
 
-/// Shorten a history entry for the menu, keeping the full text in the tooltip
-/// position (the Go build cut at 47 characters and appended an ellipsis).
+/// Shorten a history entry for the menu: 47 characters and an ellipsis once the
+/// entry is longer than 50, the cut the Go build made. The entry has no tooltip,
+/// so the full text is not shown anywhere - it stays in the config and comes back
+/// the next time the entry is cleaned.
 fn truncate_label(entry: &str) -> String {
     if entry.chars().count() > 50 {
         let mut short: String = entry.chars().take(47).collect();

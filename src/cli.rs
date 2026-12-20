@@ -1,42 +1,47 @@
-//! Command line surface, one-shot modes and the tray daemon.
+//! Command line surface: argument parsing and the one-shot commands.
 //!
-//! The Go build had no command line at all: it only ran as a tray daemon. The
-//! migration spec asks for "interactive/one-shot modes" alongside the daemon, so
-//! this module adds a small, dependency-free argument parser on top of the same
-//! engine. Every cleaning rule, smart command and developer tool exposed here is
+//! PureLink v3.0.0 had no command line: it only ran as a tray daemon. This
+//! module adds a small, dependency-free argument parser on top of the same
+//! engine, for interactive and one-shot use beside the daemon. Every cleaning rule, smart command and developer tool exposed here is
 //! the one the tray uses, so a one-shot run and a clipboard run cannot drift
 //! apart.
 //!
 //! ```text
-//! purelink                       # tray daemon (the Go behaviour)
+//! purelink                       # tray daemon
 //! purelink clean "https://x/?utm_source=a"
 //! purelink command "!wa +201098245058"
 //! purelink config set unshorten true
 //! ```
 
 use std::ffi::OsString;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::PathBuf;
-use std::process::{Command as ProcessCommand, ExitCode};
-use std::sync::mpsc::{self, Sender};
-use std::sync::Arc;
-use std::thread;
-use std::time::{Duration, Instant};
+use std::process::ExitCode;
+use std::time::Duration;
 
-use fs2::FileExt;
 use purelink::{
-    convert_to_wsl, decode_base64, decode_jwt_payload, encode_base64, format_json, generate_uuid,
-    telegram_link, unix_timestamp, url_decode, url_encode, whatsapp_link, CleanKind, Config,
-    Engine, UpdateCheck, APP_NAME, APP_VERSION, LOCK_FILE_NAME, PROJECT_URL, RELEASE_NOTES_URL,
+    convert_to_wsl, decode_base64, decode_jwt_payload, encode_base64, format_json, telegram_link,
+    unix_timestamp, url_decode, url_encode, whatsapp_link, CleanKind, Config, Engine, UpdateCheck,
+    APP_NAME, APP_VERSION,
 };
 
-use crate::tray::{self, Action, Tray};
+use crate::daemon::{run_daemon, ALREADY_RUNNING};
+use crate::platform::{
+    attach_console, message_and_wait, read_clipboard, started_from_a_terminal, warn,
+    write_clipboard_for,
+};
+use crate::session::{open_engine, Options};
+
+/// How long `--copy` keeps serving the clipboard before the command exits.
+///
+/// The daemon holds its handle for as long as it runs; a one-shot command cannot,
+/// and on X11 and Wayland the content is served by the process that set it. Long
+/// enough for a clipboard manager to take it over (it does so in milliseconds)
+/// and for a paste made in that window to be answered, short enough that the
+/// command still returns at once.
+const COPY_HOLD: Duration = Duration::from_millis(500);
 
 const EXIT_FAILURE: u8 = 1;
-
-/// Set on the process a self-update starts, so it waits for the old one to let
-/// go of the single-instance lock instead of losing the race and quitting.
-const RESTART_ENV: &str = "PURELINK_RESTART";
 
 const EXIT_USAGE: u8 = 2;
 
@@ -74,14 +79,43 @@ OPTIONS:
     --explain            With clean: list every change and the rule behind it
 ";
 
-/// Global options accepted before or after the command name.
-#[derive(Debug, Default, Clone)]
-struct Options {
-    config_dir: Option<PathBuf>,
-    clipboard: bool,
-    copy: bool,
-    json: bool,
-    explain: bool,
+/// The help for one command: the usage lines that cover it, then the options.
+///
+/// Answers `None` for a word the usage text does not cover, so the caller prints
+/// the whole thing rather than nothing.
+fn command_help(name: &str) -> Option<String> {
+    let name = match name {
+        "daemon" => "tray",
+        "whatsapp" => "wa",
+        "telegram" => "tg",
+        "base64encode" => "b64e",
+        "base64decode" => "b64d",
+        other => other,
+    };
+    let mut text = String::from("PureLink - privacy guard and clipboard cleaner\n\nUSAGE:\n");
+    let mut matched = false;
+    for line in USAGE.lines() {
+        if let Some(rest) = line.trim_start().strip_prefix("purelink ") {
+            if rest.split_whitespace().next() == Some(name) {
+                matched = true;
+                text.push_str(line);
+                text.push('\n');
+            }
+        }
+    }
+    if !matched {
+        return None;
+    }
+    text.push_str("\nOPTIONS:\n");
+    for line in USAGE
+        .lines()
+        .skip_while(|line| !line.starts_with("OPTIONS:"))
+        .skip(1)
+    {
+        text.push_str(line);
+        text.push('\n');
+    }
+    Some(text)
 }
 
 /// Everything the user can ask the binary to do.
@@ -98,13 +132,14 @@ enum Command {
     UrlDecode(Vec<String>),
     Json(Vec<String>),
     Timestamp,
-    Jwt(String),
-    Wsl(String),
+    Jwt(Vec<String>),
+    Wsl(Vec<String>),
     Config(ConfigCommand),
     Rules(RulesCommand),
     Update(UpdateCommand),
     Version,
-    Help,
+    /// Help for one command, or the whole usage text when there is no command.
+    Help(Option<String>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -133,6 +168,7 @@ enum UpdateCommand {
 fn parse(args: &[OsString]) -> Result<(Options, Command), String> {
     let mut options = Options::default();
     let mut positional: Vec<String> = Vec::new();
+    let mut wants_help = false;
     let mut index = 0;
     while index < args.len() {
         let arg = args[index].to_string_lossy().to_string();
@@ -148,7 +184,10 @@ fn parse(args: &[OsString]) -> Result<(Options, Command), String> {
             "--copy" => options.copy = true,
             "--json" => options.json = true,
             "--explain" => options.explain = true,
-            "-h" | "--help" => positional.insert(0, "help".to_string()),
+            // Remembered rather than pushed into the positional list: putting
+            // "help" in front threw away the command it was asked about, so
+            // `purelink clean --help` printed the whole usage text.
+            "-h" | "--help" => wants_help = true,
             "-V" | "--version" => positional.insert(0, "version".to_string()),
             other if other.starts_with("--") => {
                 return Err(format!("unknown option: {other}"));
@@ -156,6 +195,10 @@ fn parse(args: &[OsString]) -> Result<(Options, Command), String> {
             other => positional.push(other.to_string()),
         }
         index += 1;
+    }
+
+    if wants_help {
+        return Ok((options, Command::Help(positional.first().cloned())));
     }
 
     let (name, rest) = match positional.split_first() {
@@ -166,9 +209,7 @@ fn parse(args: &[OsString]) -> Result<(Options, Command), String> {
     let command = match name {
         // A bare link is the most natural thing to paste after the binary name,
         // so it means `clean` rather than an unknown command.
-        link if link.starts_with("http://") || link.starts_with("https://") => {
-            Command::Clean(positional.clone())
-        }
+        link if has_http_scheme(link) => Command::Clean(positional.clone()),
         "tray" | "daemon" => Command::Tray,
         "clean" => Command::Clean(rest),
         "command" => Command::Smart(rest),
@@ -180,16 +221,24 @@ fn parse(args: &[OsString]) -> Result<(Options, Command), String> {
         "urldecode" => Command::UrlDecode(rest),
         "json" => Command::Json(rest),
         "timestamp" => Command::Timestamp,
-        "jwt" => Command::Jwt(rest.first().cloned().unwrap_or_default()),
-        "wsl" => Command::Wsl(rest.join(" ")),
+        "jwt" => Command::Jwt(rest),
+        "wsl" => Command::Wsl(rest),
         "config" => Command::Config(parse_config(&rest)?),
         "rules" => Command::Rules(parse_rules(&rest)?),
         "update" => Command::Update(parse_update(&rest)?),
         "version" => Command::Version,
-        "help" => Command::Help,
+        "help" => Command::Help(rest.first().cloned()),
         other => return Err(format!("unknown command: {other}")),
     };
     Ok((options, command))
+}
+
+/// Whether the word starts with an http or https scheme, in any case.
+fn has_http_scheme(word: &str) -> bool {
+    ["http://", "https://"].iter().any(|scheme| {
+        word.get(..scheme.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(scheme))
+    })
 }
 
 fn parse_config(rest: &[String]) -> Result<ConfigCommand, String> {
@@ -231,17 +280,47 @@ pub fn run(args: Vec<OsString>) -> ExitCode {
     let (options, command) = match parse(&args) {
         Ok(parsed) => parsed,
         Err(message) => {
-            eprintln!("error: {message}");
-            eprintln!();
-            eprint!("{USAGE}");
+            attach_console();
+            warn(&format!("error: {message}"));
+            warn("");
+            let _ = write!(io::stderr(), "{USAGE}");
             return ExitCode::from(EXIT_USAGE);
         }
     };
 
+    // The tray must stay quiet; every one-shot command prints, so it needs the
+    // console the Windows GUI subsystem does not give it.
+    if !matches!(command, Command::Tray) {
+        attach_console();
+    }
+
+    let daemon = matches!(command, Command::Tray);
     match dispatch(&options, &command) {
         Ok(code) => ExitCode::from(code),
         Err(message) => {
-            eprintln!("error: {message}");
+            // A second copy losing the lock is normal and expected: the launch
+            // agent on macOS and the Run key on Windows both start one at login.
+            // Say so only when a person could be reading it.
+            if daemon && message == ALREADY_RUNNING {
+                if started_from_a_terminal() {
+                    warn(ALREADY_RUNNING);
+                }
+                return ExitCode::SUCCESS;
+            }
+            warn(&format!("error: {message}"));
+            // A daemon that cannot start has no terminal to complain on: the
+            // window is the only place the user will see it.
+            //
+            // A replacement started by a running daemon is the exception: it holds
+            // the single-instance lock while it starts, and a modal box would hold
+            // it for as long as nobody dismisses it, so the next launch would be
+            // told the app is already running. It writes to stderr and exits,
+            // which is what lets the process that started it take the lock back.
+            if daemon && !is_replacement() {
+                // Waited for: the process ends here, and a dialog on a thread
+                // would go with it.
+                message_and_wait(APP_NAME, &message);
+            }
             ExitCode::from(EXIT_FAILURE)
         }
     }
@@ -249,37 +328,29 @@ pub fn run(args: Vec<OsString>) -> ExitCode {
 
 fn dispatch(options: &Options, command: &Command) -> Result<u8, String> {
     match command {
-        Command::Help => {
-            print!("{USAGE}");
+        Command::Help(about) => {
+            let text = about
+                .as_deref()
+                .and_then(command_help)
+                .unwrap_or_else(|| USAGE.to_string());
+            let _ = write!(io::stdout().lock(), "{text}");
             Ok(0)
         }
         Command::Version => {
-            println!("{APP_NAME} {APP_VERSION}");
+            emit(&format!("{APP_NAME} {APP_VERSION}"))?;
             Ok(0)
         }
         Command::Tray => run_daemon(options),
         _ => {
-            let engine = open_engine(options)?;
+            let (engine, warning, _) = open_engine(options)?;
+            if let Some(warning) = warning {
+                warn(&format!("warning: {warning}"));
+            }
             run_once(&engine, options, command)
         }
     }
 }
 
-fn open_engine(options: &Options) -> Result<Engine, String> {
-    let engine = match &options.config_dir {
-        Some(dir) => Engine::with_dir(dir.clone()),
-        None => Engine::new(),
-    }
-    .map_err(|err| err.to_string())?;
-    // A malformed config is worth a warning but never a hard failure: the
-    // engine already fell back to defaults, exactly like the Go build.
-    if let Err(err) = engine.load() {
-        eprintln!("warning: {err}");
-    }
-    Ok(engine)
-}
-
-/// Read the text a one-shot command should work on.
 /// Split a stdin payload into the entries to clean, one per non-empty line.
 fn split_input_lines(text: &str) -> Vec<String> {
     text.lines()
@@ -288,14 +359,81 @@ fn split_input_lines(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// Whether this process was started by a running daemon rather than by a person.
+fn is_replacement() -> bool {
+    std::env::var_os("PURELINK_RESTART").is_some()
+        || std::env::var_os("PURELINK_CLIPBOARD_RESTART").is_some()
+}
+
+/// Write one line to stdout, treating a closed pipe as success.
+///
+/// `println!` panics when the reader has gone - `purelink config show | head -2`
+/// did, with exit 101 - and the release profile is `panic = "abort"`, so that was
+/// a crash rather than the quiet exit a filter in a pipeline should get.
+fn emit(text: &str) -> Result<(), String> {
+    let mut out = io::stdout().lock();
+    match writeln!(out, "{text}") {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        Err(err) => Err(format!("cannot write to stdout: {err}")),
+    }
+}
+
 /// Everything a `clean` run should process, in order.
+///
+/// A copied paragraph is one entry, while a piped script is one entry per line.
 fn clean_inputs(options: &Options, words: &[String]) -> Result<Vec<String>, String> {
     if !words.is_empty() {
         return Ok(vec![words.join(" ")]);
     }
+    Ok(entries_from(gathered_input(options)?))
+}
+
+/// The entries a `clean` run should process, for the input it was given.
+///
+/// One entry for a copied paragraph, whatever it looks like: `--copy` has one
+/// result to copy, `--json` one object to print and `--explain` one block. One
+/// entry per line for a piped script.
+fn entries_from(source: Source) -> Vec<String> {
+    match source {
+        Source::Clipboard(text) => vec![text],
+        Source::Stdin(text) => split_input_lines(&text),
+    }
+}
+
+/// The text one command works on.
+fn input_text(options: &Options, words: &[String]) -> Result<String, String> {
+    if !words.is_empty() {
+        return Ok(words.join(" "));
+    }
+    Ok(gathered_input(options)?
+        .text()
+        .trim_end_matches('\n')
+        .to_string())
+}
+
+/// Where a command's input came from, when it was not given as words.
+///
+/// The two sources are not interchangeable: a piped script is a list of entries,
+/// while a copied paragraph is one entry even when it holds line breaks.
+enum Source {
+    Clipboard(String),
+    Stdin(String),
+}
+
+impl Source {
+    fn text(self) -> String {
+        match self {
+            Self::Clipboard(text) | Self::Stdin(text) => text,
+        }
+    }
+}
+
+/// The input a command did not get as words: the clipboard, or stdin.
+fn gathered_input(options: &Options) -> Result<Source, String> {
     if options.clipboard {
         return read_clipboard()
-            .map(|text| vec![text])
+            .map(Source::Clipboard)
             .ok_or_else(|| "cannot read the clipboard".to_string());
     }
     let mut text = String::new();
@@ -303,36 +441,24 @@ fn clean_inputs(options: &Options, words: &[String]) -> Result<Vec<String>, Stri
         .lock()
         .read_to_string(&mut text)
         .map_err(|err| format!("cannot read stdin: {err}"))?;
-    Ok(split_input_lines(&text))
+    Ok(Source::Stdin(text))
 }
 
-fn input_text(options: &Options, words: &[String]) -> Result<String, String> {
-    if !words.is_empty() {
-        return Ok(words.join(" "));
-    }
-    if options.clipboard {
-        return read_clipboard().ok_or_else(|| "cannot read the clipboard".to_string());
-    }
-    let mut text = String::new();
-    io::stdin()
-        .lock()
-        .read_to_string(&mut text)
-        .map_err(|err| format!("cannot read stdin: {err}"))?;
-    Ok(text.trim_end_matches('\n').to_string())
-}
-
-/// Emit a result, optionally copying it back to the clipboard.
-fn emit(options: &Options, value: &str, kind: CleanKind) -> Result<u8, String> {
+/// Print a result, and copy it back to the clipboard when `--copy` asks for it.
+fn print_result(options: &Options, value: &str, kind: CleanKind) -> Result<u8, String> {
     if options.json {
         let payload = serde_json::json!({
             "output": value,
             "kind": format!("{kind:?}"),
         });
-        println!("{payload}");
+        emit(&format!("{payload}"))?;
     } else {
-        println!("{value}");
+        emit(value)?;
     }
-    if options.copy && !write_clipboard(value) {
+    if options.copy && value.is_empty() {
+        return Err("there was nothing to copy".to_string());
+    }
+    if options.copy && !write_clipboard_for(value, COPY_HOLD) {
         return Err("cannot write to the clipboard".to_string());
     }
     Ok(0)
@@ -345,76 +471,124 @@ fn run_once(engine: &Engine, options: &Options, command: &Command) -> Result<u8,
             if inputs.len() > 1 && options.copy {
                 return Err("cannot copy several results to the clipboard".to_string());
             }
-            for input in &inputs {
+            // `--copy` with nothing to copy is a failure, and the tray says so
+            // too: an empty pipe must not exit 0 having printed and copied
+            // nothing.
+            if inputs.is_empty() && options.copy {
+                return Err("there was nothing to copy".to_string());
+            }
+            // `--copy` records the link only once the copy worked, like the daemon:
+            // a refused copy leaves nothing in Recent History.
+            let copy = options.copy;
+            let original = inputs.first().cloned().unwrap_or_default();
+            let results = if copy {
+                engine.clean_batch_unrecorded(&inputs)
+            } else {
+                engine.clean_batch(&inputs)
+            };
+            for (result, notes) in results {
                 if options.explain {
-                    let (result, notes) = engine.process_explained(input);
-                    println!("{}", result.text);
-                    if notes.is_empty() {
-                        println!("  nothing to change");
+                    if options.json {
+                        let payload = serde_json::json!({
+                            "output": result.text,
+                            "kind": format!("{:?}", result.kind),
+                            "notes": notes,
+                        });
+                        emit(&format!("{payload}"))?;
+                    } else {
+                        emit(&result.text)?;
+                        if notes.is_empty() {
+                            emit("  nothing to change")?;
+                        }
+                        for note in &notes {
+                            emit(&format!("  {note}"))?;
+                        }
                     }
-                    for note in &notes {
-                        println!("  {note}");
+                    // `--copy` asked for the result on the clipboard, and the
+                    // explanation goes to the screen: both happen. An empty result
+                    // is the one case `print_result` refuses, and it refuses it
+                    // here too - copying nothing over whatever the clipboard held
+                    // is not what `--copy` asked for.
+                    if options.copy && result.text.is_empty() {
+                        return Err("there was nothing to copy".to_string());
+                    }
+                    if options.copy && !write_clipboard_for(&result.text, COPY_HOLD) {
+                        return Err("cannot write to the clipboard".to_string());
+                    }
+                    if copy {
+                        engine.record_written(&result, &original);
                     }
                     continue;
                 }
-                let result = engine.process(input);
-                emit(options, &result.text, result.kind)?;
+                print_result(options, &result.text, result.kind)?;
+                if copy {
+                    // `print_result` returns only when the copy it was asked for
+                    // worked.
+                    engine.record_written(&result, &original);
+                }
             }
             Ok(0)
         }
         Command::Smart(words) => {
             let input = input_text(options, words)?;
             match engine.handle_command(input.trim()) {
-                Some(result) => emit(options, &result, CleanKind::SmartCommand),
+                Some(result) => print_result(options, &result, CleanKind::SmartCommand),
                 None => Err(format!("not a recognised command: {}", input.trim())),
             }
         }
         Command::Whatsapp(words) => {
             let input = input_text(options, words)?;
             let link = whatsapp_link(&input).map_err(|err| err.to_string())?;
-            emit(options, &link, CleanKind::SmartCommand)
+            print_result(options, &link, CleanKind::SmartCommand)
         }
         Command::Telegram(words) => {
             let input = input_text(options, words)?;
             let link = telegram_link(&input).map_err(|err| err.to_string())?;
-            emit(options, &link, CleanKind::SmartCommand)
+            print_result(options, &link, CleanKind::SmartCommand)
         }
         Command::Base64Encode(words) => {
             let input = input_text(options, words)?;
-            emit(options, &encode_base64(&input), CleanKind::SmartCommand)
+            print_result(options, &encode_base64(&input), CleanKind::SmartCommand)
         }
         Command::Base64Decode(words) => {
             let input = input_text(options, words)?;
             let decoded = decode_base64(&input).map_err(|err| err.to_string())?;
-            emit(options, &decoded, CleanKind::SmartCommand)
+            print_result(options, &decoded, CleanKind::SmartCommand)
         }
         Command::UrlEncode(words) => {
             let input = input_text(options, words)?;
-            emit(options, &url_encode(&input), CleanKind::SmartCommand)
+            print_result(options, &url_encode(&input), CleanKind::SmartCommand)
         }
         Command::UrlDecode(words) => {
             let input = input_text(options, words)?;
             let decoded = url_decode(&input).map_err(|err| err.to_string())?;
-            emit(options, &decoded, CleanKind::SmartCommand)
+            print_result(options, &decoded, CleanKind::SmartCommand)
         }
         Command::Json(words) => {
             let input = input_text(options, words)?;
             let formatted = format_json(&input).map_err(|err| err.to_string())?;
-            emit(options, &formatted, CleanKind::SmartCommand)
+            print_result(options, &formatted, CleanKind::SmartCommand)
         }
-        Command::Timestamp => emit(options, &unix_timestamp(), CleanKind::SmartCommand),
-        Command::Jwt(token) => {
-            let payload = decode_jwt_payload(token).map_err(|err| err.to_string())?;
-            emit(options, &payload, CleanKind::SmartCommand)
+        Command::Timestamp => print_result(options, &unix_timestamp(), CleanKind::SmartCommand),
+        // Both take their input the way every other tool does, so `--clipboard`
+        // and a pipe reach them too: `--clipboard jwt` prints the token, not an
+        // empty line.
+        Command::Jwt(words) => {
+            let token = input_text(options, words)?;
+            let payload = decode_jwt_payload(&token).map_err(|err| err.to_string())?;
+            print_result(options, &payload, CleanKind::SmartCommand)
         }
-        Command::Wsl(path) => {
-            let converted = convert_to_wsl(path);
-            emit(options, &converted, CleanKind::WindowsPath)
+        Command::Wsl(words) => {
+            let path = input_text(options, words)?;
+            let converted = convert_to_wsl(&path);
+            print_result(options, &converted, CleanKind::WindowsPath)
         }
         Command::Config(action) => run_config(engine, options, action),
         Command::Rules(action) => run_rules(engine, options, action),
         Command::Update(action) => run_update(engine, options, action),
-        Command::Tray | Command::Help | Command::Version => Ok(0),
+        // dispatch answers the tray, help and version itself; the compiler still
+        // needs an arm to see this match as exhaustive.
+        _ => Ok(0),
     }
 }
 
@@ -423,30 +597,39 @@ fn run_config(engine: &Engine, options: &Options, action: &ConfigCommand) -> Res
         ConfigCommand::Show => {
             let text =
                 serde_json::to_string_pretty(&engine.config()).map_err(|err| err.to_string())?;
-            println!("{text}");
+            emit(&text)?;
             Ok(0)
         }
         ConfigCommand::Path => {
-            println!("{}", engine.config_path().display());
+            emit(&format!("{}", engine.config_path().display()))?;
             Ok(0)
         }
         ConfigCommand::Get(key) => {
             let config = engine.config();
             let value = config_value(&config, key)?;
-            println!("{value}");
+            emit(&value)?;
             Ok(0)
         }
         ConfigCommand::Set(key, value) => {
-            let key = key.clone();
-            let closure_key = key.clone();
-            let closure_value = value.clone();
-            engine
-                .mutate_config(move |config| {
-                    apply_config_value(config, &closure_key, &closure_value)
-                })
-                .map_err(|err| err.to_string())?;
-            if !options.json {
-                println!("{key} updated");
+            // Validate against a copy first: a rejected key must not touch the
+            // file, and an unchanged value must not either.
+            let mut probe = engine.config();
+            let changed = apply_config_value(&mut probe, key, value)?;
+            if changed {
+                engine
+                    .mutate_config(|config| {
+                        let _ = apply_config_value(config, key, value);
+                    })
+                    .map_err(|err| err.to_string())?;
+            }
+            if options.json {
+                // Every other command emits an object with --json; this one
+                // printed nothing at all.
+                emit(&serde_json::json!({ "key": key, "changed": changed }).to_string())?;
+            } else if changed {
+                emit(&format!("{key} updated"))?;
+            } else {
+                emit(&format!("{key} unchanged"))?;
             }
             Ok(0)
         }
@@ -455,7 +638,7 @@ fn run_config(engine: &Engine, options: &Options, action: &ConfigCommand) -> Res
             engine
                 .mutate_config(|config| *config = defaults.clone())
                 .map_err(|err| err.to_string())?;
-            println!("configuration reset to defaults");
+            emit("configuration reset to defaults")?;
             Ok(0)
         }
     }
@@ -465,46 +648,58 @@ fn run_rules(engine: &Engine, options: &Options, action: &RulesCommand) -> Resul
     match action {
         RulesCommand::Show => {
             if options.json {
-                let rules = serde_json::json!({ "blocklist": engine.rules() });
-                println!("{rules}");
+                // The version and the prefixes are part of the rule set: a
+                // script that reads --json needs them to tell one set from
+                // another, and only the blocklist was ever printed.
+                let rules = serde_json::json!({
+                    "version": engine.rules_version(),
+                    "blocklist": engine.rules(),
+                    "prefixes": engine.rule_prefixes(),
+                });
+                emit(&format!("{rules}"))?;
             } else {
                 for rule in engine.rules() {
-                    println!("{rule}");
+                    emit(&rule)?;
                 }
             }
             Ok(0)
         }
         RulesCommand::Path => {
-            println!("{}", engine.rules_path().display());
+            emit(&format!("{}", engine.rules_path().display()))?;
             Ok(0)
         }
         RulesCommand::Update => {
             engine
                 .update_rules(Duration::from_secs(10))
                 .map_err(|err| err.to_string())?;
-            println!("rules updated ({} entries)", engine.rules().len());
+            emit(&format!("rules updated ({} entries)", engine.rules().len()))?;
             Ok(0)
         }
     }
 }
 
 fn run_update(engine: &Engine, _options: &Options, action: &UpdateCommand) -> Result<u8, String> {
+    // `check` is a question: a release the user already declined comes back as
+    // skipped and the answer says so. `install` is an instruction, so it looks
+    // at the release whatever was declined before.
+    let force = matches!(action, UpdateCommand::Install);
     let check = engine
-        .check_for_updates(true)
+        .check_for_updates(force)
         .map_err(|err| err.to_string())?;
     match check {
         UpdateCheck::UpToDate { current } => {
-            println!("up to date ({current})");
+            emit(&format!("up to date ({current})"))?;
             Ok(0)
         }
         UpdateCheck::Skipped { latest } => {
-            println!("release {latest} was skipped");
+            emit(&format!("release {latest} was skipped"))?;
             Ok(0)
         }
         UpdateCheck::Available {
             current,
             latest,
             asset,
+            checksum,
         } => {
             let asset = match asset {
                 Some(asset) => asset,
@@ -516,18 +711,27 @@ fn run_update(engine: &Engine, _options: &Options, action: &UpdateCommand) -> Re
                 }
             };
             if matches!(action, UpdateCommand::Check) {
-                println!("update available: {current} -> {latest}");
-                println!("{}", asset.browser_download_url);
+                emit(&format!("update available: {current} -> {latest}"))?;
+                emit(&asset.browser_download_url)?;
                 return Ok(0);
             }
             let path = engine
-                .download_and_install(&asset.browser_download_url)
+                .download_and_install(&asset.browser_download_url, checksum.as_deref())
                 .map_err(|err| err.to_string())?;
-            println!("installed {latest} at {}", path.display());
-            println!("restart PureLink to run the new version");
+            emit(&format!("installed {latest} at {}", path.display()))?;
+            emit("restart PureLink to run the new version")?;
             Ok(0)
         }
     }
+}
+
+/// Split a comma-separated setting into its entries, dropping the blanks.
+fn parse_list(value: &str) -> Vec<String> {
+    value
+        .split(',')
+        .map(|item| item.trim().to_string())
+        .filter(|item| !item.is_empty())
+        .collect()
 }
 
 fn config_value(config: &Config, key: &str) -> Result<String, String> {
@@ -544,12 +748,19 @@ fn config_value(config: &Config, key: &str) -> Result<String, String> {
         "extra_prefixes" => config.extra_prefixes.join(","),
         "skipped_version" => config.skipped_version.clone(),
         "enable_clipboard_commands" => config.enable_clipboard_commands.to_string(),
+        "rules_updated_at" => config.rules_updated_at.to_string(),
         other => return Err(format!("unknown config key: {other}")),
     };
     Ok(value)
 }
 
-fn apply_config_value(config: &mut Config, key: &str, value: &str) {
+/// Apply one `config set`.
+///
+/// Returns whether anything actually changed, and refuses keys that do not
+/// exist and keys the application owns, so `config set` cannot print "updated"
+/// for something it did not write.
+fn apply_config_value(config: &mut Config, key: &str, value: &str) -> Result<bool, String> {
+    let before = config.clone();
     let flag = matches!(value, "true" | "1" | "yes" | "on");
     match key {
         "unshorten" => config.unshorten = flag,
@@ -559,892 +770,17 @@ fn apply_config_value(config: &mut Config, key: &str, value: &str) {
         "sound" => config.sound = flag,
         "enable_clipboard_commands" => config.enable_clipboard_commands = flag,
         "skipped_version" => config.skipped_version = value.to_string(),
-        "ignore_list" => {
-            config.ignore_list = value
-                .split(',')
-                .map(|item| item.trim().to_string())
-                .filter(|item| !item.is_empty())
-                .collect()
+        "ignore_list" => config.ignore_list = parse_list(value),
+        "extra_blocklist" => config.extra_blocklist = parse_list(value),
+        "extra_prefixes" => config.extra_prefixes = parse_list(value),
+        "total_cleaned" | "history" | "rules_updated_at" => {
+            return Err(format!(
+                "{key} is read-only: PureLink keeps it up to date itself"
+            ))
         }
-        "extra_blocklist" => {
-            config.extra_blocklist = value
-                .split(',')
-                .map(|item| item.trim().to_string())
-                .filter(|item| !item.is_empty())
-                .collect()
-        }
-        "extra_prefixes" => {
-            config.extra_prefixes = value
-                .split(',')
-                .map(|item| item.trim().to_string())
-                .filter(|item| !item.is_empty())
-                .collect()
-        }
-        _ => {}
+        other => return Err(format!("unknown config key: {other}")),
     }
-}
-
-// ------------------------------------------------------------- system glue
-
-/// Read the clipboard, if the platform lets us.
-fn read_clipboard() -> Option<String> {
-    arboard::Clipboard::new().ok()?.get_text().ok()
-}
-
-/// Write the clipboard, reporting whether it worked.
-fn write_clipboard(text: &str) -> bool {
-    match arboard::Clipboard::new() {
-        Ok(mut clipboard) => clipboard.set_text(text.to_string()).is_ok(),
-        Err(_) => false,
-    }
-}
-
-/// Short audible confirmation.
-fn beep() {
-    #[cfg(target_os = "windows")]
-    {
-        use windows_sys::Win32::System::Diagnostics::Debug::MessageBeep;
-        // SAFETY: MessageBeep only needs the predefined system sound id.
-        unsafe {
-            MessageBeep(0xFFFF_FFFF);
-        }
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        use std::io::Write;
-        let _ = io::stderr().write_all(&[0x07]);
-        let _ = io::stderr().flush();
-    }
-}
-
-/// Spawn a helper process without flashing a console window on Windows.
-fn quiet_command(program: &str) -> ProcessCommand {
-    #[allow(unused_mut)]
-    let mut command = ProcessCommand::new(program);
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
-    command
-}
-
-/// Open a file or URL with the platform handler.
-fn open_target(target: &str) {
-    #[cfg(target_os = "windows")]
-    {
-        let _ = quiet_command("cmd")
-            .args(["/c", "start", "", target])
-            .spawn();
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let _ = quiet_command("open").arg(target).spawn();
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        let _ = quiet_command("xdg-open").arg(target).spawn();
-    }
-}
-
-/// Modal information dialog.
-fn message(title: &str, body: &str) {
-    #[cfg(target_os = "windows")]
-    {
-        show_windows_message(title, body, false);
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let script = format!(
-            "display dialog {} with title {} buttons {{\"OK\"}} default button \"OK\"",
-            applescript_string(body),
-            applescript_string(title)
-        );
-        let _ = quiet_command("osascript").args(["-e", &script]).status();
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        let status = quiet_command("zenity")
-            .args(["--info", "--title", title, "--text", body])
-            .status();
-        if status.is_err() {
-            eprintln!("{title}: {body}");
-        }
-    }
-}
-
-/// Modal yes/no dialog, defaulting to "no" when no dialog tool exists.
-fn confirm(title: &str, body: &str) -> bool {
-    #[cfg(target_os = "windows")]
-    {
-        return show_windows_message(title, body, true);
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let script = format!(
-            "display dialog {} with title {} buttons {{\"No\", \"Yes\"}} default button \"Yes\"",
-            applescript_string(body),
-            applescript_string(title)
-        );
-        return match quiet_command("osascript").args(["-e", &script]).output() {
-            Ok(output) => String::from_utf8_lossy(&output.stdout).contains("Yes"),
-            Err(_) => false,
-        };
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        match quiet_command("zenity")
-            .args(["--question", "--title", title, "--text", body])
-            .status()
-        {
-            Ok(status) => status.success(),
-            Err(_) => {
-                eprintln!("{title}: {body} (no dialog tool available, assuming no)");
-                false
-            }
-        }
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn applescript_string(value: &str) -> String {
-    let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
-    format!("\"{escaped}\"")
-}
-
-#[cfg(target_os = "windows")]
-fn show_windows_message(title: &str, body: &str, question: bool) -> bool {
-    use std::ptr;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        MessageBoxW, IDYES, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MB_YESNO,
-    };
-
-    let wide_title = wide(title);
-    let wide_body = wide(body);
-    let style = if question {
-        MB_YESNO | MB_ICONINFORMATION
-    } else {
-        MB_OK | MB_ICONERROR
-    };
-    // SAFETY: both strings are NUL-terminated UTF-16 buffers that outlive the call.
-    let answer = unsafe {
-        MessageBoxW(
-            ptr::null_mut(),
-            wide_body.as_ptr(),
-            wide_title.as_ptr(),
-            style,
-        )
-    };
-    question && answer == IDYES
-}
-
-#[cfg(target_os = "windows")]
-fn wide(value: &str) -> Vec<u16> {
-    value.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
-// ----------------------------------------------------------- notification
-
-/// Announce a completed update with one system notification.
-///
-/// Best effort by design: it runs on a background thread, every failure is
-/// swallowed, and a platform without a notification service simply stays quiet.
-/// The (new) marker on the release-notes entry is independent of this and is
-/// cleared only by opening the entry.
-fn notify_update(tray_handle: Option<isize>) {
-    let title = format!("PureLink updated to {APP_VERSION}");
-    let body = "Open the tray menu and View Release Notes to see what changed.";
-
-    #[cfg(target_os = "windows")]
-    {
-        if let Some(handle) = tray_handle {
-            thread::spawn(move || windows_balloon(handle, &title, &body));
-        }
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let _ = tray_handle;
-        let script = format!(
-            "display notification {} with title {}",
-            applescript_string(body),
-            applescript_string(&title)
-        );
-        let _ = quiet_command("osascript").args(["-e", &script]).spawn();
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        let _ = tray_handle;
-        let _ = quiet_command("notify-send")
-            .args([title.as_str(), body])
-            .spawn();
-    }
-}
-
-#[cfg(target_os = "windows")]
-fn windows_balloon(tray_handle: isize, title: &str, body: &str) {
-    use windows_sys::Win32::UI::Shell::{
-        Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE,
-        NOTIFYICONDATAW,
-    };
-    use windows_sys::Win32::UI::WindowsAndMessaging::{LoadIconW, IDI_APPLICATION};
-
-    // A private icon id, so the balloon never collides with the real tray icon.
-    const BALLOON_ID: u32 = 0x504C_0001;
-
-    let build = |flags: u32| -> NOTIFYICONDATAW {
-        let mut data: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
-        data.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
-        data.hWnd = tray_handle as *mut core::ffi::c_void;
-        data.uID = BALLOON_ID;
-        data.uFlags = flags;
-        if flags & NIF_INFO != 0 {
-            data.dwInfoFlags = NIIF_INFO;
-            // SAFETY: the destination arrays are fixed-size UTF-16 buffers that
-            // belong to `data`, and copy_wide never writes past their end.
-            unsafe {
-                data.hIcon = LoadIconW(std::ptr::null_mut(), IDI_APPLICATION);
-                copy_wide(&mut data.szTip, "PureLink");
-                copy_wide(&mut data.szInfoTitle, title);
-                copy_wide(&mut data.szInfo, body);
-            }
-        }
-        data
-    };
-
-    let added = build(NIF_ICON | NIF_TIP | NIF_INFO);
-    // SAFETY: `added` is a fully initialised NOTIFYICONDATAW for this process.
-    if unsafe { Shell_NotifyIconW(NIM_ADD, &added) } == 0 {
-        return;
-    }
-
-    // The icon only exists to carry the balloon; take it away once the balloon
-    // has had time to be seen.
-    thread::sleep(Duration::from_secs(15));
-    let removed = build(0);
-    // SAFETY: same window handle and icon id that NIM_ADD just accepted.
-    unsafe {
-        Shell_NotifyIconW(NIM_DELETE, &removed);
-    }
-}
-
-#[cfg(target_os = "windows")]
-fn copy_wide(destination: &mut [u16], value: &str) {
-    let encoded: Vec<u16> = value.encode_utf16().collect();
-    let count = encoded.len().min(destination.len().saturating_sub(1));
-    destination[..count].copy_from_slice(&encoded[..count]);
-    if let Some(end) = destination.get_mut(count) {
-        *end = 0;
-    }
-}
-
-// -------------------------------------------------------------- autostart
-
-/// Startup registration: an XDG desktop entry on Unix, a Run key on Windows.
-struct Autostart {
-    name: String,
-    exec: PathBuf,
-}
-
-impl Autostart {
-    fn new() -> Self {
-        let exec = std::env::current_exe().unwrap_or_else(|_| PathBuf::from(APP_NAME));
-        Self {
-            name: APP_NAME.to_string(),
-            exec,
-        }
-    }
-
-    #[cfg(target_os = "windows")]
-    fn key_path(&self) -> String {
-        r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run".to_string()
-    }
-
-    fn enable(&self) -> Result<(), String> {
-        #[cfg(target_os = "windows")]
-        {
-            let status = quiet_command("reg")
-                .args([
-                    "add",
-                    &self.key_path(),
-                    "/v",
-                    &self.name,
-                    "/t",
-                    "REG_SZ",
-                    "/d",
-                    &self.exec.display().to_string(),
-                    "/f",
-                ])
-                .status()
-                .map_err(|err| err.to_string())?;
-            if status.success() {
-                Ok(())
-            } else {
-                Err("reg add failed".to_string())
-            }
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            let path = self.desktop_path()?;
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent).map_err(|err| err.to_string())?;
-            }
-            let entry = format!(
-                "[Desktop Entry]\nType=Application\nName={}\nExec={}\nHidden=false\nNoDisplay=false\nX-GNOME-Autostart-enabled=true\n",
-                self.name,
-                self.exec.display()
-            );
-            std::fs::write(path, entry).map_err(|err| err.to_string())
-        }
-    }
-
-    fn disable(&self) -> Result<(), String> {
-        #[cfg(target_os = "windows")]
-        {
-            let status = quiet_command("reg")
-                .args(["delete", &self.key_path(), "/v", &self.name, "/f"])
-                .status()
-                .map_err(|err| err.to_string())?;
-            if status.success() {
-                Ok(())
-            } else {
-                Err("reg delete failed".to_string())
-            }
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            let path = self.desktop_path()?;
-            match std::fs::remove_file(path) {
-                Ok(()) => Ok(()),
-                Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-                Err(err) => Err(err.to_string()),
-            }
-        }
-    }
-
-    fn is_enabled(&self) -> bool {
-        #[cfg(target_os = "windows")]
-        {
-            match quiet_command("reg")
-                .args(["query", &self.key_path(), "/v", &self.name])
-                .output()
-            {
-                Ok(output) => output.status.success(),
-                Err(_) => false,
-            }
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            match self.desktop_path() {
-                Ok(path) => path.exists(),
-                Err(_) => false,
-            }
-        }
-    }
-
-    #[cfg(not(target_os = "windows"))]
-    fn desktop_path(&self) -> Result<PathBuf, String> {
-        let config_dir = purelink::user_config_dir()
-            .ok_or_else(|| "cannot resolve the user config directory".to_string())?;
-        Ok(config_dir
-            .join("autostart")
-            .join(format!("{}.desktop", self.name)))
-    }
-}
-
-// ---------------------------------------------------------------- locking
-
-/// Single-instance lock held for the lifetime of the daemon.
-struct InstanceLock {
-    #[allow(dead_code)]
-    file: std::fs::File,
-}
-
-fn acquire_lock(engine: &Engine) -> Result<InstanceLock, String> {
-    let path = engine
-        .config_path()
-        .parent()
-        .map(|dir| dir.join(LOCK_FILE_NAME))
-        .ok_or_else(|| "cannot resolve the lock file path".to_string())?;
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .open(&path)
-        .map_err(|err| format!("cannot open the lock file: {err}"))?;
-
-    let already_running = || format!("{APP_NAME} is already running!");
-    if std::env::var_os(RESTART_ENV).is_none() {
-        file.try_lock_exclusive().map_err(|_| already_running())?;
-        return Ok(InstanceLock { file });
-    }
-
-    // The restart after a self-update is spawned before this process has
-    // finished exiting, so give it a few seconds to take the lock.
-    let deadline = Instant::now() + Duration::from_secs(3);
-    loop {
-        match file.try_lock_exclusive() {
-            Ok(()) => return Ok(InstanceLock { file }),
-            Err(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(100)),
-            Err(_) => return Err(already_running()),
-        }
-    }
-}
-
-/// Remove the `<exe>.old` backup from a previous self-update.
-fn cleanup_old_binaries() {
-    let Ok(exe) = std::env::current_exe() else {
-        return;
-    };
-    let mut backup = exe.into_os_string();
-    backup.push(".old");
-    let _ = std::fs::remove_file(PathBuf::from(backup));
-}
-
-/// Notices the daemon main loop shows on behalf of worker threads.
-enum Notice {
-    Info {
-        title: String,
-        body: String,
-    },
-    Error {
-        title: String,
-        body: String,
-    },
-    UpdateCheck {
-        result: Result<UpdateCheck, String>,
-        silent: bool,
-    },
-    Installed(Result<PathBuf, String>),
-}
-
-/// Spawn a worker that refreshes the tracking rules.
-fn spawn_rules_update(engine: Arc<Engine>, sender: Sender<Notice>) {
-    thread::spawn(move || {
-        let notice = match engine.update_rules(Duration::from_secs(10)) {
-            Ok(()) => Notice::Info {
-                title: "Success".to_string(),
-                body: "Filters updated successfully!".to_string(),
-            },
-            Err(err) => Notice::Error {
-                title: "Error".to_string(),
-                body: format!("Update failed: {err}"),
-            },
-        };
-        let _ = sender.send(notice);
-    });
-}
-
-/// Spawn a worker that asks GitHub for a new release.
-fn spawn_update_check(engine: Arc<Engine>, sender: Sender<Notice>, silent: bool) {
-    thread::spawn(move || {
-        let result = engine
-            .check_for_updates(true)
-            .map_err(|err| err.to_string());
-        let _ = sender.send(Notice::UpdateCheck { result, silent });
-    });
-}
-
-/// Spawn a worker that downloads and swaps in a release binary.
-fn spawn_install(engine: Arc<Engine>, sender: Sender<Notice>, url: String) {
-    thread::spawn(move || {
-        let result = engine
-            .download_and_install(&url)
-            .map_err(|err| err.to_string());
-        let _ = sender.send(Notice::Installed(result));
-    });
-}
-
-/// The tray daemon: tray icon, clipboard watcher, menu dispatch, updater.
-fn run_daemon(options: &Options) -> Result<u8, String> {
-    cleanup_old_binaries();
-    let engine = Arc::new(open_engine(options)?);
-    // A config file already on disk means this is an upgrade rather than a
-    // first install, even when it predates the version keys added below.
-    let upgraded = engine.config_path().exists();
-    let _lock = acquire_lock(&engine)?;
-
-    // macOS needs AppKit initialised before the tray icon exists, so the run
-    // loop gets one slice first. Other platforms have nothing to pump yet.
-    #[cfg(target_os = "macos")]
-    tray::pump();
-
-    let tray = Tray::build(&engine).map_err(|err| err.to_string())?;
-    let autostart = Autostart::new();
-    tray.set_startup_checked(autostart.is_enabled());
-
-    // One system notification for a new version: never on a first install, and
-    // never twice for the same version.
-    let notified = engine.config().notified_version;
-    if purelink::should_announce_update(&notified, upgraded, APP_VERSION) {
-        #[cfg(target_os = "windows")]
-        let handle: Option<isize> = Some(tray.window_handle());
-        #[cfg(not(target_os = "windows"))]
-        let handle: Option<isize> = None;
-        notify_update(handle);
-    }
-    if notified != APP_VERSION {
-        let _ = engine.mutate_config(|config| config.notified_version = APP_VERSION.to_string());
-    }
-
-    let (sender, receiver) = mpsc::channel::<Notice>();
-    spawn_update_check(Arc::clone(&engine), sender.clone(), true);
-
-    let ticker_engine = Arc::clone(&engine);
-    thread::spawn(move || loop {
-        thread::sleep(Duration::from_secs(7 * 24 * 60 * 60));
-        if let Err(err) = ticker_engine.update_rules(Duration::from_secs(10)) {
-            eprintln!("rules update failed: {err}");
-        }
-    });
-
-    let mut paused = false;
-    let mut last_text = read_clipboard().unwrap_or_default();
-    let mut last_seen = Instant::now();
-    let mut next_clipboard = Instant::now();
-    let mut next_sync = Instant::now() + Duration::from_millis(250);
-
-    loop {
-        tray::pump();
-
-        while let Some(action) = Tray::next_action() {
-            if let Some(code) = handle_action(
-                action,
-                &engine,
-                &tray,
-                &autostart,
-                &sender,
-                &mut paused,
-                &mut last_text,
-            ) {
-                return Ok(code);
-            }
-        }
-
-        while let Ok(notice) = receiver.try_recv() {
-            if let Some(code) = show_notice(notice, &engine, &sender) {
-                return Ok(code);
-            }
-        }
-
-        let now = Instant::now();
-        if !paused && now >= next_clipboard {
-            next_clipboard = now + Duration::from_millis(500);
-            if let Some(text) = read_clipboard() {
-                let now = Instant::now();
-                if !text.is_empty()
-                    && (text != last_text || now - last_seen >= Duration::from_secs(1))
-                {
-                    last_seen = now;
-                    let result = engine.process(&text);
-                    if result.text != text {
-                        write_clipboard(&result.text);
-                        last_text = result.text.clone();
-                        tray.sync_history(&engine.config().history);
-                        if engine.config().sound {
-                            beep();
-                        }
-                    } else {
-                        last_text = text;
-                    }
-                }
-            }
-        }
-
-        if Instant::now() >= next_sync {
-            next_sync = Instant::now() + Duration::from_millis(250);
-            tray.sync(&engine.config());
-        }
-
-        thread::sleep(Duration::from_millis(25));
-    }
-}
-
-/// Show a worker notice, returning an exit code when the daemon must stop.
-fn show_notice(notice: Notice, engine: &Arc<Engine>, sender: &Sender<Notice>) -> Option<u8> {
-    match notice {
-        Notice::Info { title, body } => {
-            message(&title, &body);
-            beep();
-        }
-        Notice::Error { title, body } => message(&title, &body),
-        Notice::UpdateCheck { result, silent } => {
-            match result {
-                Err(err) => {
-                    if !silent {
-                        message(
-                            "Update Error",
-                            &format!("Failed to check for updates: {err}"),
-                        );
-                    }
-                }
-                Ok(UpdateCheck::UpToDate { current }) => {
-                    if !silent {
-                        message(
-                            "Up to Date",
-                            &format!("You are on the latest version ({current})."),
-                        );
-                    }
-                }
-                Ok(UpdateCheck::Skipped { latest }) => {
-                    if !silent {
-                        message("Update Error", &format!("Release {latest} was skipped."));
-                    }
-                }
-                Ok(UpdateCheck::Available { latest, asset, .. }) => {
-                    let body = format!("Update {latest} is available.\nDo you want to download and install it now?");
-                    if !confirm("Update Available", &body) {
-                        let _ = engine.skip_version(&latest);
-                        return None;
-                    }
-                    match asset {
-                        Some(asset) => spawn_install(
-                            Arc::clone(engine),
-                            sender.clone(),
-                            asset.browser_download_url,
-                        ),
-                        None => message(
-                            "Update Error",
-                            &format!(
-                                "No compatible binary found for {} in this release.",
-                                purelink::host_target()
-                            ),
-                        ),
-                    }
-                }
-            }
-        }
-        Notice::Installed(result) => match result {
-            Ok(exe) => {
-                let _ = ProcessCommand::new(&exe)
-                    .args(std::env::args_os().skip(1))
-                    .env(RESTART_ENV, "1")
-                    .spawn();
-                return Some(0);
-            }
-            Err(err) => message("Update Error", &format!("Failed to install update: {err}")),
-        },
-    }
-    None
-}
-
-/// Apply one menu action.
-fn handle_action(
-    action: Action,
-    engine: &Arc<Engine>,
-    tray: &Tray,
-    autostart: &Autostart,
-    sender: &Sender<Notice>,
-    paused: &mut bool,
-    last_text: &mut String,
-) -> Option<u8> {
-    match action {
-        Action::TogglePause => {
-            *paused = !*paused;
-            tray.set_paused(*paused);
-            tray.set_status_text(if *paused {
-                "Status: Paused"
-            } else {
-                "Status: Active"
-            });
-        }
-        Action::HistoryItem(index) => {
-            let config = engine.config();
-            if let Some(entry) = config.history.get(index) {
-                write_clipboard(entry);
-                if config.sound {
-                    beep();
-                }
-            }
-        }
-        Action::WhatsApp => {
-            if let Some(text) = read_clipboard() {
-                if let Ok(link) = whatsapp_link(&text) {
-                    write_clipboard(&link);
-                    beep();
-                }
-            }
-        }
-        Action::Telegram => {
-            if let Some(text) = read_clipboard() {
-                if let Ok(link) = telegram_link(&text) {
-                    write_clipboard(&link);
-                    beep();
-                }
-            }
-        }
-        Action::UpdateFilters => spawn_rules_update(Arc::clone(engine), sender.clone()),
-        Action::CheckUpdates => spawn_update_check(Arc::clone(engine), sender.clone(), false),
-        Action::ReleaseNotes => {
-            open_target(RELEASE_NOTES_URL);
-            // Opening the notes is the acknowledgement, so the marker clears
-            // here and stays cleared for this version.
-            if engine.config().acknowledged_version != APP_VERSION {
-                let _ = engine
-                    .mutate_config(|config| config.acknowledged_version = APP_VERSION.to_string());
-                tray.sync(&engine.config());
-            }
-        }
-        Action::OpenProject => open_target(PROJECT_URL),
-        Action::ToggleYoutubeShorts => {
-            toggle_flag(engine, |config| &mut config.youtube_shorts, false);
-            tray.sync(&engine.config());
-        }
-        Action::ToggleCloudBoost => {
-            toggle_flag(engine, |config| &mut config.cloud_boost, true);
-            tray.sync(&engine.config());
-        }
-        Action::ToggleCommands => {
-            toggle_flag(
-                engine,
-                |config| &mut config.enable_clipboard_commands,
-                false,
-            );
-            tray.sync(&engine.config());
-        }
-        Action::ClearData => {
-            let _ = engine.mutate_config(|config| {
-                config.total_cleaned = 0;
-                config.history.clear();
-            });
-            tray.sync(&engine.config());
-            message("Data Cleared", "Cleaned count and history have been reset.");
-        }
-        Action::ToggleWslMode => {
-            toggle_flag(engine, |config| &mut config.wsl_mode, true);
-            tray.sync(&engine.config());
-        }
-        Action::ConvertWsl => {
-            if let Some(text) = read_clipboard() {
-                if !text.is_empty() {
-                    let converted = convert_to_wsl(&text);
-                    if converted != text {
-                        write_clipboard(&converted);
-                        beep();
-                    }
-                }
-            }
-        }
-        Action::Base64Encode => {
-            if let Some(text) = read_clipboard() {
-                if !text.is_empty() {
-                    write_clipboard(&encode_base64(&text));
-                    beep();
-                }
-            }
-        }
-        Action::Base64Decode => {
-            let decoded = read_clipboard().and_then(|text| decode_base64(&text).ok());
-            if let Some(decoded) = decoded {
-                if !decoded.is_empty() {
-                    write_clipboard(&decoded);
-                }
-            }
-            beep();
-        }
-        Action::GenerateUuid => {
-            write_clipboard(&generate_uuid());
-            beep();
-        }
-        Action::UrlEncode => {
-            if let Some(text) = read_clipboard() {
-                if !text.is_empty() {
-                    write_clipboard(&url_encode(&text));
-                    beep();
-                }
-            }
-        }
-        Action::UrlDecode => {
-            if let Some(decoded) = read_clipboard().and_then(|text| url_decode(&text).ok()) {
-                write_clipboard(&decoded);
-            }
-            beep();
-        }
-        Action::FormatJson => {
-            if let Some(formatted) = read_clipboard().and_then(|text| format_json(&text).ok()) {
-                write_clipboard(&formatted);
-            }
-            beep();
-        }
-        Action::UnixTimestamp => {
-            write_clipboard(&unix_timestamp());
-            beep();
-        }
-        Action::DecodeJwt => {
-            if let Some(payload) = read_clipboard().and_then(|text| decode_jwt_payload(&text).ok())
-            {
-                write_clipboard(&payload);
-            }
-            beep();
-        }
-        Action::ToggleSound => {
-            toggle_flag(engine, |config| &mut config.sound, true);
-            tray.sync(&engine.config());
-        }
-        Action::ToggleUnshorten => {
-            toggle_flag(engine, |config| &mut config.unshorten, true);
-            tray.sync(&engine.config());
-        }
-        Action::ToggleStartup => {
-            if autostart.is_enabled() {
-                match autostart.disable() {
-                    Ok(()) => {
-                        tray.set_startup_checked(false);
-                        message(
-                            "Startup Disabled",
-                            "PureLink will no longer run on startup.",
-                        );
-                        beep();
-                    }
-                    Err(err) => message("Error", &format!("Failed to disable startup: {err}")),
-                }
-            } else {
-                match autostart.enable() {
-                    Ok(()) => {
-                        tray.set_startup_checked(true);
-                        message(
-                            "Startup Enabled",
-                            "PureLink will now run automatically when you log in.",
-                        );
-                        beep();
-                    }
-                    Err(err) => message("Error", &format!("Failed to enable startup: {err}")),
-                }
-            }
-        }
-        Action::OpenConfig => open_target(&engine.config_path().display().to_string()),
-        Action::Quit => {
-            let _ = engine.save();
-            return Some(0);
-        }
-    }
-    // Keep the watcher from re-cleaning what the tray just wrote.
-    if let Some(text) = read_clipboard() {
-        *last_text = text;
-    }
-    None
-}
-
-/// Flip a boolean setting, beeping when it is switched on.
-fn toggle_flag<F>(engine: &Engine, field: F, beep_on_enable: bool)
-where
-    F: Fn(&mut Config) -> &mut bool,
-{
-    let mut enabled = false;
-    let _ = engine.mutate_config(|config| {
-        let slot = field(config);
-        *slot = !*slot;
-        enabled = *slot;
-    });
-    if enabled && beep_on_enable {
-        beep();
-    }
-}
-
-/// Human-readable description of the current platform, for diagnostics.
-#[allow(dead_code)]
-fn platform_label() -> String {
-    format!("{}/{}", std::env::consts::OS, purelink::host_target())
+    Ok(*config != before)
 }
 
 #[cfg(test)]
@@ -1456,11 +792,54 @@ mod tests {
     }
 
     #[test]
+    fn the_help_for_one_command_is_that_command() {
+        let text = command_help("clean").expect("help for clean");
+        assert!(text.contains("purelink clean [TEXT...]"));
+        assert!(text.contains("purelink clean --explain"));
+        assert!(!text.contains("purelink json"));
+        assert!(text.contains("--copy"));
+        // An alias asks for the help of the name it stands for.
+        assert_eq!(command_help("whatsapp"), command_help("wa"));
+        // A word the usage text does not cover gets the whole thing instead.
+        assert_eq!(command_help("frobnicate"), None);
+    }
+
+    #[test]
+    fn help_after_a_command_keeps_the_command() {
+        let (_, command) = parse(&args(&["clean", "--help"])).expect("parsed");
+        assert_eq!(command, Command::Help(Some("clean".to_string())));
+        let (_, command) = parse(&args(&["--help"])).expect("parsed");
+        assert_eq!(command, Command::Help(None));
+    }
+
+    #[test]
     fn a_bare_url_means_clean() {
         let (_, command) = parse(&args(&["https://example.com/?utm_source=x"])).expect("parsed");
         assert_eq!(
             command,
             Command::Clean(vec!["https://example.com/?utm_source=x".to_string()])
+        );
+        // The scheme is case-insensitive here too, or the parser refuses a link
+        // the engine would clean.
+        let (_, command) = parse(&args(&["HTTPS://EXAMPLE.COM/A?UTM_SOURCE=X"])).expect("parsed");
+        assert_eq!(
+            command,
+            Command::Clean(vec!["HTTPS://EXAMPLE.COM/A?UTM_SOURCE=X".to_string()])
+        );
+        assert!(parse(&args(&["Http://example.com"])).is_ok());
+    }
+
+    #[test]
+    fn a_clipboard_paragraph_is_one_entry_while_stdin_is_split() {
+        // The rule the round-4 regression broke, tested where it is applied.
+        let paragraph = "first line\nsecond line\n";
+        assert_eq!(
+            entries_from(Source::Clipboard(paragraph.to_string())),
+            vec![paragraph]
+        );
+        assert_eq!(
+            entries_from(Source::Stdin(paragraph.to_string())),
+            vec!["first line", "second line"]
         );
     }
 
@@ -1524,7 +903,7 @@ mod tests {
         );
         assert_eq!(
             parse(&args(&["jwt", "a.b.c"])).expect("parsed").1,
-            Command::Jwt("a.b.c".to_string())
+            Command::Jwt(vec!["a.b.c".to_string()])
         );
     }
 
@@ -1532,10 +911,16 @@ mod tests {
     fn config_values_can_be_read_and_written() {
         let mut config = Config::default();
         assert_eq!(config_value(&config, "cloud_boost").unwrap(), "true");
-        apply_config_value(&mut config, "cloud_boost", "false");
+        assert!(apply_config_value(&mut config, "cloud_boost", "false").unwrap());
         assert!(!config.cloud_boost);
-        apply_config_value(&mut config, "ignore_list", "a, b");
+        assert!(apply_config_value(&mut config, "ignore_list", "a, b").unwrap());
         assert_eq!(config.ignore_list, vec!["a".to_string(), "b".to_string()]);
         assert!(config_value(&config, "nope").is_err());
+        // Setting the value it already has changes nothing and says so.
+        assert!(!apply_config_value(&mut config, "cloud_boost", "false").unwrap());
+        // Unknown and application-owned keys are refused instead of ignored.
+        assert!(apply_config_value(&mut config, "nope", "1").is_err());
+        assert!(apply_config_value(&mut config, "total_cleaned", "0").is_err());
+        assert!(apply_config_value(&mut config, "history", "x").is_err());
     }
 }
