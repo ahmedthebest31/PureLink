@@ -342,9 +342,7 @@ pub(crate) fn beep() {
     {
         // The system sound, played by the same helper every other child process
         // here goes through: no console, no wait.
-        let _ = quiet_command("afplay")
-            .arg("/System/Library/Sounds/Glass.aiff")
-            .spawn();
+        spawn_detached(quiet_command("afplay").arg("/System/Library/Sounds/Glass.aiff"));
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
@@ -353,14 +351,10 @@ pub(crate) fn beep() {
         // all, so the sound has to come from a player: canberra speaks the
         // freedesktop sound theme, paplay plays a file. The bell is what is left
         // when neither exists.
-        let played = quiet_command("canberra-gtk-play")
-            .args(["--id=message"])
-            .spawn()
-            .is_ok()
-            || quiet_command("paplay")
-                .arg("/usr/share/sounds/freedesktop/stereo/bell.oga")
-                .spawn()
-                .is_ok();
+        let played = spawn_detached(quiet_command("canberra-gtk-play").args(["--id=message"]))
+            || spawn_detached(
+                quiet_command("paplay").arg("/usr/share/sounds/freedesktop/stereo/bell.oga"),
+            );
         if !played {
             use std::io::Write;
             let _ = io::stderr().write_all(&[0x07]);
@@ -382,21 +376,42 @@ pub(crate) fn quiet_command(program: &str) -> ProcessCommand {
     command
 }
 
+/// Start a helper process and reap it on a thread of its own.
+///
+/// Rust does not reap a `Child` that is dropped, so every spawn-and-forget left a
+/// zombie behind for as long as this process lived: six cleans under the daemon
+/// produced six `paplay <defunct>` children, and a long session would have
+/// collected one per beep, notification and "open the release notes". The wait
+/// runs on a detached thread, so the caller still does not block on the helper
+/// and nothing is left for the init process to clean up.
+///
+/// Reports whether the helper started at all, which is how the beep falls back to
+/// the terminal bell when no player is installed.
+pub(crate) fn spawn_detached(command: &mut ProcessCommand) -> bool {
+    match command.spawn() {
+        Ok(mut child) => {
+            thread::spawn(move || {
+                let _ = child.wait();
+            });
+            true
+        }
+        Err(_) => false,
+    }
+}
+
 /// Open a file or URL with the platform handler.
 pub(crate) fn open_target(target: &str) {
     #[cfg(target_os = "windows")]
     {
-        let _ = quiet_command("cmd")
-            .args(["/c", "start", "", target])
-            .spawn();
+        spawn_detached(quiet_command("cmd").args(["/c", "start", "", target]));
     }
     #[cfg(target_os = "macos")]
     {
-        let _ = quiet_command("open").arg(target).spawn();
+        spawn_detached(quiet_command("open").arg(target));
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        let _ = quiet_command("xdg-open").arg(target).spawn();
+        spawn_detached(quiet_command("xdg-open").arg(target));
     }
 }
 
@@ -552,14 +567,12 @@ pub(crate) fn notify_update(tray_handle: Option<isize>) {
             applescript_string(body),
             applescript_string(&title)
         );
-        let _ = quiet_command("osascript").args(["-e", &script]).spawn();
+        spawn_detached(quiet_command("osascript").args(["-e", &script]));
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         let _ = tray_handle;
-        let _ = quiet_command("notify-send")
-            .args([title.as_str(), body])
-            .spawn();
+        spawn_detached(quiet_command("notify-send").args([title.as_str(), body]));
     }
 }
 
