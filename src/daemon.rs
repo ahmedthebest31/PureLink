@@ -157,6 +157,15 @@ fn restart_decision(
     }
 }
 
+/// How long a lost clipboard is waited for before the daemon stops holding the
+/// single-instance lock.
+///
+/// A display that never comes back leaves this process alive and invisible: its
+/// tray died with the display, it cannot read the clipboard again, and the next
+/// login's autostart is told "already running" and quits - so the tray never comes
+/// back at all, and nothing says why.
+const LOST_GIVE_UP: Duration = Duration::from_secs(5 * 60);
+
 /// How many times a stopped clipboard thread is replaced before the loop stops
 /// trying and says so.
 const WORKER_RESPAWNS: u32 = 3;
@@ -192,6 +201,9 @@ struct Recovery {
     lost: bool,
     /// A restart has been tried for this loss.
     tried: bool,
+    /// When the loss was first seen, so a display that never comes back can be
+    /// given up on.
+    lost_since: Option<Instant>,
 }
 
 impl Recovery {
@@ -204,11 +216,20 @@ impl Recovery {
     fn read_worked(&mut self) {
         self.lost = false;
         self.tried = false;
+        self.lost_since = None;
     }
 
     /// A read that could not happen because the connection is gone.
     fn read_lost(&mut self) {
         self.lost = true;
+        // The first loss keeps the time: a display that stays away is what the
+        // give-up timer is about, not the last failed read.
+        self.lost_since.get_or_insert_with(Instant::now);
+    }
+
+    /// How long the clipboard has been lost, if it is lost.
+    fn lost_for(&self) -> Option<Duration> {
+        self.lost_since.map(|since| since.elapsed())
     }
 
     /// Decide what to do about the connection.
@@ -817,9 +838,10 @@ pub(crate) fn run_daemon(options: &Options) -> Result<u8, String> {
         // A display restart takes the clipboard connection with it, and arboard
         // cannot rebuild it inside this process. A new process can, and it
         // rebuilds the tray as well - the same restart broke that too.
+        let display_ready_now = display_ready();
         match recovery.decide(
             clipboard_worked,
-            display_ready(),
+            display_ready_now,
             REPLACEMENT_ON_TRIAL.load(Ordering::Relaxed),
         ) {
             Restart::No => {}
@@ -853,6 +875,18 @@ pub(crate) fn run_daemon(options: &Options) -> Result<u8, String> {
                 }
                 Err(err) => return Err(err),
             },
+        }
+
+        // The display has not come back and a restart cannot happen: stop holding
+        // the lock so the next launch starts cleanly instead of being told another
+        // copy is running.
+        if !display_ready_now && recovery.lost_for().is_some_and(|gone| gone >= LOST_GIVE_UP) {
+            warn("the display did not come back; exiting so the next launch can start");
+            message_error(
+                "PureLink",
+                "PureLink lost its connection to the display and is stopping. Start it again to bring the tray back.",
+            );
+            return Ok(0);
         }
 
         if Instant::now() >= next_sync {
@@ -1423,6 +1457,22 @@ mod tests {
         );
         // No address at all: nothing to pass on.
         assert_eq!(handoff_bus_address(None, Some(login)), None);
+    }
+
+    #[test]
+    fn a_lost_clipboard_remembers_when_it_was_first_lost() {
+        let mut recovery = Recovery::default();
+        assert!(recovery.lost_for().is_none());
+        recovery.read_worked();
+        recovery.read_lost();
+        assert!(recovery.lost_for().is_some());
+        // A second failed read keeps the original time: the timer is about how long
+        // the display has been gone, not how long ago the last read failed.
+        recovery.read_lost();
+        assert!(recovery.lost_for().is_some());
+        // Reading again ends it, so a display that comes back is not given up on.
+        recovery.read_worked();
+        assert!(recovery.lost_for().is_none());
     }
 
     #[test]
