@@ -715,19 +715,13 @@ impl Engine {
             changed = true;
         }
 
-        if snapshot.youtube_shorts
-            && host.contains("youtube.com")
-            && url.path().contains("/shorts/")
-        {
-            let video_id = url
-                .path()
-                .strip_prefix("/shorts/")
-                .unwrap_or_else(|| url.path())
-                .to_string();
-            url.set_path("/watch");
-            set_query_pair(&mut pairs, "v", &video_id);
-            notes.push("rewrote the YouTube Shorts link".to_string());
-            changed = true;
+        if snapshot.youtube_shorts {
+            if let Some(video_id) = shorts_video_id(&host, url.path()).map(str::to_string) {
+                url.set_path("/watch");
+                set_query_pair(&mut pairs, "v", &video_id);
+                notes.push("rewrote the YouTube Shorts link".to_string());
+                changed = true;
+            }
         }
 
         if snapshot.cloud_boost {
@@ -1223,6 +1217,50 @@ pub fn convert_to_wsl(input: &str) -> String {
 }
 
 /// Host plus port, matching Go's `url.URL.Host`.
+/// Whether `host` is `pattern` itself or one of its subdomains.
+///
+/// A substring test let `notexample.com` match an entry for `example.com`, and
+/// `youtube.com.evil.test` pass as YouTube. The dot is the boundary that makes a
+/// name a domain.
+fn host_matches(host: &str, pattern: &str) -> bool {
+    let host = host
+        .split(':')
+        .next()
+        .unwrap_or(host)
+        .trim()
+        .to_ascii_lowercase();
+    let pattern = pattern.trim().trim_start_matches('.').to_ascii_lowercase();
+    if pattern.is_empty() || host.is_empty() {
+        return false;
+    }
+    host == pattern || host.ends_with(&format!(".{pattern}"))
+}
+
+/// The video id of a `youtube.com/shorts/<id>` link.
+///
+/// Only the first segment after `shorts` counts, and it has to be a real id:
+/// eleven characters of the alphabet YouTube uses. Anything else is left alone
+/// instead of being rewritten into a broken watch link.
+fn shorts_video_id<'a>(host: &str, path: &'a str) -> Option<&'a str> {
+    if !host_matches(host, "youtube.com") {
+        return None;
+    }
+    let mut segments = path.trim_start_matches('/').split('/');
+    if segments.next()? != "shorts" {
+        return None;
+    }
+    let id = segments.next()?;
+    let is_id = id.len() == 11
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    if is_id {
+        Some(id)
+    } else {
+        None
+    }
+}
+
 fn host_with_port(url: &Url) -> String {
     match (url.host_str(), url.port()) {
         (Some(host), Some(port)) => format!("{host}:{port}"),
