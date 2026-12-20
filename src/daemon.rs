@@ -154,6 +154,44 @@ fn restart_decision(
     }
 }
 
+/// What this process knows about the clipboard connection it lost.
+#[derive(Default)]
+struct Recovery {
+    /// The display connection is gone and the clipboard has to be rebuilt in a
+    /// new process.
+    lost: bool,
+    /// A restart has been tried for this loss.
+    tried: bool,
+}
+
+impl Recovery {
+    /// A read that happened: whatever loss this process knew about is over.
+    ///
+    /// The attempt goes with it. Kept for the life of the process, one failed or
+    /// refused restart disabled recovery for good: a display that came back and
+    /// was lost a second time was never answered, and the daemon watched a
+    /// clipboard it could no longer read.
+    fn read_worked(&mut self) {
+        self.lost = false;
+        self.tried = false;
+    }
+
+    /// A read that could not happen because the connection is gone.
+    fn read_lost(&mut self) {
+        self.lost = true;
+    }
+
+    /// Decide what to do about the connection, recording the attempt when there
+    /// is one, so a single loss is answered once.
+    fn decide(&mut self, worked: bool, display_ready: bool, on_trial: bool) -> Restart {
+        let decision = restart_decision(self.lost, worked, self.tried, display_ready, on_trial);
+        if decision != Restart::No {
+            self.tried = true;
+        }
+        decision
+    }
+}
+
 /// Whether an answer about the clipboard is older than a write to it.
 fn answer_is_stale(writes_now: u64, writes_at_request: u64) -> bool {
     writes_now != writes_at_request
@@ -400,10 +438,9 @@ pub(crate) fn run_daemon(options: &Options) -> Result<u8, String> {
     // managed it is not restarted: it is the replacement, and its display is not
     // back yet.
     let mut clipboard_worked = false;
-    // Set when the display connection is gone and the clipboard has to be
-    // rebuilt in a new process.
-    let mut clipboard_lost = false;
-    let mut restart_tried = false;
+    // What this process knows about a lost clipboard connection, and what it has
+    // already tried about it.
+    let mut recovery = Recovery::default();
 
     if std::env::var_os(CLIPBOARD_RESTART_ENV).is_some() {
         REPLACEMENT_ON_TRIAL.store(true, Ordering::Relaxed);
@@ -464,7 +501,7 @@ pub(crate) fn run_daemon(options: &Options) -> Result<u8, String> {
                         // is spent: without this, a replacement that saw one bad
                         // read before its first good one restarted again the
                         // moment it worked.
-                        clipboard_lost = false;
+                        recovery.read_worked();
                         if !clipboard_worked {
                             // A replacement has proved itself: a display restart
                             // an hour from now may restart again.
@@ -473,7 +510,7 @@ pub(crate) fn run_daemon(options: &Options) -> Result<u8, String> {
                         }
                     }
                     if matches!(read, ClipboardRead::Lost) {
-                        clipboard_lost = true;
+                        recovery.read_lost();
                     }
                     if matches!(read, ClipboardRead::Busy) {
                         // Nothing was read, so the snapshot is still owed.
@@ -584,23 +621,19 @@ pub(crate) fn run_daemon(options: &Options) -> Result<u8, String> {
         // A display restart takes the clipboard connection with it, and arboard
         // cannot rebuild it inside this process. A new process can, and it
         // rebuilds the tray as well - the same restart broke that too.
-        match restart_decision(
-            clipboard_lost,
+        match recovery.decide(
             clipboard_worked,
-            restart_tried,
             display_ready(),
             REPLACEMENT_ON_TRIAL.load(Ordering::Relaxed),
         ) {
             Restart::No => {}
             Restart::GiveUp => {
-                restart_tried = true;
                 message_error(
                     "Clipboard",
                     "PureLink lost its connection to the clipboard and could not get it back. Restart PureLink to reconnect.",
                 );
             }
             Restart::Spawn => {
-                restart_tried = true;
                 if restart_for_clipboard(&engine, &mut lock, paused) {
                     return Ok(0);
                 }
@@ -1094,6 +1127,25 @@ mod tests {
             restart_decision(true, true, false, true, true),
             Restart::GiveUp
         );
+    }
+
+    #[test]
+    fn a_read_that_works_reopens_recovery_for_the_next_loss() {
+        let mut recovery = Recovery::default();
+        // The clipboard was read, then the display went away and the display is
+        // back: one restart is owed.
+        recovery.read_worked();
+        recovery.read_lost();
+        assert_eq!(recovery.decide(true, true, false), Restart::Spawn);
+        // The replacement never came up: no second attempt for this one loss.
+        assert_eq!(recovery.decide(true, true, false), Restart::No);
+        // It reads again, so that loss is over - and so is the attempt. A display
+        // lost a second time has to be answered again; before this it was not,
+        // and the daemon spent the rest of its life with a dead clipboard.
+        recovery.read_worked();
+        assert_eq!(recovery.decide(true, true, false), Restart::No);
+        recovery.read_lost();
+        assert_eq!(recovery.decide(true, true, false), Restart::Spawn);
     }
 
     #[test]
