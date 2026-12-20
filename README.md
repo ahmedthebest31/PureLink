@@ -73,7 +73,7 @@ The Go implementation is not lost: it is preserved on the `legacy-go` branch and
 
 ## Architecture
 
-One library, one binary, seventeen files: nine in the library, seven in the binary, and the Windows resource script.
+One library, one binary, eighteen files: ten in the library, seven in the binary, and the Windows resource script.
 
 | Path | Responsibility |
 | --- | --- |
@@ -85,6 +85,7 @@ One library, one binary, seventeen files: nine in the library, seven in the bina
 | `src/state.rs` | The state behind the lock, and the snapshot a cleaning run reads from it |
 | `src/http.rs` | The request helper and the short-link hop on top of it |
 | `src/text.rs` | Encoders, decoders and the small transforms the commands and the pipeline share |
+| `src/updater.rs` | The self-updater: the release check, the download, its checksum, and the asset names that match a build to a release file |
 | `src/tests.rs` | The engine's unit tests, kept out of the code they test |
 | `src/cli.rs` | Argument parsing and the one-shot and piped modes |
 | `src/daemon.rs` | The tray daemon: single-instance lock, clipboard watcher, menu dispatch, updater workers |
@@ -95,7 +96,7 @@ One library, one binary, seventeen files: nine in the library, seven in the bina
 | `src/main.rs` | Entry point: hands the arguments to the CLI layer |
 | `build.rs` | Windows only: embeds `icon.ico` and the version resource into the `.exe` |
 
-The library modules depend one way: `engine` uses the pipeline, the rules, the state, the config, the text tools and the HTTP client; none of them uses `engine`. `lib.rs` holds no logic, so the shape of the crate is visible in one screen.
+The library modules depend one way: `engine` uses the pipeline, the rules, the state, the config, the text tools and the HTTP client, and `updater` adds the update methods to `Engine` from outside and uses the same client. Nothing in the library uses the binary, and `lib.rs` holds no logic, so the shape of the crate is visible in one screen.
 
 `Cargo.toml` declares three kinds of build target:
 
