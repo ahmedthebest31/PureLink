@@ -284,7 +284,7 @@ fn dispatch(options: &Options, command: &Command) -> Result<u8, String> {
         }
         Command::Tray => run_daemon(options),
         _ => {
-            let (engine, warning) = open_engine(options)?;
+            let (engine, warning, _) = open_engine(options)?;
             if let Some(warning) = warning {
                 eprintln!("warning: {warning}");
             }
@@ -298,14 +298,22 @@ fn dispatch(options: &Options, command: &Command) -> Result<u8, String> {
 /// A malformed config is a warning, never a hard failure: the engine falls back
 /// to defaults. The message is returned so the caller can show it once, in a
 /// dialog for the tray and on stderr for a one-shot command.
-fn open_engine(options: &Options) -> Result<(Engine, Option<String>), String> {
+/// Returns the engine, a config problem worth reporting, and whether a config
+/// file was already there before loading.
+///
+/// That last flag is what tells an upgrade from a first install, so it has to be
+/// read before `load`: a config that had to be set aside is moved during the
+/// load, and a first install would then look like an upgrade and announce
+/// "updated to vX" on a machine that just installed it.
+fn open_engine(options: &Options) -> Result<(Engine, Option<String>, bool), String> {
     let engine = match &options.config_dir {
         Some(dir) => Engine::with_dir(dir.clone()),
         None => Engine::new(),
     }
     .map_err(|err| err.to_string())?;
+    let existed = engine.config_path().exists();
     let warning = engine.load().err().map(|err| err.to_string());
-    Ok((engine, warning))
+    Ok((engine, warning, existed))
 }
 
 /// Read the text a one-shot command should work on.
@@ -1356,11 +1364,8 @@ fn spawn_install(
 /// The tray daemon: tray icon, clipboard watcher, menu dispatch, updater.
 fn run_daemon(options: &Options) -> Result<u8, String> {
     cleanup_old_binaries();
-    let (engine, config_warning) = open_engine(options)?;
+    let (engine, config_warning, upgraded) = open_engine(options)?;
     let engine = Arc::new(engine);
-    // A config file already on disk means this is an upgrade rather than a
-    // first install, even when it predates the version keys added below.
-    let upgraded = engine.config_path().exists();
     let _lock = acquire_lock(&engine)?;
 
     // macOS needs AppKit initialised before the tray icon exists, so the run

@@ -1095,7 +1095,9 @@ impl Engine {
                 let where_it_went = if kept {
                     format!(" It was kept as {}", broken.display())
                 } else {
-                    String::new()
+                    // Say where it is even when it could not be moved, so the
+                    // dialog points at the file instead of only complaining.
+                    format!(" It is still at {}", self.config_path.display())
                 };
                 Err(Error::Config(format!(
                     "the config file is not valid JSON ({err}), so defaults are in use.{where_it_went}"
