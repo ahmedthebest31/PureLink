@@ -440,6 +440,47 @@ struct State {
     rules_version: u64,
 }
 
+/// The link a cleaning run works on, once the first step has decided it is one.
+struct Target {
+    /// Address after unshortening and after a redirect wrapper was replaced.
+    url: Url,
+    /// Host of `url`, with its port when it has one.
+    host: String,
+    /// Query parameters in their original order and spelling.
+    pairs: Vec<QueryPair>,
+    /// Set when the address itself already differs from the input, so the
+    /// result counts as changed even when nothing is removed from it.
+    rewritten: bool,
+    /// The address as text, kept for the one check that looks at the spelling
+    /// of the URL rather than its parsed form.
+    address: String,
+}
+
+impl Target {
+    /// Write the cleaned link back out, with its query parameters in order.
+    fn render(&mut self) -> String {
+        let encoded = encode_query(&self.pairs);
+        self.url.set_query(if encoded.is_empty() {
+            None
+        } else {
+            Some(&encoded)
+        });
+        let mut text = self.url.to_string();
+        if has_empty_path(&self.address) {
+            strip_empty_path_slash(&mut text);
+        }
+        text
+    }
+}
+
+/// What the first cleaning step found: an answer, or a link to keep working on.
+enum Step {
+    /// A rule handled the whole input.
+    Done(CleanResult),
+    /// The input is a link.
+    Link(Target),
+}
+
 /// Immutable snapshot of everything [`Engine::process`] needs from the state.
 struct Snapshot {
     enable_clipboard_commands: bool,
@@ -583,7 +624,11 @@ impl Engine {
     /// The text is the same as [`Engine::process`] returns; the notes are what
     /// `purelink clean --explain` prints.
     pub fn process_explained(&self, input: &str) -> (CleanResult, Vec<String>) {
-        self.process_inner(input, true)
+        let outcome = self.process_inner(input);
+        if outcome.0.kind == CleanKind::Url && outcome.0.changed(input) {
+            self.record_cleaned(&outcome.0.text);
+        }
+        outcome
     }
 
     /// Clean several inputs, recording the history once at the end.
@@ -594,7 +639,7 @@ impl Engine {
     pub fn process_batch(&self, inputs: &[String]) -> Vec<(CleanResult, Vec<String>)> {
         let results: Vec<(CleanResult, Vec<String>)> = inputs
             .iter()
-            .map(|input| self.process_inner(input, false))
+            .map(|input| self.process_inner(input))
             .collect();
         let changed = inputs
             .iter()
@@ -605,68 +650,87 @@ impl Engine {
         results
     }
 
-    fn process_inner(&self, input: &str, record: bool) -> (CleanResult, Vec<String>) {
+    /// One cleaning run, step by step: what the input is, what should be
+    /// removed from it, and what has to be rewritten.
+    fn process_inner(&self, input: &str) -> (CleanResult, Vec<String>) {
         let mut notes: Vec<String> = Vec::new();
-        let trimmed = input.trim();
-        if trimmed.is_empty() {
+        let snapshot = self.snapshot();
+        let mut target = match self.unwrap_and_parse(input, &snapshot, &mut notes) {
+            Step::Done(result) => return (result, notes),
+            Step::Link(target) => target,
+        };
+        let removed = self.remove_parts(&mut target, &snapshot, &mut notes);
+        let rewritten = self.apply_rewrites(&mut target, &snapshot, &mut notes);
+        if !(target.rewritten || removed || rewritten) {
+            // Nothing was removed and nothing was rewritten: hand back exactly
+            // what came in rather than a re-serialised version of it.
             return (
                 CleanResult {
                     text: input.to_string(),
-                    kind: CleanKind::Empty,
+                    kind: CleanKind::Url,
                 },
                 notes,
             );
         }
+        (
+            CleanResult {
+                text: target.render(),
+                kind: CleanKind::Url,
+            },
+            notes,
+        )
+    }
 
-        let snapshot = self.snapshot();
+    /// The first step: decide what the input is, and follow a short link or a
+    /// redirect wrapper to the address that should be cleaned.
+    ///
+    /// Answers outright when a rule handles the whole input (empty text, smart
+    /// command, Windows path, plain text, a link that will not parse), and
+    /// hands back the link to work on otherwise.
+    fn unwrap_and_parse(&self, input: &str, snapshot: &Snapshot, notes: &mut Vec<String>) -> Step {
+        let trimmed = input.trim();
+        if trimmed.is_empty() {
+            return Step::Done(CleanResult {
+                text: input.to_string(),
+                kind: CleanKind::Empty,
+            });
+        }
 
         if snapshot.enable_clipboard_commands && trimmed.starts_with('!') {
             if let Some(result) = self.handle_command(trimmed) {
-                return (
-                    CleanResult {
-                        text: result,
-                        kind: CleanKind::SmartCommand,
-                    },
-                    notes,
-                );
+                return Step::Done(CleanResult {
+                    text: result,
+                    kind: CleanKind::SmartCommand,
+                });
             }
         }
 
         if is_windows_path(trimmed) {
-            return (
-                CleanResult {
-                    text: process_path(trimmed, snapshot.wsl_mode),
-                    kind: CleanKind::WindowsPath,
-                },
-                notes,
-            );
+            return Step::Done(CleanResult {
+                text: process_path(trimmed, snapshot.wsl_mode),
+                kind: CleanKind::WindowsPath,
+            });
         }
 
         if !trimmed.starts_with("http") {
-            return (
-                CleanResult {
-                    text: input.to_string(),
-                    kind: CleanKind::Unchanged,
-                },
-                notes,
-            );
+            return Step::Done(CleanResult {
+                text: input.to_string(),
+                kind: CleanKind::Unchanged,
+            });
         }
 
-        let mut final_url = trimmed.to_string();
+        let mut address = trimmed.to_string();
         if snapshot.unshorten && is_short_link(trimmed) {
-            final_url = apply_short_link_hop(trimmed, resolve_url, &mut notes);
+            address = apply_short_link_hop(trimmed, resolve_url, notes);
         }
 
-        let mut url = match Url::parse(&final_url) {
+        let mut url = match Url::parse(&address) {
             Ok(url) => url,
             Err(_) => {
-                return (
-                    CleanResult {
-                        text: final_url,
-                        kind: CleanKind::Url,
-                    },
-                    notes,
-                )
+                return Step::Done(CleanResult {
+                    text: address,
+                    kind: CleanKind::Url,
+                })
             }
         };
 
@@ -688,22 +752,39 @@ impl Engine {
         let host = host_with_port(&url);
         for ignored in &snapshot.ignore_list {
             if !ignored.is_empty() && host_matches(&host, ignored) {
-                return (
-                    CleanResult {
-                        text: input.to_string(),
-                        kind: CleanKind::Url,
-                    },
-                    notes,
-                );
+                return Step::Done(CleanResult {
+                    text: input.to_string(),
+                    kind: CleanKind::Url,
+                });
             }
         }
 
-        let mut pairs = query_pairs(&url);
-        let before = pairs.len();
+        Step::Link(Target {
+            pairs: query_pairs(&url),
+            host,
+            // Whatever the two steps above did to the address itself. Nothing
+            // has to be removed for the result to differ from the input.
+            rewritten: address != input || unwrapped,
+            address,
+            url,
+        })
+    }
+
+    /// The second step: remove what should not be there - tracking parameters,
+    /// tracking-only path segments and query-style fragments - and say what
+    /// went. Returns whether anything was removed.
+    fn remove_parts(
+        &self,
+        target: &mut Target,
+        snapshot: &Snapshot,
+        notes: &mut Vec<String>,
+    ) -> bool {
+        let mut removed = false;
+        let before = target.pairs.len();
         // `UTM_Source`, `utm_source` and `Utm_Source` are the same parameter.
         let mut dropped: Vec<String> = Vec::new();
-        pairs.retain(|pair| {
-            if is_tracking_parameter(&pair.key, &snapshot) {
+        target.pairs.retain(|pair| {
+            if is_tracking_parameter(&pair.key, snapshot) {
                 dropped.push(pair.key.clone());
                 false
             } else {
@@ -713,99 +794,80 @@ impl Engine {
         for key in dropped {
             notes.push(format!("removed parameter {key}"));
         }
-        // Anything that actually alters the URL: a removed parameter, a
-        // rewrite below, or the unshortening that produced `final_url`.
-        let mut changed = pairs.len() != before || final_url != input || unwrapped;
+        if target.pairs.len() != before {
+            removed = true;
+        }
 
-        if let Some(fragment) = url.fragment() {
-            if let Some((cleaned, dropped)) = clean_fragment(fragment, &snapshot) {
+        if let Some(fragment) = target.url.fragment() {
+            if let Some((cleaned, dropped)) = clean_fragment(fragment, snapshot) {
                 for key in dropped {
                     notes.push(format!("removed fragment parameter {key}"));
                 }
-                url.set_fragment(if cleaned.is_empty() {
+                target.url.set_fragment(if cleaned.is_empty() {
                     None
                 } else {
                     Some(&cleaned)
                 });
-                changed = true;
+                removed = true;
             }
         }
 
-        if let Some((cleaned, removed)) = clean_path_segments(url.path()) {
-            for segment in removed {
+        if let Some((cleaned, dropped)) = clean_path_segments(target.url.path()) {
+            for segment in dropped {
                 notes.push(format!("removed path segment {segment}"));
             }
-            url.set_path(&cleaned);
-            changed = true;
+            target.url.set_path(&cleaned);
+            removed = true;
         }
+        removed
+    }
 
+    /// The third step: rewrite the links whose cleaned form is a different
+    /// address, which is the YouTube Shorts and the cloud-share links. Returns
+    /// whether anything was rewritten.
+    fn apply_rewrites(
+        &self,
+        target: &mut Target,
+        snapshot: &Snapshot,
+        notes: &mut Vec<String>,
+    ) -> bool {
+        let mut rewritten = false;
         if snapshot.youtube_shorts {
-            if let Some(video_id) = shorts_video_id(&host, url.path()).map(str::to_string) {
-                url.set_path("/watch");
-                set_query_pair(&mut pairs, "v", &video_id);
+            if let Some(video_id) =
+                shorts_video_id(&target.host, target.url.path()).map(str::to_string)
+            {
+                target.url.set_path("/watch");
+                set_query_pair(&mut target.pairs, "v", &video_id);
                 notes.push("rewrote the YouTube Shorts link".to_string());
-                changed = true;
+                rewritten = true;
             }
         }
 
         if snapshot.cloud_boost {
-            if host_matches(&host, "dropbox.com") {
-                set_query_pair(&mut pairs, "dl", "1");
+            if host_matches(&target.host, "dropbox.com") {
+                set_query_pair(&mut target.pairs, "dl", "1");
                 notes.push("rewrote the Dropbox link for a direct download".to_string());
-                changed = true;
-            } else if host_matches(&host, "drive.google.com") && url.path().contains("/view") {
-                let path = url.path().to_string();
+                rewritten = true;
+            } else if host_matches(&target.host, "drive.google.com")
+                && target.url.path().contains("/view")
+            {
+                let path = target.url.path().to_string();
                 let parts: Vec<&str> = path.split('/').collect();
                 for (index, part) in parts.iter().enumerate() {
                     if *part == "d" {
                         if let Some(id) = parts.get(index + 1) {
-                            url.set_path("/uc");
-                            set_query_pair(&mut pairs, "export", "download");
-                            set_query_pair(&mut pairs, "id", id);
+                            target.url.set_path("/uc");
+                            set_query_pair(&mut target.pairs, "export", "download");
+                            set_query_pair(&mut target.pairs, "id", id);
                             notes.push("rewrote the Drive link for a direct download".to_string());
-                            changed = true;
+                            rewritten = true;
                             break;
                         }
                     }
                 }
             }
         }
-
-        if !changed {
-            // Nothing was removed and nothing was rewritten: hand back exactly
-            // what came in rather than a re-serialised version of it.
-            return (
-                CleanResult {
-                    text: input.to_string(),
-                    kind: CleanKind::Url,
-                },
-                notes,
-            );
-        }
-
-        let encoded = encode_query(&pairs);
-        url.set_query(if encoded.is_empty() {
-            None
-        } else {
-            Some(&encoded)
-        });
-
-        let mut result = url.to_string();
-        if has_empty_path(&final_url) {
-            strip_empty_path_slash(&mut result);
-        }
-
-        if record && result != input {
-            self.record_cleaned(&result);
-        }
-
-        (
-            CleanResult {
-                text: result,
-                kind: CleanKind::Url,
-            },
-            notes,
-        )
+        rewritten
     }
 
     /// Clean `input` and return only the resulting text.
