@@ -64,11 +64,11 @@ pub const APP_NAME: &str = "PureLink";
 /// update forever.
 pub const APP_VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
 /// Directory created inside the OS config directory.
-pub const CONFIG_DIR_NAME: &str = "PureLink";
+pub(crate) const CONFIG_DIR_NAME: &str = "PureLink";
 /// File name of the user configuration.
-pub const CONFIG_FILE_NAME: &str = "purelink_config.json";
+pub(crate) const CONFIG_FILE_NAME: &str = "purelink_config.json";
 /// File name of the downloaded tracking-rule blocklist.
-pub const RULES_FILE_NAME: &str = "rules.json";
+pub(crate) const RULES_FILE_NAME: &str = "rules.json";
 /// File name of the single-instance lock.
 pub const LOCK_FILE_NAME: &str = "purelink.lock";
 /// Largest response body the HTTP helper accepts, in bytes.
@@ -79,7 +79,7 @@ pub const LOCK_FILE_NAME: &str = "purelink.lock";
 const MAX_RESPONSE_BYTES: u64 = 256 * 1024 * 1024;
 /// Remote blocklist refreshed by the background updater.
 #[cfg(not(target_arch = "wasm32"))]
-pub const UPDATE_URL: &str =
+pub(crate) const UPDATE_URL: &str =
     "https://raw.githubusercontent.com/ahmedthebest31/PureLink/main/rules.json";
 /// Human-facing release page.
 pub const RELEASE_NOTES_URL: &str = "https://github.com/ahmedthebest31/PureLink/releases/latest";
@@ -140,7 +140,7 @@ const SHORTENERS: [&str; 28] = [
 /// Compiling it in is what stops the file and the binary from drifting apart:
 /// there is one list to edit, and a user who never fetches anything still gets
 /// exactly the rules in the repository.
-pub const BUNDLED_RULES: &str = include_str!("../rules.json");
+pub(crate) const BUNDLED_RULES: &str = include_str!("../rules.json");
 
 /// Every failure the engine can report.
 ///
@@ -352,7 +352,7 @@ fn parse_config(text: &str) -> std::result::Result<Config, serde_json::Error> {
 ///
 /// The local file is only ever written from the value this returns, so a broken
 /// or older download leaves it untouched.
-pub fn accept_downloaded_rules(current_version: u64, body: &str) -> Result<RuleConfig> {
+pub(crate) fn accept_downloaded_rules(current_version: u64, body: &str) -> Result<RuleConfig> {
     let incoming: RuleConfig = serde_json::from_str(body)
         .map_err(|err| Error::Message(format!("invalid rule format: {err}")))?;
     if incoming.blocklist.is_empty() {
@@ -423,12 +423,12 @@ pub fn default_blocklist() -> Vec<String> {
 /// The payload is part of the build, so a parse failure would mean a broken
 /// build rather than bad input at runtime; the `bundled_rules_parse` test
 /// covers it, and an empty set keeps this total instead of panicking.
-pub fn bundled_rules() -> RuleConfig {
+pub(crate) fn bundled_rules() -> RuleConfig {
     serde_json::from_str(BUNDLED_RULES).unwrap_or_default()
 }
 
 /// The default ignore list (local addresses that are never rewritten).
-pub fn default_ignore_list() -> Vec<String> {
+pub(crate) fn default_ignore_list() -> Vec<String> {
     vec!["localhost".to_string(), "127.0.0.1".to_string()]
 }
 
@@ -511,7 +511,7 @@ fn text_hash(text: &str) -> u64 {
 }
 
 /// How long the tracking-rule list stays current: the README's seven days.
-pub const RULES_REFRESH_SECONDS: u64 = 7 * 24 * 60 * 60;
+pub(crate) const RULES_REFRESH_SECONDS: u64 = 7 * 24 * 60 * 60;
 
 /// HTTP verb used by the engine's few outbound requests.
 #[cfg(not(target_arch = "wasm32"))]
@@ -633,7 +633,7 @@ pub fn unix_now() -> u64 {
 /// the result. It says "due", not "fetch now": a caller that has just refreshed has to
 /// notice when the answer is still zero and back off, or a stamp that does not advance
 /// becomes a request loop.
-pub fn rules_refresh_in(now: u64, updated_at: u64) -> u64 {
+pub(crate) fn rules_refresh_in(now: u64, updated_at: u64) -> u64 {
     // Zero is "never refreshed". So is a stamp further ahead than a whole period:
     // a clock that was wrong at the moment of one successful refresh and was then
     // corrected - a dead CMOS battery, a restored VM, a container RTC - would
@@ -1636,7 +1636,7 @@ fn write_json_file<T: Serialize>(path: &Path, value: &T) -> Result<()> {
 ///
 /// The Go version inspected `rune(check[0])` with `unicode.IsLetter`; here the
 /// first byte must be ASCII, which covers every real Windows drive letter.
-pub fn is_windows_path(input: &str) -> bool {
+pub(crate) fn is_windows_path(input: &str) -> bool {
     // The same quotes `unquote_path` strips: a single-quoted path was not
     // recognised at all, so it was returned unchanged even though the
     // conversion would have handled it.
@@ -1656,7 +1656,7 @@ pub fn is_windows_path(input: &str) -> bool {
 
 /// Normalise a Windows path: strip quotes, use forward slashes, optionally map
 /// the drive to WSL, and re-quote when the result contains a space.
-pub fn process_path(input: &str, wsl_mode: bool) -> String {
+pub(crate) fn process_path(input: &str, wsl_mode: bool) -> String {
     let clean = unquote_path(input);
     let clean = if wsl_mode { to_wsl_drive(clean) } else { clean };
     if clean.contains(' ') {
@@ -1774,7 +1774,7 @@ fn host_with_port(url: &Url) -> String {
 }
 
 /// True when the URL's host is a known shortener.
-pub fn is_short_link(input: &str) -> bool {
+pub(crate) fn is_short_link(input: &str) -> bool {
     let Ok(url) = Url::parse(input) else {
         return false;
     };
@@ -1791,7 +1791,7 @@ pub fn is_short_link(input: &str) -> bool {
 /// timeout. Returns the address to clean: the redirect target, or the short link
 /// itself when the host does not redirect or cannot be reached.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn resolve_url(short_url: &str) -> Result<String> {
+pub(crate) fn resolve_url(short_url: &str) -> Result<String> {
     let timeout = Duration::from_secs(3);
     let response = match http_request(Method::Head, short_url, timeout, 0) {
         Ok(response) => response,
@@ -1826,7 +1826,7 @@ pub fn resolve_url(short_url: &str) -> Result<String> {
 /// "this build cannot ask". That matters in a browser: a host that believes the
 /// hop was tried and failed may try it itself, from the page's origin.
 #[cfg(target_arch = "wasm32")]
-pub fn resolve_url(_short_url: &str) -> Result<String> {
+pub(crate) fn resolve_url(_short_url: &str) -> Result<String> {
     Err(Error::Unsupported)
 }
 
@@ -2096,7 +2096,7 @@ fn encode_query(pairs: &[QueryPair]) -> String {
 
 /// Percent-encode a string exactly like Go's `url.QueryEscape`: only
 /// alphanumerics and `-_.~` survive, and a space becomes `+`.
-pub fn query_escape(input: &str) -> String {
+pub(crate) fn query_escape(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for byte in input.bytes() {
         match byte {
@@ -2115,7 +2115,7 @@ pub fn query_escape(input: &str) -> String {
 ///
 /// Go hands back raw bytes and accepts invalid UTF-8; Rust returns an error
 /// instead, because a `String` cannot hold those bytes.
-pub fn query_unescape(input: &str) -> Result<String> {
+pub(crate) fn query_unescape(input: &str) -> Result<String> {
     let bytes = input.as_bytes();
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
     let mut index = 0;
