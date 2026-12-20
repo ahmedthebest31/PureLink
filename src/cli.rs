@@ -80,6 +80,45 @@ OPTIONS:
     --explain            With clean: list every change and the rule behind it
 ";
 
+/// The help for one command: the usage lines that cover it, then the options.
+///
+/// Answers `None` for a word the usage text does not cover, so the caller prints
+/// the whole thing rather than nothing.
+fn command_help(name: &str) -> Option<String> {
+    let name = match name {
+        "daemon" => "tray",
+        "whatsapp" => "wa",
+        "telegram" => "tg",
+        "base64encode" => "b64e",
+        "base64decode" => "b64d",
+        other => other,
+    };
+    let mut text = String::from("PureLink - privacy guard and clipboard cleaner\n\nUSAGE:\n");
+    let mut matched = false;
+    for line in USAGE.lines() {
+        if let Some(rest) = line.trim_start().strip_prefix("purelink ") {
+            if rest.split_whitespace().next() == Some(name) {
+                matched = true;
+                text.push_str(line);
+                text.push('\n');
+            }
+        }
+    }
+    if !matched {
+        return None;
+    }
+    text.push_str("\nOPTIONS:\n");
+    for line in USAGE
+        .lines()
+        .skip_while(|line| !line.starts_with("OPTIONS:"))
+        .skip(1)
+    {
+        text.push_str(line);
+        text.push('\n');
+    }
+    Some(text)
+}
+
 /// Everything the user can ask the binary to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Command {
@@ -100,7 +139,8 @@ enum Command {
     Rules(RulesCommand),
     Update(UpdateCommand),
     Version,
-    Help,
+    /// Help for one command, or the whole usage text when there is no command.
+    Help(Option<String>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -129,6 +169,7 @@ enum UpdateCommand {
 fn parse(args: &[OsString]) -> Result<(Options, Command), String> {
     let mut options = Options::default();
     let mut positional: Vec<String> = Vec::new();
+    let mut wants_help = false;
     let mut index = 0;
     while index < args.len() {
         let arg = args[index].to_string_lossy().to_string();
@@ -144,7 +185,10 @@ fn parse(args: &[OsString]) -> Result<(Options, Command), String> {
             "--copy" => options.copy = true,
             "--json" => options.json = true,
             "--explain" => options.explain = true,
-            "-h" | "--help" => positional.insert(0, "help".to_string()),
+            // Remembered rather than pushed into the positional list: putting
+            // "help" in front threw away the command it was asked about, so
+            // `purelink clean --help` printed the whole usage text.
+            "-h" | "--help" => wants_help = true,
             "-V" | "--version" => positional.insert(0, "version".to_string()),
             other if other.starts_with("--") => {
                 return Err(format!("unknown option: {other}"));
@@ -152,6 +196,10 @@ fn parse(args: &[OsString]) -> Result<(Options, Command), String> {
             other => positional.push(other.to_string()),
         }
         index += 1;
+    }
+
+    if wants_help {
+        return Ok((options, Command::Help(positional.first().cloned())));
     }
 
     let (name, rest) = match positional.split_first() {
@@ -180,7 +228,7 @@ fn parse(args: &[OsString]) -> Result<(Options, Command), String> {
         "rules" => Command::Rules(parse_rules(&rest)?),
         "update" => Command::Update(parse_update(&rest)?),
         "version" => Command::Version,
-        "help" => Command::Help,
+        "help" => Command::Help(rest.first().cloned()),
         other => return Err(format!("unknown command: {other}")),
     };
     Ok((options, command))
@@ -281,8 +329,12 @@ pub fn run(args: Vec<OsString>) -> ExitCode {
 
 fn dispatch(options: &Options, command: &Command) -> Result<u8, String> {
     match command {
-        Command::Help => {
-            let _ = write!(io::stdout().lock(), "{USAGE}");
+        Command::Help(about) => {
+            let text = about
+                .as_deref()
+                .and_then(command_help)
+                .unwrap_or_else(|| USAGE.to_string());
+            let _ = write!(io::stdout().lock(), "{text}");
             Ok(0)
         }
         Command::Version => {
@@ -720,6 +772,27 @@ mod tests {
 
     fn args(items: &[&str]) -> Vec<OsString> {
         items.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn the_help_for_one_command_is_that_command() {
+        let text = command_help("clean").expect("help for clean");
+        assert!(text.contains("purelink clean [TEXT...]"));
+        assert!(text.contains("purelink clean --explain"));
+        assert!(!text.contains("purelink json"));
+        assert!(text.contains("--copy"));
+        // An alias asks for the help of the name it stands for.
+        assert_eq!(command_help("whatsapp"), command_help("wa"));
+        // A word the usage text does not cover gets the whole thing instead.
+        assert_eq!(command_help("frobnicate"), None);
+    }
+
+    #[test]
+    fn help_after_a_command_keeps_the_command() {
+        let (_, command) = parse(&args(&["clean", "--help"])).expect("parsed");
+        assert_eq!(command, Command::Help(Some("clean".to_string())));
+        let (_, command) = parse(&args(&["--help"])).expect("parsed");
+        assert_eq!(command, Command::Help(None));
     }
 
     #[test]
