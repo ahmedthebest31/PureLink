@@ -30,7 +30,7 @@ The Go implementation is not lost: it is preserved on the `legacy-go` branch and
 
 ### Privacy Guard
 
-- Strips tracking parameters (`utm_source`, `utm_medium`, `utm_campaign`, `utm_term`, `utm_content`, `fbclid`, `gclid`, `gclsrc`, `dclid`, `msclkid`, `mc_eid`, `_ga`, `yclid`, `si`, `ref`, `vero_conv`, `vero_id`, `wickedid`, `share_id`, `igshid`) from copied links
+- Strips the tracking parameters listed in `rules.json` - 66 names plus every `hsa_` and `utm_` prefix, among them `utm_source`, `fbclid`, `gclid`, `dclid`, `msclkid`, `mc_eid`, `_ga`, `si`, `igshid`, `srsltid`, `ttclid` and `mkt_tok` - from copied links
 - Everything is processed locally and instantly: no data leaves the machine
 - Matching ignores case, so `UTM_Source` and `Fbclid` are stripped like their lowercase forms
 - Ignore List: hosts such as `localhost` or `127.0.0.1` are returned completely untouched, configurable in `purelink_config.json`
@@ -122,8 +122,8 @@ The release profile is tuned for size: `opt-level = "z"`, `lto = true`, `codegen
 4. **Updates & Rules**: Update Filters Now, Check for App Updates, View Release Notes
 5. **Advanced Settings**: YouTube Shorts Fix, Cloud Boost, Clipboard Commands, Clear Data & History
 6. **Developer Tools**: WSL Path Mode, Convert Clipboard to WSL Path, Base64 Encode, Base64 Decode, Generate UUID, URL Encode, URL Decode, Format JSON, Unix Timestamp, Decode JWT Payload
-7. **Main Controls**: Pause/Resume Protection, Play Sound, Unshorten Links, Run on Startup
-8. **Open Config File** and **Quit**
+7. **Pause/Resume Protection**, **Play Sound**, **Unshorten Links** and **Run on Startup**: top-level entries after the submenus
+8. **Open Project Page**, **Open Config File** and **Quit**, below a final separator
 
 ---
 
@@ -285,7 +285,7 @@ cargo check --lib --target wasm32-unknown-unknown
 cargo build --release
 ```
 
-Continuous integration runs the formatting, lint, test and wasm32 checks first, then builds release binaries for `x86_64-pc-windows-msvc`, `x86_64-unknown-linux-gnu`, `x86_64-apple-darwin` and `aarch64-apple-darwin`, writes a `.sha256` next to each one, uploads them as workflow artifacts on manual runs, and attaches them to the GitHub Release on tags and published releases.
+Continuous integration runs the formatting, lint, test and wasm32 checks first, then builds release binaries for `x86_64-pc-windows-msvc`, `x86_64-unknown-linux-gnu`, `x86_64-apple-darwin` and `aarch64-apple-darwin`, writes a `.sha256` next to each one, uploads them as workflow artifacts on every run, and attaches them to the GitHub Release when a `v*` tag is pushed (a manual run only leaves artifacts).
 
 ---
 
