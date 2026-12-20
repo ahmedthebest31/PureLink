@@ -3,6 +3,7 @@
 
 use std::path::PathBuf;
 use std::process::Command as ProcessCommand;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::Arc;
 use std::thread;
@@ -33,6 +34,13 @@ const RESTART_ENV: &str = "PURELINK_RESTART";
 /// Set on a process this daemon started to get its clipboard back, so a display
 /// that keeps dropping the connection cannot turn into a restart loop.
 const CLIPBOARD_RESTART_ENV: &str = "PURELINK_CLIPBOARD_RESTART";
+
+/// Whether this process is a replacement that has not yet read the clipboard.
+///
+/// A process started by the daemon to get its clipboard back may restart itself
+/// again only after a read has worked: one that cannot read at all is the end of
+/// the chain and says so instead of spawning another.
+static REPLACEMENT_ON_TRIAL: AtomicBool = AtomicBool::new(false);
 
 /// How many refused clipboard writes in a row the watcher retries.
 ///
@@ -294,6 +302,10 @@ pub(crate) fn run_daemon(options: &Options) -> Result<u8, String> {
     let mut clipboard_lost = false;
     let mut restart_tried = false;
 
+    if std::env::var_os(CLIPBOARD_RESTART_ENV).is_some() {
+        REPLACEMENT_ON_TRIAL.store(true, Ordering::Relaxed);
+    }
+
     let mut paused = false;
     let mut last_text = read_clipboard().unwrap_or_default();
     let mut next_clipboard = Instant::now();
@@ -333,11 +345,10 @@ pub(crate) fn run_daemon(options: &Options) -> Result<u8, String> {
         if let Ok(read) = read_done.try_recv() {
             reading = false;
             if !matches!(read, ClipboardRead::Lost) && !clipboard_worked {
-                // The clipboard works in this process, so the replacement has
-                // proved itself: the marker that stops a restart loop is cleared
-                // and a display restart an hour from now can be recovered too.
+                // The clipboard works in this process, so a replacement has proved
+                // itself: a display restart an hour from now may restart again.
                 clipboard_worked = true;
-                std::env::remove_var(CLIPBOARD_RESTART_ENV);
+                REPLACEMENT_ON_TRIAL.store(false, Ordering::Relaxed);
             }
             if let ClipboardRead::Lost = read {
                 clipboard_lost = true;
@@ -459,7 +470,7 @@ fn build_tray(engine: &Engine, attempts: u32) -> Result<Tray, String> {
 /// running, so a display that keeps dropping the connection cannot turn into a
 /// restart loop.
 fn restart_for_clipboard() -> bool {
-    if std::env::var_os(CLIPBOARD_RESTART_ENV).is_some() {
+    if REPLACEMENT_ON_TRIAL.load(Ordering::Relaxed) {
         message_error(
             "Clipboard",
             "PureLink lost its connection to the clipboard and could not get it back. Restart PureLink to reconnect.",
