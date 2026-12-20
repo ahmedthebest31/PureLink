@@ -290,7 +290,7 @@ cargo build --release
 
 The desktop modules cannot be checked for Windows and macOS on a Linux host - `ring` stops the build before it reaches them - so `tools/cross-target` compiles the real `platform.rs` and `autostart.rs` with the engine stubbed out and every entry point called. It proves those two files compile for both targets; it does not say whether the daemon still uses a function, and `tray.rs` is out of its reach. Its README says both, and has the two commands.
 
-Continuous integration runs the formatting, lint, test and wasm32 checks first, then builds release binaries for `x86_64-pc-windows-msvc`, `x86_64-unknown-linux-gnu`, `x86_64-apple-darwin` and `aarch64-apple-darwin`, writes a `.sha256` next to each one, uploads them as workflow artifacts on every run, and attaches them to the GitHub Release when a `v*` tag is pushed (a manual run only leaves artifacts).
+`ci.yml` runs the formatting, lint, test and wasm32 checks on every push and pull request; it builds no binaries. `release.yml` builds the release binaries for `x86_64-pc-windows-msvc`, `x86_64-unknown-linux-gnu`, `x86_64-apple-darwin` and `aarch64-apple-darwin`, writes a `.sha256` next to each one, uploads them as workflow artifacts on every run, and attaches them to the GitHub Release when a `v*` tag is pushed (a manual run only leaves artifacts).
 
 ---
 
