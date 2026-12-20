@@ -1,7 +1,7 @@
 //! The tray daemon: the single-instance lock, the clipboard watcher, the menu
 //! dispatch, the updater and the notices its workers report back.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command as ProcessCommand;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
@@ -732,15 +732,12 @@ fn restart_for_clipboard(
         .env(RESTART_ENV, "1")
         .env(CLIPBOARD_RESTART_ENV, "1")
         .env(PAUSED_ENV, if paused { "1" } else { "0" });
-    // A session bus in an abstract socket belongs to whatever launched this
-    // process and dies with it, so passing it on hands the replacement a bus that
-    // is already gone. The login session's bus has a path under XDG_RUNTIME_DIR,
-    // and that one is worth passing on.
-    let bus_is_ours = std::env::var_os("DBUS_SESSION_BUS_ADDRESS")
-        .map(|address| !address.to_string_lossy().contains("unix:path="))
-        .unwrap_or(false);
-    if bus_is_ours {
-        command.env_remove("DBUS_SESSION_BUS_ADDRESS");
+    // The bus this process was given is the one its replacement should use.
+    if let Some(address) = handoff_bus_address(
+        std::env::var("DBUS_SESSION_BUS_ADDRESS").ok().as_deref(),
+        login_bus().as_deref(),
+    ) {
+        command.env("DBUS_SESSION_BUS_ADDRESS", address);
     }
     // The acknowledgement file: the replacement writes to it once it holds the
     // lock and its tray is up.
@@ -794,6 +791,37 @@ fn restart_for_clipboard(
             "the clipboard connection was lost, and the lock could not be taken back: {err}"
         )),
     }
+}
+
+/// The bus address a replacement is started with.
+///
+/// A child that inherits an address that no longer answers fails exactly as a
+/// child with no address does, so inheriting is the safe default - and the old
+/// code did the opposite: it removed the address whenever it was not a
+/// `unix:path=` one and left the replacement to find the login bus at a path that
+/// may not exist. Under `dbus-run-session` it does not, and the replacement died
+/// on `unix:path=/run/user/<uid>/bus: No such file or directory`, leaving the
+/// daemon with no clipboard for the rest of its life.
+///
+/// Only an abstract socket is replaced, and only by a login bus that is really
+/// there: that is the one case where the address may die with whatever launched
+/// this process.
+fn handoff_bus_address(inherited: Option<&str>, login_bus: Option<&Path>) -> Option<String> {
+    let inherited = inherited?;
+    if inherited.contains("unix:path=") {
+        return Some(inherited.to_string());
+    }
+    match login_bus {
+        Some(bus) => Some(format!("unix:path={}", bus.display())),
+        None => Some(inherited.to_string()),
+    }
+}
+
+/// The login session's bus, when it is there to be used.
+fn login_bus() -> Option<PathBuf> {
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from)?;
+    let bus = runtime.join("bus");
+    bus.exists().then_some(bus)
 }
 
 /// Whether the display this process talks to is up again.
@@ -1186,6 +1214,31 @@ mod tests {
             restart_decision(true, true, false, true, true),
             Restart::GiveUp
         );
+    }
+
+    #[test]
+    fn a_replacement_keeps_the_bus_this_process_was_given() {
+        let login = Path::new("/run/user/1000/bus");
+        // The login bus: passed on as it is.
+        assert_eq!(
+            handoff_bus_address(Some("unix:path=/tmp/bus9.sock"), Some(login)).as_deref(),
+            Some("unix:path=/tmp/bus9.sock")
+        );
+        // An abstract socket, with a login bus there to use instead.
+        assert_eq!(
+            handoff_bus_address(Some("unix:abstract=/tmp/dbus-abc,guid=12"), Some(login))
+                .as_deref(),
+            Some("unix:path=/run/user/1000/bus")
+        );
+        // An abstract socket and no login bus: inherit it. A child with a dead
+        // address fails the way a child with none does, and the old code handed it
+        // a path that was not there at all.
+        assert_eq!(
+            handoff_bus_address(Some("unix:abstract=/tmp/dbus-abc,guid=12"), None).as_deref(),
+            Some("unix:abstract=/tmp/dbus-abc,guid=12")
+        );
+        // No address at all: nothing to pass on.
+        assert_eq!(handoff_bus_address(None, Some(login)), None);
     }
 
     #[test]
