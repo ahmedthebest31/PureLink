@@ -748,11 +748,11 @@ impl Engine {
         }
 
         if snapshot.cloud_boost {
-            if host.contains("dropbox.com") {
+            if host_matches(&host, "dropbox.com") {
                 set_query_pair(&mut pairs, "dl", "1");
                 notes.push("rewrote the Dropbox link for a direct download".to_string());
                 changed = true;
-            } else if host.contains("drive.google.com") && url.path().contains("/view") {
+            } else if host_matches(&host, "drive.google.com") && url.path().contains("/view") {
                 let path = url.path().to_string();
                 let parts: Vec<&str> = path.split('/').collect();
                 for (index, part) in parts.iter().enumerate() {
@@ -1268,24 +1268,42 @@ pub fn convert_to_wsl(input: &str) -> String {
     clean
 }
 
-/// Host plus port, matching Go's `url.URL.Host`.
 /// Whether `host` is `pattern` itself or one of its subdomains.
 ///
 /// A substring test let `notexample.com` match an entry for `example.com`, and
 /// `youtube.com.evil.test` pass as YouTube. The dot is the boundary that makes a
 /// name a domain.
+///
+/// Both sides are normalised the same way first, because the ignore list is the
+/// user's own privacy list and a near miss silently cleans a link they asked to
+/// leave alone: `localhost:3000` and `[::1]:3000` are hosts with a port, `[::1]`
+/// is a host with brackets, and `.Example.COM.` is still example.com.
 fn host_matches(host: &str, pattern: &str) -> bool {
-    let host = host
-        .split(':')
-        .next()
-        .unwrap_or(host)
-        .trim()
-        .to_ascii_lowercase();
-    let pattern = pattern.trim().trim_start_matches('.').to_ascii_lowercase();
+    let host = normalise_host(host);
+    let pattern = normalise_host(pattern);
     if pattern.is_empty() || host.is_empty() {
         return false;
     }
     host == pattern || host.ends_with(&format!(".{pattern}"))
+}
+
+/// Lowercase a host, drop its port and any IPv6 brackets, and trim the dots a
+/// user may have written around it.
+fn normalise_host(value: &str) -> String {
+    let mut host = value.trim().trim_matches('.').to_ascii_lowercase();
+    // `[::1]:3000` -> `[::1]` -> `::1`; `example.com:8080` -> `example.com`.
+    if let Some(rest) = host.strip_prefix('[') {
+        if let Some((inner, _)) = rest.split_once(']') {
+            return inner.to_string();
+        }
+    }
+    if let Some((head, tail)) = host.rsplit_once(':') {
+        // A colon inside a bare IPv6 address is not a port separator.
+        if !head.contains(':') && tail.chars().all(|c| c.is_ascii_digit()) {
+            host = head.to_string();
+        }
+    }
+    host
 }
 
 /// The video id of a `youtube.com/shorts/<id>` link.
@@ -2653,6 +2671,29 @@ mod tests {
             engine.clean_text("https://example.com/?tag=b&tag=a"),
             "https://example.com/?tag=b&tag=a"
         );
+    }
+
+    #[test]
+    fn the_ignore_list_matches_ports_and_ipv6() {
+        let (_dir, engine) = test_engine();
+        engine
+            .mutate_config(|config| {
+                config.ignore_list.push("localhost:3000".to_string());
+                config.ignore_list.push("[::1]".to_string());
+                config.ignore_list.push("corp.internal".to_string());
+            })
+            .expect("saved");
+        // A port in the entry is not part of the host name.
+        let port_entry = "http://localhost:3000/admin?utm_source=x";
+        assert_eq!(engine.clean_text(port_entry), port_entry);
+        // A bracketed IPv6 host matches, with or without a port.
+        let v6 = "http://[::1]/admin?utm_source=x";
+        assert_eq!(engine.clean_text(v6), v6);
+        let v6_port = "http://[::1]:8080/admin?utm_source=x";
+        assert_eq!(engine.clean_text(v6_port), v6_port);
+        // A plain domain entry still matches itself and its subdomains.
+        let plain = "https://corp.internal/x?utm_source=y";
+        assert_eq!(engine.clean_text(plain), plain);
     }
 
     #[test]
