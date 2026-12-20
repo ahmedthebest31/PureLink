@@ -641,10 +641,19 @@ fn show_notice(
         }
         Notice::Installed(result) => match result {
             Ok(exe) => {
-                let _ = ProcessCommand::new(&exe)
+                let started = ProcessCommand::new(&exe)
                     .args(std::env::args_os().skip(1))
                     .env(RESTART_ENV, "1")
                     .spawn();
+                if let Err(err) = started {
+                    // The new binary is in place but cannot run: keep the old one
+                    // going rather than exiting into nothing.
+                    message_error(
+                        "Update Error",
+                        &format!("The update was installed but could not be started: {err}"),
+                    );
+                    return None;
+                }
                 return Some(0);
             }
             Err(err) => message_error("Update Error", &format!("Failed to install update: {err}")),
