@@ -23,32 +23,43 @@ use purelink::APP_VERSION;
 #[cfg(target_os = "windows")]
 pub(crate) fn attach_console() {
     use std::sync::Once;
-    use windows_sys::Win32::System::Console::{
-        AllocConsole, AttachConsole, GetStdHandle, ATTACH_PARENT_PROCESS, STD_ERROR_HANDLE,
-        STD_OUTPUT_HANDLE,
-    };
+    use windows_sys::Win32::System::Console::{AllocConsole, AttachConsole, ATTACH_PARENT_PROCESS};
 
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
+        let (output_missing, error_missing) = missing_standard_handles();
+        if !output_missing && !error_missing {
+            return;
+        }
         // SAFETY: no pointers cross this boundary except the ones inside
         // bind_console_handles, which are documented there.
         unsafe {
-            // Each handle is judged on its own: stdout can be a file someone
-            // redirected to while stderr still has nowhere to go, and a lost
-            // stderr is a lost error message.
-            let output_missing = handle_is_missing(GetStdHandle(STD_OUTPUT_HANDLE));
-            let error_missing = handle_is_missing(GetStdHandle(STD_ERROR_HANDLE));
-            if !output_missing && !error_missing {
-                return;
-            }
             // AttachConsole fails when the process already has a console, which
             // is the normal case for one handle missing and one working.
             if AttachConsole(ATTACH_PARENT_PROCESS) == 0 && output_missing && error_missing {
                 AllocConsole();
             }
-            bind_console_handles(output_missing, error_missing);
         }
+        bind_console_handles(output_missing, error_missing);
     });
+}
+
+/// Which of the two standard output handles point at nothing.
+///
+/// Each is judged on its own: stdout can be a file someone redirected to while
+/// stderr still has nowhere to go, and a lost stderr is a lost error message.
+#[cfg(target_os = "windows")]
+fn missing_standard_handles() -> (bool, bool) {
+    use windows_sys::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE};
+
+    // SAFETY: GetStdHandle takes a constant id and returns a handle; no pointers
+    // cross this boundary.
+    unsafe {
+        (
+            handle_is_missing(GetStdHandle(STD_OUTPUT_HANDLE)),
+            handle_is_missing(GetStdHandle(STD_ERROR_HANDLE)),
+        )
+    }
 }
 
 /// Whether a standard handle points at nothing.
@@ -65,7 +76,6 @@ fn handle_is_missing(handle: windows_sys::Win32::Foundation::HANDLE) -> bool {
 #[cfg(target_os = "windows")]
 fn bind_console_handles(output_missing: bool, error_missing: bool) {
     use std::ptr;
-    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_READ, FILE_SHARE_WRITE,
         OPEN_EXISTING,
@@ -109,26 +119,22 @@ pub(crate) fn attach_console() {}
 /// who types `purelink` does.
 #[cfg(target_os = "windows")]
 pub(crate) fn started_from_a_terminal() -> bool {
-    use windows_sys::Win32::System::Console::{
-        AttachConsole, GetStdHandle, ATTACH_PARENT_PROCESS, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE,
-    };
+    use windows_sys::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
 
-    // SAFETY: no pointers cross this boundary except the ones inside
-    // bind_console_handles, which are documented there.
-    unsafe {
-        if !handle_is_missing(GetStdHandle(STD_OUTPUT_HANDLE)) {
-            // A console, or a file a shell redirected to.
-            return true;
-        }
-        if AttachConsole(ATTACH_PARENT_PROCESS) == 0 {
-            return false;
-        }
-        // Attached: give the missing handles somewhere to go before printing.
-        let output_missing = handle_is_missing(GetStdHandle(STD_OUTPUT_HANDLE));
-        let error_missing = handle_is_missing(GetStdHandle(STD_ERROR_HANDLE));
-        bind_console_handles(output_missing, error_missing);
-        true
+    let (output_missing, _) = missing_standard_handles();
+    if !output_missing {
+        // A console, or a file a shell redirected to.
+        return true;
     }
+    // SAFETY: AttachConsole takes a constant id; no pointers cross this
+    // boundary except the ones inside bind_console_handles, documented there.
+    if unsafe { AttachConsole(ATTACH_PARENT_PROCESS) } == 0 {
+        return false;
+    }
+    // Attached: give the missing handles somewhere to go before printing.
+    let (output_missing, error_missing) = missing_standard_handles();
+    bind_console_handles(output_missing, error_missing);
+    true
 }
 
 /// The same question on the other platforms, where the answer is the terminal.

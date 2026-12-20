@@ -93,10 +93,24 @@ enum Notice {
     Installed(Result<PathBuf, String>),
 }
 
+/// Run `work` on its own thread and report the notice back to the daemon loop.
+///
+/// Every worker has the same shape - take the engine, produce one notice, send
+/// it - so that shape is written once here.
+fn spawn_worker<F>(engine: Arc<Engine>, sender: Sender<Notice>, work: F)
+where
+    F: FnOnce(&Engine) -> Notice + Send + 'static,
+{
+    thread::spawn(move || {
+        let notice = work(&engine);
+        let _ = sender.send(notice);
+    });
+}
+
 /// Spawn a worker that refreshes the tracking rules.
 fn spawn_rules_update(engine: Arc<Engine>, sender: Sender<Notice>) {
-    thread::spawn(move || {
-        let notice = match engine.update_rules(Duration::from_secs(10)) {
+    spawn_worker(engine, sender, |engine| {
+        match engine.update_rules(Duration::from_secs(10)) {
             Ok(()) => Notice::Info {
                 title: "Success".to_string(),
                 body: "Filters updated successfully!".to_string(),
@@ -105,8 +119,7 @@ fn spawn_rules_update(engine: Arc<Engine>, sender: Sender<Notice>) {
                 title: "Error".to_string(),
                 body: format!("Update failed: {err}"),
             },
-        };
-        let _ = sender.send(notice);
+        }
     });
 }
 
@@ -116,11 +129,11 @@ fn spawn_rules_update(engine: Arc<Engine>, sender: Sender<Notice>) {
 /// `force` decides whether a release the user already declined may be offered
 /// again.
 fn spawn_update_check(engine: Arc<Engine>, sender: Sender<Notice>, silent: bool, force: bool) {
-    thread::spawn(move || {
+    spawn_worker(engine, sender, move |engine| {
         let result = engine
             .check_for_updates(force)
             .map_err(|err| err.to_string());
-        let _ = sender.send(Notice::UpdateCheck { result, silent });
+        Notice::UpdateCheck { result, silent }
     });
 }
 
@@ -131,11 +144,11 @@ fn spawn_install(
     url: String,
     checksum: Option<String>,
 ) {
-    thread::spawn(move || {
+    spawn_worker(engine, sender, move |engine| {
         let result = engine
             .download_and_install(&url, checksum.as_deref())
             .map_err(|err| err.to_string());
-        let _ = sender.send(Notice::Installed(result));
+        Notice::Installed(result)
     });
 }
 

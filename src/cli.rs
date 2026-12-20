@@ -324,27 +324,25 @@ fn split_input_lines(text: &str) -> Vec<String> {
 }
 
 /// Everything a `clean` run should process, in order.
+///
+/// A copied paragraph is one entry, while a piped script is one entry per line.
 fn clean_inputs(options: &Options, words: &[String]) -> Result<Vec<String>, String> {
     if !words.is_empty() {
         return Ok(vec![words.join(" ")]);
     }
-    if options.clipboard {
-        return read_clipboard()
-            .map(|text| vec![text])
-            .ok_or_else(|| "cannot read the clipboard".to_string());
-    }
-    let mut text = String::new();
-    io::stdin()
-        .lock()
-        .read_to_string(&mut text)
-        .map_err(|err| format!("cannot read stdin: {err}"))?;
-    Ok(split_input_lines(&text))
+    gathered_text(options).map(|text| split_input_lines(&text))
 }
 
+/// The text one command works on.
 fn input_text(options: &Options, words: &[String]) -> Result<String, String> {
     if !words.is_empty() {
         return Ok(words.join(" "));
     }
+    gathered_text(options).map(|text| text.trim_end_matches('\n').to_string())
+}
+
+/// The input a command did not get as words: the clipboard, or stdin.
+fn gathered_text(options: &Options) -> Result<String, String> {
     if options.clipboard {
         return read_clipboard().ok_or_else(|| "cannot read the clipboard".to_string());
     }
@@ -353,7 +351,7 @@ fn input_text(options: &Options, words: &[String]) -> Result<String, String> {
         .lock()
         .read_to_string(&mut text)
         .map_err(|err| format!("cannot read stdin: {err}"))?;
-    Ok(text.trim_end_matches('\n').to_string())
+    Ok(text)
 }
 
 /// Emit a result, optionally copying it back to the clipboard.
@@ -580,6 +578,15 @@ fn run_update(engine: &Engine, _options: &Options, action: &UpdateCommand) -> Re
     }
 }
 
+/// Split a comma-separated setting into its entries, dropping the blanks.
+fn parse_list(value: &str) -> Vec<String> {
+    value
+        .split(',')
+        .map(|item| item.trim().to_string())
+        .filter(|item| !item.is_empty())
+        .collect()
+}
+
 fn config_value(config: &Config, key: &str) -> Result<String, String> {
     let value = match key {
         "unshorten" => config.unshorten.to_string(),
@@ -615,27 +622,9 @@ fn apply_config_value(config: &mut Config, key: &str, value: &str) -> Result<boo
         "sound" => config.sound = flag,
         "enable_clipboard_commands" => config.enable_clipboard_commands = flag,
         "skipped_version" => config.skipped_version = value.to_string(),
-        "ignore_list" => {
-            config.ignore_list = value
-                .split(',')
-                .map(|item| item.trim().to_string())
-                .filter(|item| !item.is_empty())
-                .collect()
-        }
-        "extra_blocklist" => {
-            config.extra_blocklist = value
-                .split(',')
-                .map(|item| item.trim().to_string())
-                .filter(|item| !item.is_empty())
-                .collect()
-        }
-        "extra_prefixes" => {
-            config.extra_prefixes = value
-                .split(',')
-                .map(|item| item.trim().to_string())
-                .filter(|item| !item.is_empty())
-                .collect()
-        }
+        "ignore_list" => config.ignore_list = parse_list(value),
+        "extra_blocklist" => config.extra_blocklist = parse_list(value),
+        "extra_prefixes" => config.extra_prefixes = parse_list(value),
         "total_cleaned" | "history" => {
             return Err(format!(
                 "{key} is read-only: PureLink keeps it up to date itself"
