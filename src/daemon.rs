@@ -224,6 +224,22 @@ pub(crate) fn run_daemon(options: &Options) -> Result<u8, String> {
         }
     });
 
+    // The clipboard read runs on a thread of its own. arboard's X11 read tries
+    // six formats with a four second timeout each, and its Wayland read has no
+    // timeout at all, so reading from this loop meant one frozen clipboard owner
+    // could hold the daemon - tray and menu included - for half a minute per
+    // poll. Requests go out one at a time and the ticks in between are skipped.
+    let (read_requests, read_jobs) = mpsc::channel::<()>();
+    let (read_results, read_done) = mpsc::channel::<Option<String>>();
+    thread::spawn(move || {
+        for () in read_jobs {
+            if read_results.send(read_clipboard()).is_err() {
+                break;
+            }
+        }
+    });
+    let mut reading = false;
+
     let mut paused = false;
     let mut last_text = read_clipboard().unwrap_or_default();
     let mut next_clipboard = Instant::now();
@@ -255,10 +271,11 @@ pub(crate) fn run_daemon(options: &Options) -> Result<u8, String> {
             }
         }
 
-        let now = Instant::now();
-        if !paused && now >= next_clipboard {
-            next_clipboard = now + Duration::from_millis(500);
-            if let Some(text) = read_clipboard() {
+        // A read that came back since the last pass. The watcher below asks for
+        // one and gets on with the loop; this is where the answer is handled.
+        if let Ok(read) = read_done.try_recv() {
+            reading = false;
+            if let Some(text) = read {
                 // Only text that is not the one this loop last saw is cleaned,
                 // which is what "cleaned once" means: a second clause here used
                 // to re-clean the same text every second, for a result that
@@ -292,6 +309,15 @@ pub(crate) fn run_daemon(options: &Options) -> Result<u8, String> {
                     }
                 }
             }
+        }
+
+        let now = Instant::now();
+        if !paused && !reading && now >= next_clipboard {
+            next_clipboard = now + Duration::from_millis(500);
+            // One read in flight at a time. The worker stays busy until the
+            // platform answers, so a frozen clipboard owner costs the poll and
+            // not the loop: the tray keeps pumping and the menu keeps working.
+            reading = read_requests.send(()).is_ok();
         }
 
         if Instant::now() >= next_sync {
