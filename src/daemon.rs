@@ -502,8 +502,13 @@ pub(crate) fn run_daemon(options: &Options) -> Result<u8, String> {
                                 // Unshorten on it is a HEAD plus a GET fallback,
                                 // seconds each, and a short link used to freeze the
                                 // tray for all of them.
+                                // One job in flight: the clean counts, or the loop
+                                // reads again while it runs and answers with the
+                                // text the clean is about to replace.
                                 job_writes = clipboard_writes();
-                                if jobs.send(ClipboardJob::Clean(text.clone())).is_err() {
+                                if jobs.send(ClipboardJob::Clean(text.clone())).is_ok() {
+                                    busy = true;
+                                } else {
                                     last_text = text;
                                 }
                             } else {
@@ -560,6 +565,9 @@ pub(crate) fn run_daemon(options: &Options) -> Result<u8, String> {
         // back. Only the cleaning of the text is skipped.
         if !busy && now >= next_clipboard {
             next_clipboard = now + Duration::from_millis(500);
+            // The baseline this read's answer is judged against. It is only
+            // written where a job is handed over: overwriting it while a clean
+            // was out made the clean look fresh after a tool had written.
             job_writes = clipboard_writes();
             busy = jobs.send(ClipboardJob::Read).is_ok();
         }
