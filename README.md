@@ -78,7 +78,10 @@ One library, one binary, four files:
 | Path | Responsibility |
 | --- | --- |
 | `src/lib.rs` | The engine: `Config`, the `Engine` struct, URL cleaning rules, smart commands, link transformers, developer tools, the rules updater, the release checker. Unit tests live in the same file. |
-| `src/cli.rs` | Argument parsing, one-shot and piped modes, the daemon loop, clipboard monitoring, dialogs, beeps, autostart, single-instance lock |
+| `src/cli.rs` | Argument parsing and the one-shot and piped modes |
+| `src/daemon.rs` | The tray daemon: single-instance lock, clipboard watcher, menu dispatch, updater workers |
+| `src/platform.rs` | Console, clipboard, dialogs, notifications and the helper processes they spawn |
+| `src/autostart.rs` | The login entry: launchd agent, XDG desktop entry, Run key |
 | `src/tray.rs` | Tray icon, menu model, platform event pump |
 | `src/main.rs` | Entry point: hands the arguments to the CLI layer |
 | `build.rs` | Windows only: embeds `icon.ico` and the version resource into the `.exe` |
@@ -87,7 +90,7 @@ One library, one binary, four files:
 
 - `[lib]` with `crate-type = ["rlib", "cdylib", "staticlib"]`, so the engine can be linked into Rust code, loaded as a shared library, or linked from C
 - `[[bin]]` named `purelink`, the desktop application
-- `wasm32-unknown-unknown` for the library: desktop-only crates (tray, clipboard, HTTP client, file locking) sit behind `[target.'cfg(not(target_arch = "wasm32"))'.dependencies]` and `#[cfg(not(target_arch = "wasm32"))]`, so the engine also compiles for the browser
+- `wasm32-unknown-unknown` for the library: the HTTP client sits behind `[target.'cfg(not(target_arch = "wasm32"))'.dependencies]`, and the desktop crates (tray, clipboard, file locking) behind `[target.'cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))'.dependencies]`, so a mobile or embedded build of the library never pulls them in and the engine also compiles for the browser
 
 ```sh
 cargo check --lib --target wasm32-unknown-unknown

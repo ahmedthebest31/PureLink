@@ -930,8 +930,8 @@ impl Engine {
         }
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     /// Download the remote blocklist and store it as `rules.json`.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn update_rules(&self, timeout: Duration) -> Result<()> {
         let response = http_request(Method::Get, UPDATE_URL, timeout, 10)?;
         if response.status != 200 {
@@ -945,12 +945,12 @@ impl Engine {
             .map_err(|err| Error::Message(format!("failed to persist rules: {err}")))
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     /// Ask GitHub for the latest release.
     ///
     /// The engine only reports what it found; showing dialogs is the caller's
     /// job. `force` mirrors the Go flag: when false, a release the user already
     /// skipped comes back as [`UpdateCheck::Skipped`].
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn check_for_updates(&self, force: bool) -> Result<UpdateCheck> {
         let response = http_request(Method::Get, GITHUB_RELEASE_URL, Duration::from_secs(15), 10)?;
         if response.status != 200 {
@@ -1009,7 +1009,6 @@ impl Engine {
         Ok(())
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     /// Download `download_url` over the running executable and swap it in.
     ///
     /// The bytes are checked against `checksum_url` (when the release publishes
@@ -1018,6 +1017,7 @@ impl Engine {
     /// replace the binary. The previous binary is moved aside to `<exe>.old`
     /// (deleted on next start), so a failed swap can be rolled back. Returns the
     /// path of the new executable; the caller restarts the process.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn download_and_install(
         &self,
         download_url: &str,
@@ -1219,16 +1219,16 @@ impl Engine {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 /// Append a suffix to a path's final component (`exe` -> `exe.old`).
+#[cfg(not(target_arch = "wasm32"))]
 fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.as_os_str().to_os_string();
     name.push(suffix);
     PathBuf::from(name)
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 /// Mark a file as executable on Unix; a no-op elsewhere.
+#[cfg(not(target_arch = "wasm32"))]
 fn set_executable(path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
@@ -1924,19 +1924,19 @@ fn sort_json_keys(value: &mut JsonValue) {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 /// HTTP verb used by the engine's few outbound requests.
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Method {
     Get,
     Head,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 /// Minimal HTTP response: status, redirect target and the raw body.
 ///
 /// The body stays bytes. Release binaries are downloaded through this type, and
 /// decoding one as UTF-8 fails before a single byte reaches the disk.
+#[cfg(not(target_arch = "wasm32"))]
 struct HttpResponse {
     status: u16,
     location: Option<String>,
@@ -1958,12 +1958,12 @@ impl HttpResponse {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 /// Install the rustls crypto provider once per process.
 ///
 /// The client is built with `rustls-no-provider` so the binary does not pull in
 /// a second TLS stack; the provider has to be registered before the first
 /// HTTPS call.
+#[cfg(not(target_arch = "wasm32"))]
 fn ensure_crypto_provider() {
     static INSTALLED: OnceLock<()> = OnceLock::new();
     INSTALLED.get_or_init(|| {
