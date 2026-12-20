@@ -929,7 +929,7 @@ impl Watcher {
                         if !stale && !self.paused {
                             // Paused leaves `self.last_text` alone, so resuming cleans
                             // whatever is on the clipboard then - including a link
-                            // copied while protection was self.paused. The other choice
+                            // copied while protection was paused. The other choice
                             // is to remember it as seen and never clean it, and for
                             // a tool whose job is the next link you paste, cleaning
                             // it on resume is the side to err on.
@@ -1033,7 +1033,7 @@ impl Watcher {
         }
 
         // Paused keeps reading. The read is the only thing that notices a display
-        // that went away, and without it a self.paused daemon whose tray died with the
+        // that went away, and without it a paused daemon whose tray died with the
         // compositor stays alive, invisible, holding the single-instance lock -
         // so the next launch says "already running" and the tray can never come
         // back. Only the cleaning of the text is skipped.
