@@ -316,7 +316,7 @@ pub(crate) fn run_daemon(options: &Options) -> Result<u8, String> {
                 // which is what "cleaned once" means: a second clause here used
                 // to re-clean the same text every second, for a result that
                 // could only be identical.
-                if !stale && !text.is_empty() && text != last_text {
+                if !paused && !stale && !text.is_empty() && text != last_text {
                     let result = engine.clean(&text);
                     if result.text != text {
                         if write_clipboard(&result.text) {
@@ -358,7 +358,12 @@ pub(crate) fn run_daemon(options: &Options) -> Result<u8, String> {
         }
 
         let now = Instant::now();
-        if !paused && !reading && now >= next_clipboard {
+        // Paused keeps reading. The read is the only thing that notices a display
+        // that went away, and without it a paused daemon whose tray died with the
+        // compositor stays alive, invisible, holding the single-instance lock -
+        // so the next launch says "already running" and the tray can never come
+        // back. Only the cleaning of the text is skipped.
+        if !reading && now >= next_clipboard {
             next_clipboard = now + Duration::from_millis(500);
             // One read in flight at a time. The worker stays busy until the
             // platform answers, so a frozen clipboard owner costs the poll and
