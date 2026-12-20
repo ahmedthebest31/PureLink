@@ -198,6 +198,10 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// The field order matches the Go struct so existing config files round-trip
 /// byte for byte.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+// A key that is missing from the file keeps the default below, which is what the
+// Go loader did: it decoded into an already-populated struct, so a partial file
+// never reset the keys it did not mention.
+#[serde(default)]
 pub struct Config {
     /// Expand short links before cleaning them.
     pub unshorten: bool,
@@ -252,76 +256,19 @@ impl Default for Config {
     }
 }
 
-/// Overlay applied on top of [`Config::default`] when a config file is read.
+/// Read a config file the way the Go loader did.
 ///
-/// The Go loader decoded JSON into an already-populated struct, so keys missing
-/// from the file kept their defaults instead of falling back to zero values.
-/// `Option` fields reproduce that exactly: `None` means "key absent", and a
-/// present `null` is treated the same way, which is what Go did for `history`
-/// and `ignore_list`.
-#[derive(Debug, Default, Deserialize)]
-struct ConfigPatch {
-    unshorten: Option<bool>,
-    wsl_mode: Option<bool>,
-    cloud_boost: Option<bool>,
-    youtube_shorts: Option<bool>,
-    sound: Option<bool>,
-    total_cleaned: Option<u64>,
-    history: Option<Vec<String>>,
-    ignore_list: Option<Vec<String>>,
-    skipped_version: Option<String>,
-    acknowledged_version: Option<String>,
-    notified_version: Option<String>,
-    extra_blocklist: Option<Vec<String>>,
-    extra_prefixes: Option<Vec<String>>,
-    enable_clipboard_commands: Option<bool>,
-}
-
-impl Config {
-    fn apply(&mut self, patch: ConfigPatch) {
-        if let Some(v) = patch.unshorten {
-            self.unshorten = v;
-        }
-        if let Some(v) = patch.wsl_mode {
-            self.wsl_mode = v;
-        }
-        if let Some(v) = patch.cloud_boost {
-            self.cloud_boost = v;
-        }
-        if let Some(v) = patch.youtube_shorts {
-            self.youtube_shorts = v;
-        }
-        if let Some(v) = patch.sound {
-            self.sound = v;
-        }
-        if let Some(v) = patch.total_cleaned {
-            self.total_cleaned = v;
-        }
-        if let Some(v) = patch.history {
-            self.history = v;
-        }
-        if let Some(v) = patch.ignore_list {
-            self.ignore_list = v;
-        }
-        if let Some(v) = patch.skipped_version {
-            self.skipped_version = v;
-        }
-        if let Some(v) = patch.acknowledged_version {
-            self.acknowledged_version = v;
-        }
-        if let Some(v) = patch.notified_version {
-            self.notified_version = v;
-        }
-        if let Some(v) = patch.extra_blocklist {
-            self.extra_blocklist = v;
-        }
-        if let Some(v) = patch.extra_prefixes {
-            self.extra_prefixes = v;
-        }
-        if let Some(v) = patch.enable_clipboard_commands {
-            self.enable_clipboard_commands = v;
-        }
+/// A key that is absent keeps its default. So does a key that is present as
+/// `null`: the Go encoder writes `null` for an empty slice, so a config written
+/// by v3.0.0 carries `"history": null`, and the struct that decoded it kept the
+/// value it already had. Both cases are handled here by dropping the null keys
+/// before serde fills in the defaults.
+fn parse_config(text: &str) -> std::result::Result<Config, serde_json::Error> {
+    let mut value: JsonValue = serde_json::from_str(text)?;
+    if let JsonValue::Object(map) = &mut value {
+        map.retain(|_, item| !item.is_null());
     }
+    serde_json::from_value(value)
 }
 
 /// Validate a downloaded rule payload and decide whether it may replace the
@@ -493,6 +440,30 @@ enum Step {
     Link(Target),
 }
 
+impl State {
+    /// A fresh state: the default settings and the rules compiled into this
+    /// build.
+    fn new(config: Config) -> Self {
+        let mut state = Self {
+            config,
+            blocklist: Vec::new(),
+            prefixes: Vec::new(),
+            rules_version: 0,
+        };
+        state.install(bundled_rules());
+        state
+    }
+
+    /// Make `rules` the active rule set. Every path that loads, downloads or
+    /// falls back to a rule set goes through here, so the three fields can
+    /// never disagree about which set is in force.
+    fn install(&mut self, rules: RuleConfig) {
+        self.blocklist = rules.blocklist;
+        self.prefixes = rules.prefixes;
+        self.rules_version = rules.version;
+    }
+}
+
 /// Immutable snapshot of everything [`Engine::process`] needs from the state.
 struct Snapshot {
     enable_clipboard_commands: bool,
@@ -538,12 +509,7 @@ impl Engine {
             ))
         })?;
         Ok(Self {
-            state: RwLock::new(State {
-                config: Config::default(),
-                blocklist: default_blocklist(),
-                prefixes: bundled_rules().prefixes,
-                rules_version: bundled_rules().version,
-            }),
+            state: RwLock::new(State::new(Config::default())),
             config_path: dir.join(CONFIG_FILE_NAME),
             rules_path: dir.join(RULES_FILE_NAME),
         })
@@ -611,10 +577,7 @@ impl Engine {
 
     /// Replace the active blocklist and persist it to `rules.json`.
     pub fn set_rules(&self, rules: RuleConfig) -> Result<()> {
-        let mut state = self.write_state();
-        state.blocklist = rules.blocklist.clone();
-        state.prefixes = rules.prefixes.clone();
-        state.rules_version = rules.version;
+        self.write_state().install(rules.clone());
         write_json_file(&self.rules_path, &rules)
     }
 
@@ -1152,12 +1115,9 @@ impl Engine {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(err) => return Err(Error::Io(err)),
         };
-        match serde_json::from_str::<ConfigPatch>(&text) {
-            Ok(patch) => {
-                let mut state = self.write_state();
-                let mut config = state.config.clone();
-                config.apply(patch);
-                state.config = config;
+        match parse_config(&text) {
+            Ok(config) => {
+                self.write_state().config = config;
                 Ok(())
             }
             Err(err) => {
@@ -1185,10 +1145,7 @@ impl Engine {
     fn load_rules(&self) -> Result<()> {
         if !self.rules_path.exists() {
             let initial = bundled_rules();
-            let mut state = self.write_state();
-            state.blocklist = initial.blocklist.clone();
-            state.prefixes = initial.prefixes.clone();
-            state.rules_version = initial.version;
+            self.write_state().install(initial.clone());
             return write_json_file(&self.rules_path, &initial);
         }
 
@@ -1201,10 +1158,7 @@ impl Engine {
         };
         match serde_json::from_str::<RuleConfig>(&text) {
             Ok(rules) if !rules.blocklist.is_empty() => {
-                let mut state = self.write_state();
-                state.blocklist = rules.blocklist;
-                state.prefixes = rules.prefixes;
-                state.rules_version = rules.version;
+                self.write_state().install(rules);
                 Ok(())
             }
             Ok(_) => {
@@ -1222,11 +1176,7 @@ impl Engine {
 
     /// Fall back to the rules compiled into this build.
     fn use_bundled_rules(&self) {
-        let bundled = bundled_rules();
-        let mut state = self.write_state();
-        state.blocklist = bundled.blocklist;
-        state.prefixes = bundled.prefixes;
-        state.rules_version = bundled.version;
+        self.write_state().install(bundled_rules());
     }
 
     fn read_state(&self) -> RwLockReadGuard<'_, State> {
