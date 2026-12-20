@@ -522,7 +522,11 @@ pub(crate) fn message(title: &str, body: &str) {
         // is more than a person can read; beyond that the console gets the message.
         static OPEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         if OPEN.load(Ordering::Relaxed) >= 4 {
-            warn(&format!("{title}: {body}"));
+            // A tray app started at login has no console to read, and the case the
+            // cap exists for - a dialog helper hanging on a broken display - is
+            // exactly when nobody is looking at stderr. The overflow goes to the
+            // notification daemon instead.
+            notify_quietly(title, body);
             return;
         }
         OPEN.fetch_add(1, Ordering::Relaxed);
@@ -539,6 +543,25 @@ pub(crate) fn message(title: &str, body: &str) {
             let _slot = Slot;
             show_unix_message(&title, &body);
         });
+    }
+}
+
+/// Say something as a desktop notification, without a dialog and without a thread
+/// that could hang.
+#[cfg(not(target_os = "windows"))]
+fn notify_quietly(title: &str, body: &str) {
+    #[cfg(target_os = "macos")]
+    {
+        let script = format!(
+            "display notification {} with title {}",
+            applescript_string(body),
+            applescript_string(title)
+        );
+        spawn_detached(quiet_command("osascript").args(["-e", &script]));
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        spawn_detached(quiet_command("notify-send").args([title, body]));
     }
 }
 
