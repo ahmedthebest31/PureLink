@@ -330,7 +330,12 @@ fn clean_inputs(options: &Options, words: &[String]) -> Result<Vec<String>, Stri
     if !words.is_empty() {
         return Ok(vec![words.join(" ")]);
     }
-    gathered_text(options).map(|text| split_input_lines(&text))
+    Ok(match gathered_input(options)? {
+        // One entry, whatever the paragraph looks like: `--copy` has one result
+        // to copy, `--json` one object to print and `--explain` one block.
+        Source::Clipboard(text) => vec![text],
+        Source::Stdin(text) => split_input_lines(&text),
+    })
 }
 
 /// The text one command works on.
@@ -338,20 +343,42 @@ fn input_text(options: &Options, words: &[String]) -> Result<String, String> {
     if !words.is_empty() {
         return Ok(words.join(" "));
     }
-    gathered_text(options).map(|text| text.trim_end_matches('\n').to_string())
+    Ok(gathered_input(options)?
+        .text()
+        .trim_end_matches('\n')
+        .to_string())
+}
+
+/// Where a command's input came from, when it was not given as words.
+///
+/// The two sources are not interchangeable: a piped script is a list of entries,
+/// while a copied paragraph is one entry even when it holds line breaks.
+enum Source {
+    Clipboard(String),
+    Stdin(String),
+}
+
+impl Source {
+    fn text(self) -> String {
+        match self {
+            Self::Clipboard(text) | Self::Stdin(text) => text,
+        }
+    }
 }
 
 /// The input a command did not get as words: the clipboard, or stdin.
-fn gathered_text(options: &Options) -> Result<String, String> {
+fn gathered_input(options: &Options) -> Result<Source, String> {
     if options.clipboard {
-        return read_clipboard().ok_or_else(|| "cannot read the clipboard".to_string());
+        return read_clipboard()
+            .map(Source::Clipboard)
+            .ok_or_else(|| "cannot read the clipboard".to_string());
     }
     let mut text = String::new();
     io::stdin()
         .lock()
         .read_to_string(&mut text)
         .map_err(|err| format!("cannot read stdin: {err}"))?;
-    Ok(text)
+    Ok(Source::Stdin(text))
 }
 
 /// Print a result, and copy it back to the clipboard when `--copy` asks for it.
@@ -650,6 +677,18 @@ mod tests {
             command,
             Command::Clean(vec!["https://example.com/?utm_source=x".to_string()])
         );
+    }
+
+    #[test]
+    fn a_clipboard_paragraph_is_one_entry_while_stdin_is_split() {
+        // The clipboard is one entry however many line breaks it holds; only a
+        // piped script is split. --copy, --json and --explain all assume it.
+        let paragraph = "first line\nsecond line\n";
+        assert_eq!(
+            split_input_lines(paragraph),
+            vec!["first line", "second line"]
+        );
+        assert_eq!(Source::Clipboard(paragraph.to_string()).text(), paragraph);
     }
 
     #[test]
