@@ -706,6 +706,17 @@ fn read_clipboard() -> Option<String> {
     arboard::Clipboard::new().ok()?.get_text().ok()
 }
 
+/// Whether the text is already a `/mnt/<drive>/...` path.
+fn is_wsl_path(text: &str) -> bool {
+    let trimmed = text.trim();
+    let Some(rest) = trimmed.strip_prefix("/mnt/") else {
+        return false;
+    };
+    let mut characters = rest.chars();
+    matches!(characters.next(), Some(letter) if letter.is_ascii_alphabetic())
+        && matches!(characters.next(), Some('/'))
+}
+
 /// The clipboard text, or the reason there is none.
 fn clipboard_text() -> Result<String, String> {
     match read_clipboard() {
@@ -1649,10 +1660,15 @@ fn handle_action(
         }
         Action::ConvertWsl => deliver(clipboard_text().and_then(|text| {
             let converted = convert_to_wsl(&text);
-            if converted == text {
+            if converted != text {
+                return Ok(converted);
+            }
+            // Only claim it is already converted when it really is: every word
+            // on the clipboard used to be told it was a WSL path.
+            if is_wsl_path(&text) {
                 Err("That text is already a WSL path.".to_string())
             } else {
-                Ok(converted)
+                Err("That text is not a Windows path, so there is nothing to convert.".to_string())
             }
         })),
         Action::Base64Encode => deliver(clipboard_text().map(|text| encode_base64(&text))),
