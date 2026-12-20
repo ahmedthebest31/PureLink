@@ -25,7 +25,7 @@ use purelink::{
     APP_NAME, APP_VERSION,
 };
 
-use crate::daemon::{run_daemon, running_copy, ALREADY_RUNNING};
+use crate::daemon::{run_daemon, running_copy, LockOwner, ALREADY_RUNNING};
 use crate::platform::{
     attach_console, message_and_wait, read_clipboard, started_from_a_terminal, warn,
     write_clipboard_for,
@@ -401,16 +401,22 @@ fn already_running_message(options: &Options) -> String {
     let mut text =
         format!("PureLink is already running.\n\nThe copy you just started:\n  {this}\n\n");
     if let Some(running) = running_copy(options) {
-        match &running.exe {
-            Some(exe) if exe.display().to_string() != this => {
+        match &running.owner {
+            LockOwner::Named(exe) if exe.display().to_string() != this => {
                 text.push_str(&format!(
                     "The copy that is running:\n  {}\n\n",
                     exe.display()
                 ));
             }
-            Some(_) => text.push_str("The copy that is running is this same build.\n\n"),
-            None => text.push_str(
+            LockOwner::Named(_) => text.push_str("The copy that is running is this same build.\n\n"),
+            LockOwner::NotRecorded => text.push_str(
                 "The copy that is running was started by an older build, so it does not name itself here.\n\n",
+            ),
+            // Something was written and cannot be believed - a half-written file,
+            // a file another program owns, a file someone edited. Saying "an older
+            // build" here would be a claim the file does not support.
+            LockOwner::Unreadable => text.push_str(
+                "The copy that is running did not leave a name this build can read, so its path is unknown.\n\n",
             ),
         }
         text.push_str(&format!(
