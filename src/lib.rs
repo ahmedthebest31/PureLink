@@ -821,6 +821,14 @@ impl Engine {
         self.clean_once(input).0
     }
 
+    /// Clean several inputs without recording them.
+    ///
+    /// The one-shot `--copy` path records once the copy has happened: a refused
+    /// copy used to leave the link in Recent History anyway.
+    pub fn clean_batch_unrecorded(&self, inputs: &[String]) -> Vec<(CleanResult, Vec<String>)> {
+        inputs.iter().map(|input| self.clean_once(input)).collect()
+    }
+
     /// Record a cleaned link once it is known the user received it.
     ///
     /// The same rule the one-shot path applies inside

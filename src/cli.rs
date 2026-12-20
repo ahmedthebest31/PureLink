@@ -478,7 +478,16 @@ fn run_once(engine: &Engine, options: &Options, command: &Command) -> Result<u8,
             if inputs.is_empty() && options.copy {
                 return Err("there was nothing to copy".to_string());
             }
-            for (result, notes) in engine.clean_batch(&inputs) {
+            // `--copy` records the link only once the copy worked, like the daemon:
+            // a refused copy used to leave it in Recent History anyway.
+            let copy = options.copy;
+            let original = inputs.first().cloned().unwrap_or_default();
+            let results = if copy {
+                engine.clean_batch_unrecorded(&inputs)
+            } else {
+                engine.clean_batch(&inputs)
+            };
+            for (result, notes) in results {
                 if options.explain {
                     if options.json {
                         let payload = serde_json::json!({
@@ -507,9 +516,17 @@ fn run_once(engine: &Engine, options: &Options, command: &Command) -> Result<u8,
                     if options.copy && !write_clipboard_for(&result.text, COPY_HOLD) {
                         return Err("cannot write to the clipboard".to_string());
                     }
+                    if copy {
+                        engine.record_written(&result, &original);
+                    }
                     continue;
                 }
                 print_result(options, &result.text, result.kind)?;
+                if copy {
+                    // `print_result` returns only when the copy it was asked for
+                    // worked.
+                    engine.record_written(&result, &original);
+                }
             }
             Ok(0)
         }
