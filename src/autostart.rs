@@ -50,6 +50,19 @@ fn entry_arguments(program: &Path, config_dir: Option<&Path>) -> Vec<String> {
     arguments
 }
 
+/// The arguments of a login entry, each in double quotes and separated by a
+/// space, so a path with a space in it starts what it names.
+///
+/// The desktop entry and the Windows Run value want the same shape, and this is
+/// the one place that shape is written.
+fn quoted_arguments(program: &Path, config_dir: Option<&Path>) -> String {
+    entry_arguments(program, config_dir)
+        .iter()
+        .map(|argument| format!("\"{argument}\""))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// The `Exec=` value of a desktop entry: every argument quoted, so a path with a
 /// space in it starts what it names.
 ///
@@ -58,11 +71,7 @@ fn entry_arguments(program: &Path, config_dir: Option<&Path>) -> Vec<String> {
 /// two functions nothing calls.
 #[cfg(any(all(unix, not(target_os = "macos")), test))]
 fn desktop_exec(program: &Path, config_dir: Option<&Path>) -> String {
-    entry_arguments(program, config_dir)
-        .iter()
-        .map(|argument| format!("\"{argument}\""))
-        .collect::<Vec<_>>()
-        .join(" ")
+    quoted_arguments(program, config_dir)
 }
 
 /// The desktop entry itself, as written to the autostart directory.
@@ -78,11 +87,7 @@ fn desktop_entry(name: &str, program: &Path, config_dir: Option<&Path>) -> Strin
 /// line.
 #[cfg(any(target_os = "windows", test))]
 fn run_value(program: &Path, config_dir: Option<&Path>) -> String {
-    entry_arguments(program, config_dir)
-        .iter()
-        .map(|argument| format!("\"{argument}\""))
-        .collect::<Vec<_>>()
-        .join(" ")
+    quoted_arguments(program, config_dir)
 }
 
 /// The `ProgramArguments` block of the launch agent.
