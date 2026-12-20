@@ -695,14 +695,14 @@ fn deliver(outcome: Result<String, String>) {
             if write_clipboard(&text) {
                 beep();
             } else {
-                message(
+                message_error(
                     "Clipboard",
                     "The result could not be copied to the clipboard.",
                 );
             }
         }
-        Ok(_) => message("Clipboard", "There was nothing to copy."),
-        Err(err) => message("Clipboard", &err),
+        Ok(_) => message_error("Clipboard", "There was nothing to copy."),
+        Err(err) => message_error("Clipboard", &err),
     }
 }
 
@@ -767,7 +767,7 @@ fn open_target(target: &str) {
 fn message(title: &str, body: &str) {
     #[cfg(target_os = "windows")]
     {
-        show_windows_message(title, body, false);
+        show_windows_message(title, body, Dialog::Info);
     }
     #[cfg(target_os = "macos")]
     {
@@ -789,16 +789,30 @@ fn message(title: &str, body: &str) {
     }
 }
 
+/// Modal error dialog: the same box with the error icon.
+fn message_error(title: &str, body: &str) {
+    #[cfg(target_os = "windows")]
+    {
+        show_windows_message(title, body, Dialog::Error);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        // The other platforms pick their icon from the call itself, so the same
+        // dialog carries the error text.
+        message(title, body);
+    }
+}
+
 /// Modal yes/no dialog, defaulting to "no" when no dialog tool exists.
 fn confirm(title: &str, body: &str) -> bool {
     #[cfg(target_os = "windows")]
     {
-        return show_windows_message(title, body, true);
+        return show_windows_message(title, body, Dialog::Question);
     }
     #[cfg(target_os = "macos")]
     {
         let script = format!(
-            "display dialog {} with title {} buttons {{\"No\", \"Yes\"}} default button \"Yes\"",
+            "display dialog {} with title {} buttons {{\"No\", \"Yes\"}} default button \"No\"",
             applescript_string(body),
             applescript_string(title)
         );
@@ -828,19 +842,31 @@ fn applescript_string(value: &str) -> String {
     format!("\"{escaped}\"")
 }
 
+/// What a Windows message box is for. The icon follows from it, so a plain
+/// notice no longer arrives with the error icon.
 #[cfg(target_os = "windows")]
-fn show_windows_message(title: &str, body: &str, question: bool) -> bool {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Dialog {
+    Info,
+    Error,
+    Question,
+}
+
+#[cfg(target_os = "windows")]
+fn show_windows_message(title: &str, body: &str, kind: Dialog) -> bool {
     use std::ptr;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        MessageBoxW, IDYES, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MB_YESNO,
+        MessageBoxW, IDYES, MB_DEFBUTTON2, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONQUESTION,
+        MB_OK, MB_YESNO,
     };
 
     let wide_title = wide(title);
     let wide_body = wide(body);
-    let style = if question {
-        MB_YESNO | MB_ICONINFORMATION
-    } else {
-        MB_OK | MB_ICONERROR
+    let style = match kind {
+        Dialog::Info => MB_OK | MB_ICONINFORMATION,
+        Dialog::Error => MB_OK | MB_ICONERROR,
+        // The safe answer is the one that changes nothing, so it is the default.
+        Dialog::Question => MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
     };
     // SAFETY: both strings are NUL-terminated UTF-16 buffers that outlive the call.
     let answer = unsafe {
@@ -851,7 +877,7 @@ fn show_windows_message(title: &str, body: &str, question: bool) -> bool {
             style,
         )
     };
-    question && answer == IDYES
+    kind == Dialog::Question && answer == IDYES
 }
 
 #[cfg(target_os = "windows")]
@@ -1316,7 +1342,7 @@ fn show_notice(notice: Notice, engine: &Arc<Engine>, sender: &Sender<Notice>) ->
             match result {
                 Err(err) => {
                     if !silent {
-                        message(
+                        message_error(
                             "Update Error",
                             &format!("Failed to check for updates: {err}"),
                         );
@@ -1332,7 +1358,7 @@ fn show_notice(notice: Notice, engine: &Arc<Engine>, sender: &Sender<Notice>) ->
                 }
                 Ok(UpdateCheck::Skipped { latest }) => {
                     if !silent {
-                        message("Update Error", &format!("Release {latest} was skipped."));
+                        message_error("Update Error", &format!("Release {latest} was skipped."));
                     }
                 }
                 Ok(UpdateCheck::Available {
@@ -1362,7 +1388,7 @@ fn show_notice(notice: Notice, engine: &Arc<Engine>, sender: &Sender<Notice>) ->
                             asset.browser_download_url,
                             checksum,
                         ),
-                        None => message(
+                        None => message_error(
                             "Update Error",
                             &format!(
                                 "No compatible binary found for {} in this release.",
@@ -1381,7 +1407,7 @@ fn show_notice(notice: Notice, engine: &Arc<Engine>, sender: &Sender<Notice>) ->
                     .spawn();
                 return Some(0);
             }
-            Err(err) => message("Update Error", &format!("Failed to install update: {err}")),
+            Err(err) => message_error("Update Error", &format!("Failed to install update: {err}")),
         },
     }
     None
