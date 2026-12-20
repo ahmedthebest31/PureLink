@@ -1033,15 +1033,32 @@ impl Engine {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(err) => return Err(Error::Io(err)),
         };
-        // A malformed config file is ignored: defaults stay in place, exactly
-        // like the Go loader, which returned nil on a decode error.
-        if let Ok(patch) = serde_json::from_str::<ConfigPatch>(&text) {
-            let mut state = self.write_state();
-            let mut config = state.config.clone();
-            config.apply(patch);
-            state.config = config;
+        match serde_json::from_str::<ConfigPatch>(&text) {
+            Ok(patch) => {
+                let mut state = self.write_state();
+                let mut config = state.config.clone();
+                config.apply(patch);
+                state.config = config;
+                Ok(())
+            }
+            Err(err) => {
+                // The file may be hand-edited and worth fixing, so it is kept
+                // instead of being overwritten with defaults. Moving it aside
+                // also means the next start is clean and the user is told once.
+                let mut broken = self.config_path.as_os_str().to_os_string();
+                broken.push(".invalid");
+                let broken = PathBuf::from(broken);
+                let kept = fs::rename(&self.config_path, &broken).is_ok();
+                let where_it_went = if kept {
+                    format!(" It was kept as {}", broken.display())
+                } else {
+                    String::new()
+                };
+                Err(Error::Config(format!(
+                    "the config file is not valid JSON ({err}), so defaults are in use.{where_it_went}"
+                )))
+            }
         }
-        Ok(())
     }
 
     fn load_rules(&self) -> Result<()> {
@@ -1133,10 +1150,18 @@ fn set_executable(path: &Path) -> Result<()> {
 }
 
 /// Write a value as pretty JSON with a trailing newline (Go's `SetIndent("", "  ")`).
+///
+/// The bytes go to a sibling file that is renamed into place, so a crash or a
+/// full disk mid-write leaves the previous file intact instead of a truncated
+/// one that the next start would have to throw away.
 fn write_json_file<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     let mut text = serde_json::to_string_pretty(value)?;
     text.push('\n');
-    fs::write(path, text)?;
+    let mut temp = path.as_os_str().to_os_string();
+    temp.push(".tmp");
+    let temp = PathBuf::from(temp);
+    fs::write(&temp, text)?;
+    fs::rename(&temp, path)?;
     Ok(())
 }
 
@@ -2149,8 +2174,14 @@ mod tests {
     fn malformed_config_keeps_defaults() {
         let (dir, engine) = test_engine();
         fs::write(dir.path().join(CONFIG_FILE_NAME), "{not json").expect("written");
-        engine.load().expect("load ignores bad json");
+        // The load reports the problem instead of swallowing it, and the user's
+        // file is kept next to the config rather than overwritten.
+        assert!(engine.load().is_err());
         assert!(engine.config().cloud_boost);
+        assert!(dir.path().join("purelink_config.json.invalid").exists());
+        assert!(!dir.path().join(CONFIG_FILE_NAME).exists());
+        // The next start is clean: nothing left to complain about.
+        engine.load().expect("second load");
     }
 
     #[test]

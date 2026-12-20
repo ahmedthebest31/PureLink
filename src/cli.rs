@@ -266,24 +266,28 @@ fn dispatch(options: &Options, command: &Command) -> Result<u8, String> {
         }
         Command::Tray => run_daemon(options),
         _ => {
-            let engine = open_engine(options)?;
+            let (engine, warning) = open_engine(options)?;
+            if let Some(warning) = warning {
+                eprintln!("warning: {warning}");
+            }
             run_once(&engine, options, command)
         }
     }
 }
 
-fn open_engine(options: &Options) -> Result<Engine, String> {
+/// Open the engine, and report a config file that had to be set aside.
+///
+/// A malformed config is a warning, never a hard failure: the engine falls back
+/// to defaults. The message is returned so the caller can show it once, in a
+/// dialog for the tray and on stderr for a one-shot command.
+fn open_engine(options: &Options) -> Result<(Engine, Option<String>), String> {
     let engine = match &options.config_dir {
         Some(dir) => Engine::with_dir(dir.clone()),
         None => Engine::new(),
     }
     .map_err(|err| err.to_string())?;
-    // A malformed config is worth a warning but never a hard failure: the
-    // engine already fell back to defaults, exactly like the Go build.
-    if let Err(err) = engine.load() {
-        eprintln!("warning: {err}");
-    }
-    Ok(engine)
+    let warning = engine.load().err().map(|err| err.to_string());
+    Ok((engine, warning))
 }
 
 /// Read the text a one-shot command should work on.
@@ -1128,7 +1132,8 @@ fn spawn_install(
 /// The tray daemon: tray icon, clipboard watcher, menu dispatch, updater.
 fn run_daemon(options: &Options) -> Result<u8, String> {
     cleanup_old_binaries();
-    let engine = Arc::new(open_engine(options)?);
+    let (engine, config_warning) = open_engine(options)?;
+    let engine = Arc::new(engine);
     // A config file already on disk means this is an upgrade rather than a
     // first install, even when it predates the version keys added below.
     let upgraded = engine.config_path().exists();
@@ -1151,6 +1156,13 @@ fn run_daemon(options: &Options) -> Result<u8, String> {
         if let Err(err) = autostart.enable() {
             eprintln!("warning: could not refresh the startup entry: {err}");
         }
+    }
+
+    // A config file that could not be read is reported once, in a dialog: on
+    // Windows there is no console to print to, and silently running on defaults
+    // would look like the user's settings vanished.
+    if let Some(warning) = config_warning {
+        message("Configuration", &warning);
     }
 
     // One system notification for a new version: never on a first install, and
