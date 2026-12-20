@@ -487,18 +487,26 @@ pub(crate) fn spawn_detached(command: &mut ProcessCommand) -> bool {
 }
 
 /// Open a file or URL with the platform handler.
+///
+/// The helper is spawned and forgotten, so a helper that could not be started
+/// used to fail in silence: "Open Config File", "Open Project Page" and "View
+/// Release Notes" then looked like a dead click, with nothing on screen to say
+/// why. The failure is reported the way every other tray tool reports one.
 pub(crate) fn open_target(target: &str) {
     #[cfg(target_os = "windows")]
-    {
-        spawn_detached(quiet_command("cmd").args(["/c", "start", "", target]));
-    }
+    let started = spawn_detached(quiet_command("cmd").args(["/c", "start", "", target]));
     #[cfg(target_os = "macos")]
-    {
-        spawn_detached(quiet_command("open").arg(target));
-    }
+    let started = spawn_detached(quiet_command("open").arg(target));
     #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        spawn_detached(quiet_command("xdg-open").arg(target));
+    let started = spawn_detached(quiet_command("xdg-open").arg(target));
+
+    if !started {
+        message_error(
+            "PureLink",
+            &format!(
+                "Could not open {target}.\n\nThe helper that opens links and files could not be started, so open it by hand."
+            ),
+        );
     }
 }
 
@@ -817,5 +825,17 @@ mod tests {
         assert!(!handle_survives(&arboard::Error::Unknown {
             description: "X11 server connection timed out because it was unreachable".to_string(),
         }));
+    }
+
+    /// A helper that cannot be started is reported.
+    ///
+    /// `open_target` is the caller that matters: a click on "Open Config File",
+    /// "Open Project Page" or "View Release Notes" did nothing at all when its
+    /// helper was missing, because the result of the spawn was thrown away.
+    #[test]
+    fn a_helper_that_cannot_start_is_reported() {
+        assert!(!spawn_detached(&mut quiet_command(
+            "/nonexistent/purelink-helper"
+        )));
     }
 }
