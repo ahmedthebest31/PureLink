@@ -313,7 +313,9 @@ fn show_notice(
     match notice {
         Notice::Info { title, body } => {
             message(&title, &body);
-            beep();
+            if engine.config().sound {
+                beep();
+            }
         }
         Notice::Error { title, body } => message(&title, &body),
         Notice::UpdateCheck { result, silent } => {
@@ -597,7 +599,7 @@ where
         *slot = !*slot;
         enabled = *slot;
     });
-    if enabled && beep_on_enable {
+    if enabled && beep_on_enable && engine.config().sound {
         beep();
     }
 }
