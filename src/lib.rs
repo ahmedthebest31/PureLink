@@ -678,9 +678,9 @@ impl Engine {
         let before = pairs.len();
         // `UTM_Source`, `utm_source` and `Utm_Source` are the same parameter.
         let mut dropped: Vec<String> = Vec::new();
-        pairs.retain(|(key, _)| {
-            if is_tracking_parameter(key, &snapshot) {
-                dropped.push(key.clone());
+        pairs.retain(|pair| {
+            if is_tracking_parameter(&pair.key, &snapshot) {
+                dropped.push(pair.key.clone());
                 false
             } else {
                 true
@@ -1495,46 +1495,84 @@ fn clean_fragment(fragment: &str, snapshot: &Snapshot) -> Option<(String, Vec<St
     Some((format!("{marker}{}", kept.join("&")), dropped))
 }
 
-/// Decoded query pairs in their original order.
-fn query_pairs(url: &Url) -> Vec<(String, String)> {
-    url.query_pairs()
-        .map(|(key, value)| (key.into_owned(), value.into_owned()))
+/// One query parameter: the decoded pair plus the exact text it arrived as.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct QueryPair {
+    /// Decoded parameter name.
+    key: String,
+    /// Decoded value.
+    value: String,
+    /// The pair exactly as it was written in the URL, kept while the pair has
+    /// not been rewritten. Without it every kept parameter was decoded and
+    /// re-encoded, so `?q=a%20b` came back as `?q=a+b`: a link that lost one
+    /// parameter came back with another one spelled differently.
+    raw: Option<String>,
+}
+
+/// Query pairs in their original order, with their original spelling.
+fn query_pairs(url: &Url) -> Vec<QueryPair> {
+    let Some(raw) = url.query() else {
+        return Vec::new();
+    };
+    raw.split('&')
+        .filter(|piece| !piece.is_empty())
+        .map(|piece| {
+            let (key, value) = match piece.split_once('=') {
+                Some((key, value)) => (key, value),
+                None => (piece, ""),
+            };
+            QueryPair {
+                key: query_unescape(key).unwrap_or_else(|_| key.to_string()),
+                value: query_unescape(value).unwrap_or_else(|_| value.to_string()),
+                raw: Some(piece.to_string()),
+            }
+        })
         .collect()
 }
 
 /// Set a query parameter, replacing every existing value (Go's `Values.Set`).
-fn set_query_pair(pairs: &mut Vec<(String, String)>, key: &str, value: &str) {
-    match pairs.iter().position(|(existing, _)| existing == key) {
+fn set_query_pair(pairs: &mut Vec<QueryPair>, key: &str, value: &str) {
+    match pairs.iter().position(|existing| existing.key == key) {
         Some(first) => {
-            pairs[first].1 = value.to_string();
+            pairs[first].value = value.to_string();
+            // The pair is rewritten now, so it no longer has a spelling to keep.
+            pairs[first].raw = None;
             let mut index = pairs.len();
             while index > first + 1 {
                 index -= 1;
-                if pairs[index].0 == key {
+                if pairs[index].key == key {
                     pairs.remove(index);
                 }
             }
         }
-        None => pairs.push((key.to_string(), value.to_string())),
+        None => pairs.push(QueryPair {
+            key: key.to_string(),
+            value: value.to_string(),
+            raw: None,
+        }),
     }
 }
 
-/// Serialise query pairs in the order they appear, everything escaped with
-/// [`query_escape`].
+/// Serialise query pairs in the order they appear.
 ///
-/// The Go build sorted the keys. Keeping the original order means a URL that
-/// loses a parameter keeps the shape it arrived with, and a URL that loses
-/// nothing is returned untouched instead of being rewritten into a different
-/// string.
-fn encode_query(pairs: &[(String, String)]) -> String {
+/// A pair that was never rewritten is written back exactly as it arrived; only a
+/// rewritten or newly added one is escaped with [`query_escape`]. The Go build
+/// sorted the keys; keeping the original order means a URL that loses a
+/// parameter keeps the shape it arrived with.
+fn encode_query(pairs: &[QueryPair]) -> String {
     let mut out = String::new();
-    for (key, value) in pairs {
+    for pair in pairs {
         if !out.is_empty() {
             out.push('&');
         }
-        out.push_str(&query_escape(key));
-        out.push('=');
-        out.push_str(&query_escape(value));
+        match &pair.raw {
+            Some(raw) => out.push_str(raw),
+            None => {
+                out.push_str(&query_escape(&pair.key));
+                out.push('=');
+                out.push_str(&query_escape(&pair.value));
+            }
+        }
     }
     out
 }
@@ -3015,6 +3053,25 @@ mod tests {
         );
         assert_eq!(link, "https://example.com/x?utm_source=a");
         assert!(notes.is_empty());
+    }
+
+    #[test]
+    fn kept_query_pairs_keep_their_spelling() {
+        let (_dir, engine) = test_engine();
+        // One tracking parameter goes; the survivor is not re-encoded.
+        assert_eq!(
+            engine.clean_text("https://example.com/a?q=a%20b&utm_source=x"),
+            "https://example.com/a?q=a%20b"
+        );
+        assert_eq!(
+            engine.clean_text("https://example.com/a?x=%7E&utm_source=1"),
+            "https://example.com/a?x=%7E"
+        );
+        // A pair the app rewrites is escaped normally.
+        assert_eq!(
+            engine.clean_text("https://youtube.com/shorts/dQw4w9WgXcQ?si=track"),
+            "https://youtube.com/watch?v=dQw4w9WgXcQ"
+        );
     }
 
     #[test]
