@@ -453,13 +453,12 @@ fn handle_action(
                 "Status: Active"
             });
         }
+        // The same delivery as every other clipboard tool: a history entry that
+        // could not be copied used to ring as if it had been, because the result
+        // of the write was dropped on the floor.
         Action::HistoryItem(index) => {
-            let config = engine.config();
-            if let Some(entry) = config.history.get(index) {
-                write_clipboard(entry);
-                if config.sound {
-                    beep();
-                }
+            if let Some(entry) = engine.config().history.get(index) {
+                deliver_to_clipboard(Ok(entry.clone()), sound);
             }
         }
         // Both go through the same delivery as the developer tools: a clipboard
