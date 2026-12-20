@@ -73,7 +73,8 @@ pub(crate) const RULES_REFRESH_SECONDS: u64 = 7 * 24 * 60 * 60;
 
 /// Seconds until the tracking-rule list is due for a refresh; zero means now.
 ///
-/// `updated_at` is [`Config::rules_updated_at`], so zero - never refreshed - is
+/// `updated_at` is [`Config::rules_updated_at`](crate::Config::rules_updated_at), so
+/// zero - never refreshed - is
 /// due immediately. Pure, because the answer is the whole feature: [`rules_refresh_due`]
 /// is the question the daemon's ticker asks once a minute, and the README promises
 /// the result. It says "due", not "fetch now": a caller that has just refreshed has to

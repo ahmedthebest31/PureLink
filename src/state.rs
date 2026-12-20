@@ -81,7 +81,8 @@ impl State {
     }
 }
 
-/// Immutable snapshot of everything [`Engine::clean`] needs from the state.
+/// Immutable snapshot of everything [`Engine::clean`](crate::Engine::clean) needs
+/// from the state.
 pub(crate) struct Snapshot {
     pub(crate) enable_clipboard_commands: bool,
     pub(crate) wsl_mode: bool,
