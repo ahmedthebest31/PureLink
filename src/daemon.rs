@@ -472,16 +472,23 @@ pub(crate) fn run_daemon(options: &Options) -> Result<u8, String> {
                     if let ClipboardRead::Lost = read {
                         clipboard_lost = true;
                     }
-                    if let ClipboardRead::Text(text) = read {
+                    if first_read {
+                        // Whatever the clipboard holds when the watcher starts was
+                        // there before this process was: it is the snapshot, not
+                        // something to clean. This is the first *answer*, not the
+                        // first text - a clipboard that is empty at launch must
+                        // not make the next copy look like the snapshot.
+                        if let ClipboardRead::Text(text) = &read {
+                            last_text = text.clone();
+                        }
+                        first_read = false;
+                    } else if let ClipboardRead::Text(text) = read {
                         // A menu tool that wrote after this read was asked for has
                         // already put its own result on the clipboard, and the
                         // loop recorded it as the text it last saw. Cleaning the
                         // pre-click text now would overwrite that result.
                         let stale = answer_is_stale(clipboard_writes(), job_writes);
-                        if first_read {
-                            last_text = text;
-                            first_read = false;
-                        } else if !stale && !paused {
+                        if !stale && !paused {
                             // Paused leaves `last_text` alone, so resuming cleans
                             // whatever is on the clipboard then - including a link
                             // copied while protection was paused. The other choice
