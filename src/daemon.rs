@@ -1081,6 +1081,16 @@ pub(crate) fn run_daemon(options: &Options) -> Result<u8, String> {
             // the next start.
             if let Err(err) = engine.refresh_rules() {
                 warn(&format!("rules load: {err}"));
+                // Once per change: `refresh_rules` only reports a file it has not
+                // seen before, so a broken file says so once rather than four times a
+                // second - and the rules in force are untouched, which the message
+                // says, because the user's protection did not change.
+                message_error(
+                    "Tracking rules",
+                    &format!(
+                        "The rule file could not be read, so the rules already in force are still being used. {err}"
+                    ),
+                );
             }
             tray.sync(&engine.config());
         }

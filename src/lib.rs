@@ -431,6 +431,12 @@ struct State {
     /// and puts the old time back - `cp -p`, `tar x`, `rsync -t`, a restored backup,
     /// a container layer - is invisible to it.
     rules_hash: Option<u64>,
+    /// Whether the rules in force are the ones compiled into this build.
+    ///
+    /// The runtime path falls back to them only when they are already what is in
+    /// force: a list that is working is never replaced by the bundled one because a
+    /// file happened to be unreadable at that moment.
+    rules_are_bundled: bool,
 }
 
 /// What a file looked like the last time this engine read or wrote it.
@@ -575,6 +581,7 @@ impl State {
             config_signature: None,
             rules_signature: None,
             rules_hash: None,
+            rules_are_bundled: true,
         };
         state.install(bundled_rules());
         state
@@ -774,21 +781,26 @@ impl Engine {
         }
         let outcome = match serde_json::from_str::<RuleConfig>(&text) {
             Ok(rules) if !rules.blocklist.is_empty() => {
-                self.write_state().install(rules);
+                let mut state = self.write_state();
+                state.install(rules);
+                state.rules_are_bundled = false;
                 Ok(true)
             }
-            // The same two answers `load_rules` gives at startup: an empty list or a
-            // file that does not parse falls back to the bundled rules and says so.
-            // Silently keeping the old list left memory and disk disagreeing with
-            // nothing said, until the file changed again.
+            // A file that does not load is not a reason to lose the list in force:
+            // the read told us nothing, it did not tell us the rules are wrong. A
+            // sync client writing in place, an editor's save or a filesystem error
+            // used to replace eighty names with the sixty-six bundled ones, silently,
+            // while the menu said the list was in force. The bundled rules come back
+            // only when they are already what is in force, where there is nothing to
+            // lose - which is what `load_rules` does at startup, when nothing is.
             Ok(_) => {
-                self.use_bundled_rules();
+                self.keep_or_fall_back();
                 Err(Error::Message(
                     "rules file has an empty blocklist".to_string(),
                 ))
             }
             Err(err) => {
-                self.use_bundled_rules();
+                self.keep_or_fall_back();
                 Err(Error::Json(err))
             }
         };
@@ -834,6 +846,7 @@ impl Engine {
         // cleaned with rules it could not reload.
         write_json_file(&self.rules_path, &rules)?;
         state.install(rules);
+        state.rules_are_bundled = false;
         // This process wrote the file, so it is not a change to pick up.
         state.rules_signature = file_signature(&self.rules_path);
         state.rules_hash = fs::read_to_string(&self.rules_path)
@@ -1463,7 +1476,10 @@ impl Engine {
     fn load_rules(&self) -> Result<()> {
         if !self.rules_path.exists() {
             let initial = bundled_rules();
-            self.write_state().install(initial.clone());
+            let mut state = self.write_state();
+            state.install(initial.clone());
+            state.rules_are_bundled = true;
+            drop(state);
             write_json_file(&self.rules_path, &initial)?;
             let mut state = self.write_state();
             state.rules_signature = file_signature(&self.rules_path);
@@ -1484,6 +1500,7 @@ impl Engine {
             Ok(rules) if !rules.blocklist.is_empty() => {
                 let mut state = self.write_state();
                 state.install(rules);
+                state.rules_are_bundled = false;
                 state.rules_signature = file_signature(&self.rules_path);
                 state.rules_hash = Some(text_hash(&text));
                 Ok(())
@@ -1501,10 +1518,19 @@ impl Engine {
         }
     }
 
+    /// Keep the rules in force, or fall back to the bundled ones when they already
+    /// are what is in force.
+    fn keep_or_fall_back(&self) {
+        if self.read_state().rules_are_bundled {
+            self.use_bundled_rules();
+        }
+    }
+
     /// Fall back to the rules compiled into this build.
     fn use_bundled_rules(&self) {
         let mut state = self.write_state();
         state.install(bundled_rules());
+        state.rules_are_bundled = true;
         // The file is recorded as seen even though it was not used, so the parse is
         // not repeated on every pass. The hash is left alone: it is what the next
         // pass compares against, and the file has not changed.
@@ -2664,6 +2690,45 @@ mod tests {
         );
         // Nothing has changed since, so there is nothing to do.
         assert!(!engine.refresh_rules().expect("refreshed"));
+    }
+
+    #[test]
+    fn a_broken_rule_file_keeps_the_list_in_force() {
+        let dir = TempDir::new();
+        let engine = Engine::with_dir(&dir.0).expect("engine");
+        engine.load().expect("load");
+        // A list that came from a download, with a name the bundled one does not have.
+        let mut rules = bundled_rules();
+        rules.blocklist.push("mytoken".to_string());
+        engine.set_rules(rules).expect("set rules");
+        assert_eq!(
+            engine.clean("https://example.com/?mytoken=1").text,
+            "https://example.com/"
+        );
+        // Another process leaves the file half-written.
+        std::fs::write(engine.rules_path(), "{\"blocklist\": [\"a\", ").expect("write");
+        assert!(engine.refresh_rules().is_err());
+        // The list in force is untouched: the name it strips still goes.
+        assert_eq!(
+            engine.clean("https://example.com/?mytoken=1").text,
+            "https://example.com/"
+        );
+        // And the broken file is not read and parsed again on every pass.
+        assert!(!engine.refresh_rules().expect("no change"));
+    }
+
+    #[test]
+    fn a_broken_rule_file_falls_back_when_the_bundled_rules_are_in_force() {
+        let dir = TempDir::new();
+        let engine = Engine::with_dir(&dir.0).expect("engine");
+        engine.load().expect("load");
+        // Nothing has replaced the bundled list, so the fallback costs nothing.
+        std::fs::write(engine.rules_path(), "not json").expect("write");
+        assert!(engine.refresh_rules().is_err());
+        assert_eq!(
+            engine.clean("https://example.com/?utm_source=x").text,
+            "https://example.com/"
+        );
     }
 
     #[test]
