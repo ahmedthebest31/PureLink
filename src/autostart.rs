@@ -23,8 +23,7 @@ fn xml_escape(value: &str) -> String {
         .replace('>', "&gt;")
 }
 
-/// Startup registration: a launchd agent on macOS, an XDG desktop entry on the
-/// other Unix systems, a Run key on Windows.
+/// The login entry itself: the name it registers under and the binary it starts.
 pub(crate) struct Autostart {
     name: String,
     exec: PathBuf,
