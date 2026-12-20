@@ -263,7 +263,13 @@ pub fn run(args: Vec<OsString>) -> ExitCode {
             warn(&format!("error: {message}"));
             // A daemon that cannot start has no terminal to complain on: the
             // window is the only place the user will see it.
-            if daemon {
+            //
+            // A replacement started by a running daemon is the exception: it holds
+            // the single-instance lock while it starts, and a modal box would hold
+            // it for as long as nobody dismisses it, so the next launch would be
+            // told the app is already running. It writes to stderr and exits,
+            // which is what lets the process that started it take the lock back.
+            if daemon && !is_replacement() {
                 // Waited for: the process ends here, and a dialog on a thread
                 // would go with it.
                 message_and_wait(APP_NAME, &message);
@@ -300,6 +306,12 @@ fn split_input_lines(text: &str) -> Vec<String> {
         .map(|line| line.trim_end_matches('\r').trim().to_string())
         .filter(|line| !line.is_empty())
         .collect()
+}
+
+/// Whether this process was started by a running daemon rather than by a person.
+fn is_replacement() -> bool {
+    std::env::var_os("PURELINK_RESTART").is_some()
+        || std::env::var_os("PURELINK_CLIPBOARD_RESTART").is_some()
 }
 
 /// Write one line to stdout, treating a closed pipe as success.

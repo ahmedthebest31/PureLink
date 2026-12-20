@@ -39,6 +39,16 @@ const CLIPBOARD_RESTART_ENV: &str = "PURELINK_CLIPBOARD_RESTART";
 /// unpaused and reset the status line.
 const PAUSED_ENV: &str = "PURELINK_PAUSED";
 
+/// The file a replacement writes once it holds the lock and its tray is up.
+const READY_ENV: &str = "PURELINK_READY_FILE";
+
+/// How long the old process waits for that acknowledgement.
+///
+/// It has to outlast the replacement's own start - up to three seconds for the
+/// lock and five tray attempts two seconds apart - or the handoff gives up on a
+/// process that is still coming up.
+const READY_TIMEOUT: Duration = Duration::from_secs(15);
+
 /// Whether this process is a replacement that has not yet read the clipboard.
 ///
 /// A process started by the daemon to get its clipboard back may restart itself
@@ -215,7 +225,9 @@ pub(crate) fn run_daemon(options: &Options) -> Result<u8, String> {
     cleanup_old_binaries();
     let (engine, config_warning, upgraded) = open_engine(options)?;
     let engine = Arc::new(engine);
-    let _lock = acquire_lock(&engine)?;
+    // Held in an Option: the handoff to a replacement releases it, and takes it
+    // back if the replacement never comes up.
+    let mut lock = Some(acquire_lock(&engine)?);
 
     // macOS needs AppKit initialised before the tray icon exists, so the run
     // loop gets one slice first. Other platforms have nothing to pump yet.
@@ -228,6 +240,12 @@ pub(crate) fn run_daemon(options: &Options) -> Result<u8, String> {
     let replacement = std::env::var_os(RESTART_ENV).is_some()
         || std::env::var_os(CLIPBOARD_RESTART_ENV).is_some();
     let tray = build_tray(&engine, if replacement { 5 } else { 1 })?;
+    // Tell the process that started us that the lock and the tray are both ours.
+    // Until it hears that, it keeps its own lock and its own tray, and a
+    // replacement that dies on the way up leaves something running.
+    if let Some(path) = std::env::var_os(READY_ENV) {
+        let _ = std::fs::write(path, b"1");
+    }
     #[cfg(target_os = "windows")]
     set_dialog_parent(tray.window_handle());
     // The login entry belongs beside the settings it starts: `--config-dir`
@@ -443,7 +461,7 @@ pub(crate) fn run_daemon(options: &Options) -> Result<u8, String> {
         // rebuilds the tray as well - the same restart broke that too.
         if clipboard_lost && clipboard_worked && !restart_tried && display_ready() {
             restart_tried = true;
-            if restart_for_clipboard(paused) {
+            if restart_for_clipboard(&engine, &mut lock, paused) {
                 return Ok(0);
             }
         }
@@ -487,7 +505,7 @@ fn build_tray(engine: &Engine, attempts: u32) -> Result<Tray, String> {
 /// replacement does not start another one: it says what happened and keeps
 /// running, so a display that keeps dropping the connection cannot turn into a
 /// restart loop.
-fn restart_for_clipboard(paused: bool) -> bool {
+fn restart_for_clipboard(engine: &Engine, lock: &mut Option<InstanceLock>, paused: bool) -> bool {
     if REPLACEMENT_ON_TRIAL.load(Ordering::Relaxed) {
         message_error(
             "Clipboard",
@@ -514,28 +532,42 @@ fn restart_for_clipboard(paused: bool) -> bool {
     if bus_is_ours {
         command.env_remove("DBUS_SESSION_BUS_ADDRESS");
     }
+    // The acknowledgement file: the replacement writes to it once it holds the
+    // lock and its tray is up.
+    let ready = std::env::temp_dir().join(format!("purelink-ready-{}.flag", std::process::id()));
+    let _ = std::fs::remove_file(&ready);
+    command.env(READY_ENV, &ready);
     let Ok(mut child) = command.spawn() else {
         return false;
     };
-    // Give the replacement time to get past its own start before this process
-    // gives up the lock. A restart that leaves nothing running is worse than a
-    // watcher that has stopped watching: the user has no tray and no way back
-    // except a manual start.
-    let deadline = Instant::now() + Duration::from_secs(2);
+    // The lock has to go before the replacement can take it, and it can only
+    // report that it is up after taking it.
+    lock.take();
+    let deadline = Instant::now() + READY_TIMEOUT;
+    let mut handed_over = false;
     while Instant::now() < deadline {
+        if ready.exists() {
+            handed_over = true;
+            break;
+        }
         match child.try_wait() {
-            Ok(Some(_)) => {
-                message_error(
-                    "PureLink",
-                    "PureLink could not restart to reconnect to the clipboard. Quit it and start it again.",
-                );
-                return false;
-            }
+            Ok(Some(_)) => break,
             Ok(None) => thread::sleep(Duration::from_millis(100)),
             Err(_) => break,
         }
     }
-    true
+    let _ = std::fs::remove_file(&ready);
+    if handed_over {
+        return true;
+    }
+    // It never said it was up. Take the lock back and carry on: a restart that
+    // leaves nothing running is worse than a watcher that has stopped watching.
+    *lock = acquire_lock(engine).ok();
+    message_error(
+        "PureLink",
+        "PureLink could not restart to reconnect to the clipboard. Quit it and start it again.",
+    );
+    false
 }
 
 /// Whether the display this process talks to is up again.
