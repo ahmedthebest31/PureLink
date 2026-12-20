@@ -275,6 +275,16 @@ impl Default for Config {
 /// by v3.0.0 carries `"history": null`, and the struct that decoded it kept the
 /// value it already had. Both cases are handled here by dropping the null keys
 /// before serde fills in the defaults.
+/// Read the config file if it is there and readable.
+///
+/// `None` covers both "no file yet" and "the file is not valid", and in both
+/// cases the caller keeps the settings it already has: a write must not fail
+/// because another process left the file in a state this one cannot parse.
+fn read_config_file(path: &Path) -> Option<Config> {
+    let text = fs::read_to_string(path).ok()?;
+    parse_config(&text).ok()
+}
+
 fn parse_config(text: &str) -> std::result::Result<Config, serde_json::Error> {
     let mut value: JsonValue = serde_json::from_str(text)?;
     if let JsonValue::Object(map) = &mut value {
@@ -614,6 +624,13 @@ impl Engine {
         F: FnOnce(&mut Config),
     {
         let mut state = self.write_state();
+        // This write replaces the whole file, and another process may have
+        // written it since this one loaded: `purelink config set` beside a
+        // running daemon would otherwise be reverted by the next tray toggle.
+        // The file is the base, and `f` is the one change applied on top.
+        if let Some(fresh) = read_config_file(&self.config_path) {
+            state.config = fresh;
+        }
         f(&mut state.config);
         // The user's own extra names are part of the folded set.
         state.refold();
@@ -1125,6 +1142,11 @@ impl Engine {
     /// Record cleaned links and save once, however many there are.
     fn record_many<'a>(&self, results: impl Iterator<Item = &'a str>) {
         let mut state = self.write_state();
+        // Same rule as `mutate_config`: take the file as the base, so a setting
+        // changed from the command line survives the next clean.
+        if let Some(fresh) = read_config_file(&self.config_path) {
+            state.config = fresh;
+        }
         let config = &mut state.config;
         let mut any = false;
         for result in results {
@@ -2431,6 +2453,30 @@ mod tests {
         assert!(config.youtube_shorts);
         assert!(config.sound);
         assert!(config.enable_clipboard_commands);
+    }
+
+    #[test]
+    fn an_edit_made_beside_a_running_daemon_survives() {
+        let (dir, engine) = test_engine();
+        engine
+            .mutate_config(|config| config.sound = true)
+            .expect("saved");
+        let path = dir.path().join(CONFIG_FILE_NAME);
+
+        // Another process writes the file - `purelink config set` does exactly
+        // this - so the engine's copy is now stale.
+        fs::write(&path, r#"{"sound": false, "cloud_boost": false}"#).expect("written");
+
+        // A clean records into the same file; the edit must not be reverted.
+        engine.clean("https://example.com/a?utm_source=x");
+        let on_disk = parse_config(&fs::read_to_string(&path).expect("read")).expect("parsed");
+        assert!(!on_disk.sound, "the external edit was reverted");
+        assert!(!on_disk.cloud_boost, "the external edit was reverted");
+        assert_eq!(on_disk.total_cleaned, 1);
+        assert_eq!(on_disk.history, vec!["https://example.com/a".to_string()]);
+
+        // And the in-memory copy took the file's values, so the next read agrees.
+        assert!(!engine.config().sound);
     }
 
     #[test]
