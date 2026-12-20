@@ -245,7 +245,7 @@ Type one of these on the clipboard, pass it to `purelink clean`, or run it with 
 
 `purelink config get` reads `unshorten`, `wsl_mode`, `cloud_boost`, `youtube_shorts`, `sound`, `enable_clipboard_commands`, `skipped_version`, `ignore_list`, `extra_blocklist`, `extra_prefixes` (the last three comma separated), `total_cleaned`, `history` and `rules_updated_at`.
 
-`purelink config set` writes the same keys except `total_cleaned` and `history`, which are read-only: PureLink keeps them up to date and setting them is an error. An unknown key is an error too, and setting a key to the value it already has reports `unchanged` instead of rewriting the file.
+`purelink config set` writes the same keys except `total_cleaned`, `history` and `rules_updated_at`, which are read-only: PureLink keeps them up to date and setting them is an error. An unknown key is an error too, and setting a key to the value it already has reports `unchanged` instead of rewriting the file.
 
 `extra_blocklist` and `extra_prefixes` add your own parameters on top of the downloaded rules, and they survive every rules update:
 

@@ -774,7 +774,7 @@ fn apply_config_value(config: &mut Config, key: &str, value: &str) -> Result<boo
         "ignore_list" => config.ignore_list = parse_list(value),
         "extra_blocklist" => config.extra_blocklist = parse_list(value),
         "extra_prefixes" => config.extra_prefixes = parse_list(value),
-        "total_cleaned" | "history" => {
+        "total_cleaned" | "history" | "rules_updated_at" => {
             return Err(format!(
                 "{key} is read-only: PureLink keeps it up to date itself"
             ))
