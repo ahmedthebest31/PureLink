@@ -445,7 +445,13 @@ fn run_once(engine: &Engine, options: &Options, command: &Command) -> Result<u8,
                         }
                     }
                     // `--copy` asked for the result on the clipboard, and the
-                    // explanation goes to the screen: both happen.
+                    // explanation goes to the screen: both happen. An empty result
+                    // is the one case `print_result` refuses, and it refuses it
+                    // here too - copying nothing over whatever the clipboard held
+                    // is not what `--copy` asked for.
+                    if options.copy && result.text.is_empty() {
+                        return Err("there was nothing to copy".to_string());
+                    }
                     if options.copy && !write_clipboard_for(&result.text, COPY_HOLD) {
                         return Err("cannot write to the clipboard".to_string());
                     }
