@@ -543,10 +543,17 @@ impl Tray {
     pub fn sync_history(&self, history: &[String]) {
         *self.shown_history.borrow_mut() = history.to_vec();
         let mut current = self.items.history_items.borrow_mut();
+        // An item that could not be taken out of the submenu is still in it, so
+        // it stays in the list of what the submenu holds: forgetting it made the
+        // next rebuild add a second copy of the same entry.
+        let mut kept = Vec::new();
         for item in current.iter() {
-            let _ = self.items.history.remove(item);
+            if self.items.history.remove(item).is_err() {
+                kept.push(item.clone());
+            }
         }
         current.clear();
+        current.extend(kept);
 
         for entry in history.iter().take(HISTORY_LIMIT) {
             let label = truncate_label(entry);
