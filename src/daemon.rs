@@ -297,6 +297,7 @@ enum ClipboardDone {
 /// ran is the user's newest one. Writing the old result over it destroyed that
 /// copy - it never reached the clipboard as anything but the previous link, and
 /// the next poll then saw the cleaned old text and had nothing to do.
+#[derive(Debug, PartialEq, Eq)]
 enum CleanOutcome {
     /// The clipboard still held the text the clean came from, and the result is
     /// on it now.
@@ -309,6 +310,41 @@ enum CleanOutcome {
     /// or it could not be read. Nothing was written and the next poll cleans what
     /// is really there.
     Replaced,
+}
+
+/// Whether the cleaned text may go back on the clipboard.
+///
+/// Only when the clipboard still holds the text the clean came from: a copy that
+/// landed while the clean ran is the user's newest link, and writing over it
+/// destroys it before anything reads it.
+fn may_write_cleaned(cleaned: &str, original: &str, current: &ClipboardRead) -> bool {
+    cleaned != original && matches!(current, ClipboardRead::Text(text) if text == original)
+}
+
+/// What the outcome of a clean is, given what the clipboard holds and whether the
+/// write it asked for happened.
+///
+/// Pure, so all four answers - and a clipboard that is lost or busy - can be
+/// checked without one.
+fn decide_clean_outcome(
+    cleaned: &str,
+    original: &str,
+    current: &ClipboardRead,
+    wrote: bool,
+) -> CleanOutcome {
+    if cleaned == original {
+        CleanOutcome::Unchanged
+    } else if may_write_cleaned(cleaned, original, current) {
+        if wrote {
+            CleanOutcome::Written
+        } else {
+            CleanOutcome::Refused
+        }
+    } else {
+        // A copy landed, or the clipboard could not be read: nothing was written
+        // and the next poll cleans what is really there.
+        CleanOutcome::Replaced
+    }
 }
 
 /// Tells the loop the clipboard thread is gone, however it went.
@@ -344,20 +380,10 @@ impl Workers {
                     // Confirm and write here, not in the loop: the loop must never
                     // block on arboard, and the answer the user cares about is
                     // whether the clipboard still holds what was cleaned.
-                    let outcome = if result.text == text {
-                        CleanOutcome::Unchanged
-                    } else {
-                        match read_clipboard_state() {
-                            ClipboardRead::Text(current) if current == text => {
-                                if write_clipboard(&result.text) {
-                                    CleanOutcome::Written
-                                } else {
-                                    CleanOutcome::Refused
-                                }
-                            }
-                            _ => CleanOutcome::Replaced,
-                        }
-                    };
+                    let current = read_clipboard_state();
+                    let wrote = may_write_cleaned(&result.text, &text, &current)
+                        && write_clipboard(&result.text);
+                    let outcome = decide_clean_outcome(&result.text, &text, &current, wrote);
                     ClipboardDone::Cleaned {
                         original: text,
                         result,
@@ -1457,6 +1483,53 @@ mod tests {
         );
         // No address at all: nothing to pass on.
         assert_eq!(handoff_bus_address(None, Some(login)), None);
+    }
+
+    #[test]
+    fn the_outcome_of_a_clean_is_decided_from_what_the_clipboard_holds() {
+        let original = "https://example.com/a?utm_source=x";
+        let cleaned = "https://example.com/a";
+        let holds_original = ClipboardRead::Text(original.to_string());
+        let holds_a_copy = ClipboardRead::Text("https://example.com/b".to_string());
+
+        // The clipboard still holds what was cleaned, and the write went through.
+        assert_eq!(
+            decide_clean_outcome(cleaned, original, &holds_original, true),
+            CleanOutcome::Written
+        );
+        // It still holds it, and the write was refused.
+        assert_eq!(
+            decide_clean_outcome(cleaned, original, &holds_original, false),
+            CleanOutcome::Refused
+        );
+        // Cleaning changed nothing, so nothing is written either way.
+        assert_eq!(
+            decide_clean_outcome(original, original, &holds_original, false),
+            CleanOutcome::Unchanged
+        );
+        // A copy landed while the clean ran: it is left alone.
+        assert_eq!(
+            decide_clean_outcome(cleaned, original, &holds_a_copy, false),
+            CleanOutcome::Replaced
+        );
+        // A clipboard that could not be read is never written over, whatever the
+        // caller claims about the write.
+        assert_eq!(
+            decide_clean_outcome(cleaned, original, &ClipboardRead::Lost, true),
+            CleanOutcome::Replaced
+        );
+        assert_eq!(
+            decide_clean_outcome(cleaned, original, &ClipboardRead::Busy, true),
+            CleanOutcome::Replaced
+        );
+        assert_eq!(
+            decide_clean_outcome(cleaned, original, &ClipboardRead::Empty, true),
+            CleanOutcome::Replaced
+        );
+        // And only a match asks for a write at all.
+        assert!(may_write_cleaned(cleaned, original, &holds_original));
+        assert!(!may_write_cleaned(cleaned, original, &holds_a_copy));
+        assert!(!may_write_cleaned(original, original, &holds_original));
     }
 
     #[test]
