@@ -417,7 +417,11 @@ pub(crate) fn beep() {
         // The wait is why this is not the caller's thread.
         thread::spawn(|| {
             let play = |command: &mut ProcessCommand| {
+                // The player's own complaints go nowhere: with no sound server it
+                // writes two lines about PulseAudio to the daemon's stderr on every
+                // cleaned link, which is the journal on a desktop start.
                 command
+                    .stderr(std::process::Stdio::null())
                     .status()
                     .map(|status| status.success())
                     .unwrap_or(false)
