@@ -21,8 +21,8 @@ use crate::autostart::Autostart;
 use crate::platform::set_dialog_parent;
 use crate::platform::{
     beep, clipboard_text_within, clipboard_writes, confirm, deliver_to_clipboard, message,
-    message_error, notify_update, open_target, read_clipboard_state, warn, write_clipboard,
-    ClipboardRead, CLICK_WAIT,
+    message_and_wait, message_error, notify_update, open_target, read_clipboard_state, warn,
+    write_clipboard, ClipboardRead, CLICK_WAIT,
 };
 use crate::session::{open_engine, Options};
 use crate::tray::{self, Action, Tray};
@@ -979,7 +979,10 @@ pub(crate) fn run_daemon(options: &Options) -> Result<u8, String> {
         // copy is running.
         if !display_ready_now && recovery.lost_for().is_some_and(|gone| gone >= LOST_GIVE_UP) {
             warn("the display did not come back; exiting so the next launch can start");
-            message_error(
+            // The last message before this process ends, so it waits: `message_error`
+            // shows the dialog on a detached thread, and the return on the next line
+            // races it - this is the one notice that explains why the tray vanished.
+            message_and_wait(
                 "PureLink",
                 "PureLink lost its connection to the display and is stopping. Start it again to bring the tray back.",
             );
