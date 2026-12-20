@@ -675,6 +675,37 @@ fn read_clipboard() -> Option<String> {
     arboard::Clipboard::new().ok()?.get_text().ok()
 }
 
+/// The clipboard text, or the reason there is none.
+fn clipboard_text() -> Result<String, String> {
+    match read_clipboard() {
+        Some(text) if !text.is_empty() => Ok(text),
+        Some(_) => Err("The clipboard is empty.".to_string()),
+        None => Err("The clipboard could not be read.".to_string()),
+    }
+}
+
+/// Put a tool's result on the clipboard and say what happened.
+///
+/// Every one of these tools beeped whether or not anything had been copied, so a
+/// decode that failed looked exactly like one that worked. Success beeps now; a
+/// failure shows the tool's own message.
+fn deliver(outcome: Result<String, String>) {
+    match outcome {
+        Ok(text) if !text.is_empty() => {
+            if write_clipboard(&text) {
+                beep();
+            } else {
+                message(
+                    "Clipboard",
+                    "The result could not be copied to the clipboard.",
+                );
+            }
+        }
+        Ok(_) => message("Clipboard", "There was nothing to copy."),
+        Err(err) => message("Clipboard", &err),
+    }
+}
+
 /// Write the clipboard, reporting whether it worked.
 fn write_clipboard(text: &str) -> bool {
     match arboard::Clipboard::new() {
@@ -1442,69 +1473,31 @@ fn handle_action(
             toggle_flag(engine, |config| &mut config.wsl_mode, true);
             tray.sync(&engine.config());
         }
-        Action::ConvertWsl => {
-            if let Some(text) = read_clipboard() {
-                if !text.is_empty() {
-                    let converted = convert_to_wsl(&text);
-                    if converted != text {
-                        write_clipboard(&converted);
-                        beep();
-                    }
-                }
+        Action::ConvertWsl => deliver(clipboard_text().and_then(|text| {
+            let converted = convert_to_wsl(&text);
+            if converted == text {
+                Err("That text is already a WSL path.".to_string())
+            } else {
+                Ok(converted)
             }
-        }
-        Action::Base64Encode => {
-            if let Some(text) = read_clipboard() {
-                if !text.is_empty() {
-                    write_clipboard(&encode_base64(&text));
-                    beep();
-                }
-            }
-        }
-        Action::Base64Decode => {
-            let decoded = read_clipboard().and_then(|text| decode_base64(&text).ok());
-            if let Some(decoded) = decoded {
-                if !decoded.is_empty() {
-                    write_clipboard(&decoded);
-                }
-            }
-            beep();
-        }
-        Action::GenerateUuid => {
-            write_clipboard(&generate_uuid());
-            beep();
-        }
-        Action::UrlEncode => {
-            if let Some(text) = read_clipboard() {
-                if !text.is_empty() {
-                    write_clipboard(&url_encode(&text));
-                    beep();
-                }
-            }
-        }
-        Action::UrlDecode => {
-            if let Some(decoded) = read_clipboard().and_then(|text| url_decode(&text).ok()) {
-                write_clipboard(&decoded);
-            }
-            beep();
-        }
-        Action::FormatJson => {
-            if let Some(formatted) = read_clipboard().and_then(|text| format_json(&text).ok()) {
-                write_clipboard(&formatted);
-            }
-            beep();
-        }
-        Action::UnixTimestamp => {
-            write_clipboard(&unix_timestamp());
-            beep();
-        }
-        Action::DecodeJwt => {
-            if let Some(payload) = read_clipboard().and_then(|text| decode_jwt_payload(&text).ok())
-            {
-                write_clipboard(&payload);
-            }
-            beep();
-        }
+        })),
+        Action::Base64Encode => deliver(clipboard_text().map(|text| encode_base64(&text))),
+        Action::Base64Decode => deliver(
+            clipboard_text().and_then(|text| decode_base64(&text).map_err(|err| err.to_string())),
+        ),
+        Action::GenerateUuid => deliver(Ok(generate_uuid())),
+        Action::UrlEncode => deliver(clipboard_text().map(|text| url_encode(&text))),
+        Action::UrlDecode => deliver(
+            clipboard_text().and_then(|text| url_decode(&text).map_err(|err| err.to_string())),
+        ),
+        Action::FormatJson => deliver(
+            clipboard_text().and_then(|text| format_json(&text).map_err(|err| err.to_string())),
+        ),
+        Action::UnixTimestamp => deliver(Ok(unix_timestamp())),
+        Action::DecodeJwt => deliver(
+            clipboard_text()
+                .and_then(|text| decode_jwt_payload(&text).map_err(|err| err.to_string())),
+        ),
         Action::ToggleSound => {
             toggle_flag(engine, |config| &mut config.sound, true);
             tray.sync(&engine.config());
