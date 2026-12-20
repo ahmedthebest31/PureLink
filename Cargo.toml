@@ -1,6 +1,6 @@
 [package]
 name = "purelink"
-version = "4.0.0"
+version = "4.0.1"
 edition = "2021"
 rust-version = "1.92"
 authors = ["Ahmed <ahmedthebest31@users.noreply.github.com>"]
@@ -27,7 +27,6 @@ path = "src/main.rs"
 # Portable dependencies: pure Rust, no OS APIs, no sockets.
 [dependencies]
 base64 = "0.23"
-regex = "1.13"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 url = "2.5"
@@ -48,6 +47,10 @@ rustls = { version = "0.23", default-features = false, features = [
     "tls12",
     "logging",
 ] }
+# sha256 for the release checksum. `ring` is already in the tree as rustls's
+# provider, so this adds no new build requirement; it is used directly because
+# the updater has to hash a download before it replaces the binary.
+ring = "0.17"
 
 # Desktop-only crates: the single-instance lock, the clipboard, the tray and the
 # icon decoding. The gate names the three desktop systems instead of saying "not
@@ -55,7 +58,7 @@ rustls = { version = "0.23", default-features = false, features = [
 [target.'cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))'.dependencies]
 fs2 = "0.4"
 # Clipboard access (text only, no image support needed).
-arboard = { version = "3.7", default-features = false }
+arboard = { version = "3.7", default-features = false, features = ["wayland-data-control"] }
 # Tray icon + menu. The `ksni` backend keeps Linux free of GTK/appindicator
 # system libraries while Windows and macOS use their native backends.
 tray-icon = { version = "0.28", default-features = false, features = ["ksni"] }
@@ -75,6 +78,12 @@ winres = "0.1"
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
+    # CreateFileW lives behind this one: its signature names SECURITY_ATTRIBUTES,
+    # and windows-sys gates the whole item on the Security feature. Without it the
+    # Windows build does not compile at all.
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
     "Win32_System_Diagnostics_Debug",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",

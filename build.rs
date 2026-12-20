@@ -13,10 +13,12 @@ fn main() {
     resource.set_icon("icon.ico");
     resource.set("FileDescription", "PureLink");
     resource.set("ProductName", "PureLink");
-    resource.set("LegalCopyright", "GPL-3.0");
+    // LegalCopyright is the copyright notice, not the licence: the field used
+    // to carry "GPL-3.0", which is not a copyright and left the notice empty.
+    resource.set("LegalCopyright", "Copyright (C) 2025 Ahmed Samy El-khouly");
     resource.set(
         "Comments",
-        "Privacy guard and clipboard cleaner for developers",
+        "Privacy guard and clipboard cleaner for developers. GPL-3.0-only.",
     );
 
     // A missing resource compiler must never break the build: the binary works

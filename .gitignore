@@ -2,21 +2,15 @@
 /target/
 **/*.rs.bk
 
-# Compiled binaries and packages
+# Compiled binaries and libraries
 *.exe
-*.exe~
 *.dll
 *.so
 *.dylib
-*.test
-*.out
-bin/
-pkg/
 
-# Project-specific ignored files
+# Project files that are not source
 purelink_config.json
-u.txt
-*.lock # Local lock files
+purelink.lock
 
 # IDE and editor files
 .idea/
@@ -27,7 +21,7 @@ u.txt
 # Temporary files and directories
 tmp/
 *.log
-dist/ # Future release folder
+dist/
 
 # Environment variables
 .env
