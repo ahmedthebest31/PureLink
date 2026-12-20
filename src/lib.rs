@@ -225,7 +225,7 @@ pub struct Config {
     pub youtube_shorts: bool,
     /// Play the notification beep after a change.
     pub sound: bool,
-    /// Lifetime counter of cleaned items.
+    /// Lifetime counter of cleaned links.
     pub total_cleaned: u64,
     /// Last [`HISTORY_LIMIT`] cleaned links, newest first.
     pub history: Vec<String>,

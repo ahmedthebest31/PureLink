@@ -38,6 +38,9 @@ pub(crate) const ALREADY_RUNNING: &str = "PureLink is already running!";
 
 /// Single-instance lock held for the lifetime of the daemon.
 struct InstanceLock {
+    /// The lock lives as long as this handle: the file stays locked while the
+    /// process holds it open, so the field exists to keep it open and is never
+    /// read.
     #[allow(dead_code)]
     file: std::fs::File,
 }

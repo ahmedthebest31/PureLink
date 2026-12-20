@@ -291,12 +291,19 @@ fn clean_inputs(options: &Options, words: &[String]) -> Result<Vec<String>, Stri
     if !words.is_empty() {
         return Ok(vec![words.join(" ")]);
     }
-    Ok(match gathered_input(options)? {
-        // One entry, whatever the paragraph looks like: `--copy` has one result
-        // to copy, `--json` one object to print and `--explain` one block.
+    Ok(entries_from(gathered_input(options)?))
+}
+
+/// The entries a `clean` run should process, for the input it was given.
+///
+/// One entry for a copied paragraph, whatever it looks like: `--copy` has one
+/// result to copy, `--json` one object to print and `--explain` one block. One
+/// entry per line for a piped script.
+fn entries_from(source: Source) -> Vec<String> {
+    match source {
         Source::Clipboard(text) => vec![text],
         Source::Stdin(text) => split_input_lines(&text),
-    })
+    }
 }
 
 /// The text one command works on.
@@ -662,14 +669,16 @@ mod tests {
 
     #[test]
     fn a_clipboard_paragraph_is_one_entry_while_stdin_is_split() {
-        // The clipboard is one entry however many line breaks it holds; only a
-        // piped script is split. --copy, --json and --explain all assume it.
+        // The rule the round-4 regression broke, tested where it is applied.
         let paragraph = "first line\nsecond line\n";
         assert_eq!(
-            split_input_lines(paragraph),
+            entries_from(Source::Clipboard(paragraph.to_string())),
+            vec![paragraph]
+        );
+        assert_eq!(
+            entries_from(Source::Stdin(paragraph.to_string())),
             vec!["first line", "second line"]
         );
-        assert_eq!(Source::Clipboard(paragraph.to_string()).text(), paragraph);
     }
 
     #[test]
