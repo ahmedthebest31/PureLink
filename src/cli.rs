@@ -15,7 +15,7 @@
 //! ```
 
 use std::ffi::OsString;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -275,11 +275,11 @@ pub fn run(args: Vec<OsString>) -> ExitCode {
 fn dispatch(options: &Options, command: &Command) -> Result<u8, String> {
     match command {
         Command::Help => {
-            print!("{USAGE}");
+            let _ = write!(io::stdout().lock(), "{USAGE}");
             Ok(0)
         }
         Command::Version => {
-            println!("{APP_NAME} {APP_VERSION}");
+            emit(&format!("{APP_NAME} {APP_VERSION}"))?;
             Ok(0)
         }
         Command::Tray => run_daemon(options),
@@ -299,6 +299,20 @@ fn split_input_lines(text: &str) -> Vec<String> {
         .map(|line| line.trim_end_matches('\r').trim().to_string())
         .filter(|line| !line.is_empty())
         .collect()
+}
+
+/// Write one line to stdout, treating a closed pipe as success.
+///
+/// `println!` panics when the reader has gone - `purelink config show | head -2`
+/// did, with exit 101 - and the release profile is `panic = "abort"`, so that was
+/// a crash rather than the quiet exit a filter in a pipeline should get.
+fn emit(text: &str) -> Result<(), String> {
+    let mut out = io::stdout().lock();
+    match writeln!(out, "{text}") {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        Err(err) => Err(format!("cannot write to stdout: {err}")),
+    }
 }
 
 /// Everything a `clean` run should process, in order.
@@ -373,9 +387,9 @@ fn print_result(options: &Options, value: &str, kind: CleanKind) -> Result<u8, S
             "output": value,
             "kind": format!("{kind:?}"),
         });
-        println!("{payload}");
+        emit(&format!("{payload}"))?;
     } else {
-        println!("{value}");
+        emit(value)?;
     }
     if options.copy && !write_clipboard_for(value, COPY_HOLD) {
         return Err("cannot write to the clipboard".to_string());
@@ -398,14 +412,14 @@ fn run_once(engine: &Engine, options: &Options, command: &Command) -> Result<u8,
                             "kind": format!("{:?}", result.kind),
                             "notes": notes,
                         });
-                        println!("{payload}");
+                        emit(&format!("{payload}"))?;
                     } else {
-                        println!("{}", result.text);
+                        emit(&result.text)?;
                         if notes.is_empty() {
-                            println!("  nothing to change");
+                            emit("  nothing to change")?;
                         }
                         for note in &notes {
-                            println!("  {note}");
+                            emit(&format!("  {note}"))?;
                         }
                     }
                     // `--copy` asked for the result on the clipboard, and the
@@ -487,17 +501,17 @@ fn run_config(engine: &Engine, options: &Options, action: &ConfigCommand) -> Res
         ConfigCommand::Show => {
             let text =
                 serde_json::to_string_pretty(&engine.config()).map_err(|err| err.to_string())?;
-            println!("{text}");
+            emit(&text)?;
             Ok(0)
         }
         ConfigCommand::Path => {
-            println!("{}", engine.config_path().display());
+            emit(&format!("{}", engine.config_path().display()))?;
             Ok(0)
         }
         ConfigCommand::Get(key) => {
             let config = engine.config();
             let value = config_value(&config, key)?;
-            println!("{value}");
+            emit(&value)?;
             Ok(0)
         }
         ConfigCommand::Set(key, value) => {
@@ -515,11 +529,11 @@ fn run_config(engine: &Engine, options: &Options, action: &ConfigCommand) -> Res
             if options.json {
                 // Every other command emits an object with --json; this one
                 // printed nothing at all.
-                println!("{}", serde_json::json!({ "key": key, "changed": changed }));
+                emit(&serde_json::json!({ "key": key, "changed": changed }).to_string())?;
             } else if changed {
-                println!("{key} updated");
+                emit(&format!("{key} updated"))?;
             } else {
-                println!("{key} unchanged");
+                emit(&format!("{key} unchanged"))?;
             }
             Ok(0)
         }
@@ -528,7 +542,7 @@ fn run_config(engine: &Engine, options: &Options, action: &ConfigCommand) -> Res
             engine
                 .mutate_config(|config| *config = defaults.clone())
                 .map_err(|err| err.to_string())?;
-            println!("configuration reset to defaults");
+            emit("configuration reset to defaults")?;
             Ok(0)
         }
     }
@@ -546,23 +560,23 @@ fn run_rules(engine: &Engine, options: &Options, action: &RulesCommand) -> Resul
                     "blocklist": engine.rules(),
                     "prefixes": engine.rule_prefixes(),
                 });
-                println!("{rules}");
+                emit(&format!("{rules}"))?;
             } else {
                 for rule in engine.rules() {
-                    println!("{rule}");
+                    emit(&rule)?;
                 }
             }
             Ok(0)
         }
         RulesCommand::Path => {
-            println!("{}", engine.rules_path().display());
+            emit(&format!("{}", engine.rules_path().display()))?;
             Ok(0)
         }
         RulesCommand::Update => {
             engine
                 .update_rules(Duration::from_secs(10))
                 .map_err(|err| err.to_string())?;
-            println!("rules updated ({} entries)", engine.rules().len());
+            emit(&format!("rules updated ({} entries)", engine.rules().len()))?;
             Ok(0)
         }
     }
@@ -578,11 +592,11 @@ fn run_update(engine: &Engine, _options: &Options, action: &UpdateCommand) -> Re
         .map_err(|err| err.to_string())?;
     match check {
         UpdateCheck::UpToDate { current } => {
-            println!("up to date ({current})");
+            emit(&format!("up to date ({current})"))?;
             Ok(0)
         }
         UpdateCheck::Skipped { latest } => {
-            println!("release {latest} was skipped");
+            emit(&format!("release {latest} was skipped"))?;
             Ok(0)
         }
         UpdateCheck::Available {
@@ -601,15 +615,15 @@ fn run_update(engine: &Engine, _options: &Options, action: &UpdateCommand) -> Re
                 }
             };
             if matches!(action, UpdateCommand::Check) {
-                println!("update available: {current} -> {latest}");
-                println!("{}", asset.browser_download_url);
+                emit(&format!("update available: {current} -> {latest}"))?;
+                emit(&asset.browser_download_url)?;
                 return Ok(0);
             }
             let path = engine
                 .download_and_install(&asset.browser_download_url, checksum.as_deref())
                 .map_err(|err| err.to_string())?;
-            println!("installed {latest} at {}", path.display());
-            println!("restart PureLink to run the new version");
+            emit(&format!("installed {latest} at {}", path.display()))?;
+            emit("restart PureLink to run the new version")?;
             Ok(0)
         }
     }
