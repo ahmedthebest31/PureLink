@@ -49,9 +49,33 @@ jobs:
       - name: Library check (non-desktop)
         run: cargo check --lib --locked --target x86_64-unknown-freebsd
 
+  # A tag that does not match the crate version would publish a binary that
+  # calls itself something else, and that binary would offer itself an update
+  # forever. Fail before anything is built.
+  version-check:
+    name: Tag matches the crate version
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Compare the pushed tag with Cargo.toml
+        run: |
+          set -euo pipefail
+          VERSION="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n1)"
+          if [ -z "$VERSION" ]; then
+            echo "::error::could not read the version from Cargo.toml"
+            exit 1
+          fi
+          if [ "${{ github.ref_name }}" != "v${VERSION}" ]; then
+            echo "::error::tag ${{ github.ref_name }} does not match Cargo.toml version ${VERSION}; expected v${VERSION}"
+            exit 1
+          fi
+          echo "tag ${{ github.ref_name }} matches Cargo.toml version ${VERSION}"
+
   build:
     name: Build ${{ matrix.target }}
-    needs: checks
+    needs: [checks, version-check]
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
