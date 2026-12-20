@@ -407,12 +407,26 @@ fn run_once(engine: &Engine, options: &Options, command: &Command) -> Result<u8,
             }
             for (result, notes) in engine.clean_batch(&inputs) {
                 if options.explain {
-                    println!("{}", result.text);
-                    if notes.is_empty() {
-                        println!("  nothing to change");
+                    if options.json {
+                        let payload = serde_json::json!({
+                            "output": result.text,
+                            "kind": format!("{:?}", result.kind),
+                            "notes": notes,
+                        });
+                        println!("{payload}");
+                    } else {
+                        println!("{}", result.text);
+                        if notes.is_empty() {
+                            println!("  nothing to change");
+                        }
+                        for note in &notes {
+                            println!("  {note}");
+                        }
                     }
-                    for note in &notes {
-                        println!("  {note}");
+                    // `--copy` asked for the result on the clipboard, and the
+                    // explanation goes to the screen: both happen.
+                    if options.copy && !write_clipboard(&result.text) {
+                        return Err("cannot write to the clipboard".to_string());
                     }
                     continue;
                 }
