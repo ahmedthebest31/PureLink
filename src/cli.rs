@@ -231,12 +231,19 @@ pub fn run(args: Vec<OsString>) -> ExitCode {
     let (options, command) = match parse(&args) {
         Ok(parsed) => parsed,
         Err(message) => {
+            attach_console();
             eprintln!("error: {message}");
             eprintln!();
             eprint!("{USAGE}");
             return ExitCode::from(EXIT_USAGE);
         }
     };
+
+    // The tray must stay quiet; every one-shot command prints, so it needs the
+    // console the Windows GUI subsystem does not give it.
+    if !matches!(command, Command::Tray) {
+        attach_console();
+    }
 
     match dispatch(&options, &command) {
         Ok(code) => ExitCode::from(code),
@@ -586,6 +593,59 @@ fn apply_config_value(config: &mut Config, key: &str, value: &str) {
 }
 
 // ------------------------------------------------------------- system glue
+
+/// Give a one-shot command a console to print on.
+///
+/// The binary is built for the Windows GUI subsystem so the tray never opens a
+/// console window, which also means a command started from a terminal has no
+/// console attached and every println! goes nowhere. Attaching to the parent's
+/// console (or creating one when there is no parent) and rebinding the standard
+/// handles is what makes the documented CLI exist on Windows at all.
+#[cfg(target_os = "windows")]
+fn attach_console() {
+    use std::ptr;
+    use std::sync::Once;
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        OPEN_EXISTING,
+    };
+    use windows_sys::Win32::System::Console::{
+        AllocConsole, AttachConsole, SetStdHandle, ATTACH_PARENT_PROCESS, STD_ERROR_HANDLE,
+        STD_OUTPUT_HANDLE,
+    };
+
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        // SAFETY: every call here takes plain values or a NUL-terminated name
+        // that outlives the call, and the handle is only installed as the
+        // process's standard handle.
+        unsafe {
+            if AttachConsole(ATTACH_PARENT_PROCESS) == 0 {
+                AllocConsole();
+            }
+            let name = wide("CONOUT$");
+            let handle = CreateFileW(
+                name.as_ptr(),
+                FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                ptr::null(),
+                OPEN_EXISTING,
+                0,
+                ptr::null_mut(),
+            );
+            if handle != INVALID_HANDLE_VALUE && !handle.is_null() {
+                SetStdHandle(STD_OUTPUT_HANDLE, handle);
+                SetStdHandle(STD_ERROR_HANDLE, handle);
+            }
+        }
+    });
+}
+
+/// Nothing to do on the other platforms: they always have their standard
+/// streams.
+#[cfg(not(target_os = "windows"))]
+fn attach_console() {}
 
 /// Read the clipboard, if the platform lets us.
 fn read_clipboard() -> Option<String> {
