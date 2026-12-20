@@ -186,7 +186,12 @@ pub(crate) fn run_daemon(options: &Options) -> Result<u8, String> {
     #[cfg(target_os = "macos")]
     tray::pump();
 
-    let tray = Tray::build(&engine).map_err(|err| err.to_string())?;
+    // A replacement started by this daemon comes up while the display it was
+    // waiting for may still be settling, so it retries before giving up. A normal
+    // launch does not: if the display is not there, that is the answer.
+    let replacement = std::env::var_os(RESTART_ENV).is_some()
+        || std::env::var_os(CLIPBOARD_RESTART_ENV).is_some();
+    let tray = build_tray(&engine, if replacement { 5 } else { 1 })?;
     #[cfg(target_os = "windows")]
     set_dialog_parent(tray.window_handle());
     let autostart = Autostart::new();
@@ -400,6 +405,25 @@ pub(crate) fn run_daemon(options: &Options) -> Result<u8, String> {
 
         thread::sleep(Duration::from_millis(25));
     }
+}
+
+/// Build the tray, retrying while a display settles.
+///
+/// One attempt for an ordinary launch, a few for a process this daemon started to
+/// get its clipboard back: that one comes up the moment the display socket
+/// exists, which is not the same moment the display is ready to be talked to.
+fn build_tray(engine: &Engine, attempts: u32) -> Result<Tray, String> {
+    let mut last = String::new();
+    for attempt in 0..attempts {
+        if attempt > 0 {
+            thread::sleep(Duration::from_secs(2));
+        }
+        match Tray::build(engine) {
+            Ok(tray) => return Ok(tray),
+            Err(err) => last = err.to_string(),
+        }
+    }
+    Err(last)
 }
 
 /// Start this binary again so the clipboard is rebuilt in a new process.
