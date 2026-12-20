@@ -48,6 +48,10 @@ rustls = { version = "0.23", default-features = false, features = [
     "tls12",
     "logging",
 ] }
+# sha256 for the release checksum. `ring` is already in the tree as rustls's
+# provider, so this adds no new build requirement; it is used directly because
+# the updater has to hash a download before it replaces the binary.
+ring = "0.17"
 
 # Desktop-only crates: the single-instance lock, the clipboard, the tray and the
 # icon decoding. The gate names the three desktop systems instead of saying "not

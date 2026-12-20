@@ -61,6 +61,12 @@ pub const CONFIG_FILE_NAME: &str = "purelink_config.json";
 pub const RULES_FILE_NAME: &str = "rules.json";
 /// File name of the single-instance lock.
 pub const LOCK_FILE_NAME: &str = "purelink.lock";
+/// Largest response body the HTTP helper accepts, in bytes.
+///
+/// A release binary is a few megabytes; the cap only exists so a broken or
+/// hostile response cannot grow the process without a bound.
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_RESPONSE_BYTES: u64 = 256 * 1024 * 1024;
 /// Remote blocklist refreshed by the background updater.
 pub const UPDATE_URL: &str =
     "https://raw.githubusercontent.com/ahmedthebest31/PureLink/main/rules.json";
@@ -848,7 +854,7 @@ impl Engine {
                 response.status
             )));
         }
-        let incoming = accept_downloaded_rules(self.rules_version(), &response.body)?;
+        let incoming = accept_downloaded_rules(self.rules_version(), response.text()?)?;
         self.set_rules(incoming)
             .map_err(|err| Error::Update(format!("failed to persist rules: {err}")))
     }
@@ -867,7 +873,7 @@ impl Engine {
                 response.status
             )));
         }
-        let release: GithubRelease = serde_json::from_str(&response.body)
+        let release: GithubRelease = serde_json::from_str(response.text()?)
             .map_err(|err| Error::Update(format!("failed to parse update response: {err}")))?;
         if release.tag_name.is_empty() {
             return Err(Error::Update("no version information found".to_string()));
@@ -885,10 +891,15 @@ impl Engine {
                 current: APP_VERSION.to_string(),
             });
         }
+        let asset = asset_for_platform(&release.assets);
+        let checksum = asset
+            .as_ref()
+            .and_then(|asset| checksum_url_for(&release.assets, &asset.name));
         Ok(UpdateCheck::Available {
             current: APP_VERSION.to_string(),
             latest: release.tag_name,
-            asset: asset_for_platform(&release.assets),
+            asset,
+            checksum,
         })
     }
 
@@ -901,10 +912,17 @@ impl Engine {
     #[cfg(not(target_arch = "wasm32"))]
     /// Download `download_url` over the running executable and swap it in.
     ///
-    /// The previous binary is moved aside to `<exe>.old` (deleted on next
-    /// start), so a failed swap can be rolled back. Returns the path of the new
-    /// executable; the caller restarts the process.
-    pub fn download_and_install(&self, download_url: &str) -> Result<PathBuf> {
+    /// The bytes are checked against `checksum_url` (when the release publishes
+    /// one) and against the native executable header before anything is written,
+    /// so a redirect page, an error page or a truncated transfer can never
+    /// replace the binary. The previous binary is moved aside to `<exe>.old`
+    /// (deleted on next start), so a failed swap can be rolled back. Returns the
+    /// path of the new executable; the caller restarts the process.
+    pub fn download_and_install(
+        &self,
+        download_url: &str,
+        checksum_url: Option<&str>,
+    ) -> Result<PathBuf> {
         let exe = std::env::current_exe()
             .map_err(|err| Error::Update(format!("cannot determine executable path: {err}")))?;
         let tmp_path = append_suffix(&exe, ".new.tmp");
@@ -917,7 +935,10 @@ impl Engine {
                 response.status
             )));
         }
-        fs::write(&tmp_path, response.body.as_bytes()).map_err(|err| {
+        let bytes = response.body;
+        verify_download(&bytes, checksum_url)?;
+
+        fs::write(&tmp_path, &bytes).map_err(|err| {
             if err.kind() == std::io::ErrorKind::PermissionDenied {
                 Error::Update(format!(
                     "the folder holding purelink is not writable ({}), so it cannot update itself. Download the new build from {RELEASE_NOTES_URL}",
@@ -956,7 +977,11 @@ impl Engine {
 
     /// Not available on wasm32: replacing a running binary makes no sense there.
     #[cfg(target_arch = "wasm32")]
-    pub fn download_and_install(&self, _download_url: &str) -> Result<PathBuf> {
+    pub fn download_and_install(
+        &self,
+        _download_url: &str,
+        _checksum_url: Option<&str>,
+    ) -> Result<PathBuf> {
         Err(Error::Unsupported)
     }
 
@@ -1631,11 +1656,26 @@ enum Method {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-/// Minimal HTTP response: status, redirect target and a UTF-8 body.
+/// Minimal HTTP response: status, redirect target and the raw body.
+///
+/// The body stays bytes. Release binaries are downloaded through this type, and
+/// decoding one as UTF-8 fails before a single byte reaches the disk.
 struct HttpResponse {
     status: u16,
     location: Option<String>,
-    body: String,
+    body: Vec<u8>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl HttpResponse {
+    /// The body as text, for the two responses that really are text: the GitHub
+    /// release payload and the rules file.
+    ///
+    /// A downloaded binary never goes through here.
+    fn text(&self) -> Result<&str> {
+        std::str::from_utf8(&self.body)
+            .map_err(|err| Error::Http(format!("response was not valid UTF-8: {err}")))
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1692,15 +1732,103 @@ fn http_request(
     let body = match method {
         Method::Get => response
             .body_mut()
-            .read_to_string()
+            .with_config()
+            .limit(MAX_RESPONSE_BYTES)
+            .read_to_vec()
             .map_err(|err| Error::Http(err.to_string()))?,
-        Method::Head => String::new(),
+        Method::Head => Vec::new(),
     };
     Ok(HttpResponse {
         status,
         location,
         body,
     })
+}
+
+/// Check a downloaded release binary before it is allowed to replace the
+/// running executable.
+///
+/// The published `.sha256` is the strong check: it proves the bytes are the file
+/// the release published and not an HTML page or a half-finished transfer. The
+/// header check covers the releases that ship no checksum for a given asset.
+#[cfg(not(target_arch = "wasm32"))]
+fn verify_download(bytes: &[u8], checksum_url: Option<&str>) -> Result<()> {
+    if bytes.is_empty() {
+        return Err(Error::Update("the downloaded file is empty".to_string()));
+    }
+    if !looks_like_executable(bytes) {
+        return Err(Error::Update(
+            "the download is not a native executable, so a redirect or error page was served instead"
+                .to_string(),
+        ));
+    }
+    let Some(url) = checksum_url else {
+        return Ok(());
+    };
+    let response = http_request(Method::Get, url, Duration::from_secs(30), 10)?;
+    if response.status != 200 {
+        return Err(Error::Update(format!(
+            "checksum download failed with status {}",
+            response.status
+        )));
+    }
+    let expected = parse_checksum(response.text()?).ok_or_else(|| {
+        Error::Update("the published checksum file has no sha256 line".to_string())
+    })?;
+    let actual = sha256_hex(bytes);
+    if actual != expected {
+        return Err(Error::Update(format!(
+            "checksum mismatch: the release publishes {expected}, the downloaded file is {actual}"
+        )));
+    }
+    Ok(())
+}
+
+/// Whether the first bytes are the header of a native executable.
+///
+/// Any of the three platforms' headers is accepted: the check is here to catch a
+/// body that is not a binary at all, not to police the target triple.
+#[cfg(not(target_arch = "wasm32"))]
+fn looks_like_executable(bytes: &[u8]) -> bool {
+    const MACHO: [&[u8]; 3] = [
+        &[0xcf, 0xfa, 0xed, 0xfe],
+        &[0xfe, 0xed, 0xfa, 0xcf],
+        &[0xca, 0xfe, 0xba, 0xbe],
+    ];
+    let head = bytes.get(0..4).unwrap_or(&[]);
+    bytes.starts_with(b"MZ") || bytes.starts_with(b"\x7fELF") || MACHO.contains(&head)
+}
+
+/// The sha256 of `bytes` as 64 lowercase hex characters.
+#[cfg(not(target_arch = "wasm32"))]
+fn sha256_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let digest = ring::digest::digest(&ring::digest::SHA256, bytes);
+    let mut out = String::with_capacity(64);
+    for byte in digest.as_ref() {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+/// The sha256 out of a `sha256sum` line, lowercased.
+///
+/// `sha256sum` writes `<hash>  <file>`; GitHub's own copies use the same shape,
+/// and a bare hash is accepted too.
+#[cfg(not(target_arch = "wasm32"))]
+fn parse_checksum(text: &str) -> Option<String> {
+    let hash: String = text
+        .lines()
+        .next()?
+        .chars()
+        .take_while(char::is_ascii_hexdigit)
+        .take(64)
+        .collect();
+    if hash.len() == 64 {
+        Some(hash.to_ascii_lowercase())
+    } else {
+        None
+    }
 }
 
 /// One downloadable file attached to a GitHub release.
@@ -1746,7 +1874,25 @@ pub enum UpdateCheck {
         latest: String,
         /// Binary matching this platform, when the release ships one.
         asset: Option<ReleaseAsset>,
+        /// URL of the `.sha256` file published next to that binary, when the
+        /// release ships one. The v4.0.0 Go-era aliases do not.
+        checksum: Option<String>,
     },
+}
+
+/// The URL of the `.sha256` file that belongs to `asset_name`, if the release
+/// publishes one.
+///
+/// CI writes a checksum next to every binary it builds. The Go-era alias names
+/// that v4.0.0 ships for 3.0.0 users were uploaded without one, so a missing
+/// checksum is a normal answer here and not an error.
+pub fn checksum_url_for(assets: &[ReleaseAsset], asset_name: &str) -> Option<String> {
+    let wanted = format!("{asset_name}.sha256");
+    assets
+        .iter()
+        .find(|candidate| candidate.name == wanted)
+        .map(|candidate| candidate.browser_download_url.clone())
+        .filter(|url| !url.is_empty())
 }
 
 /// Whether starting this build should announce itself with a notification.
@@ -2644,6 +2790,60 @@ mod tests {
             browser_download_url: String::new(),
         }])
         .is_none());
+    }
+
+    #[test]
+    fn checksum_files_are_found_next_to_their_binary() {
+        let binary = format!("PureLink-v9.9.9-{}", host_target());
+        let assets = vec![
+            ReleaseAsset {
+                name: "PureLink-v9.9.9-windows-amd64.exe".to_string(),
+                browser_download_url: "legacy".to_string(),
+            },
+            ReleaseAsset {
+                name: format!("{binary}.sha256"),
+                browser_download_url: "checksum".to_string(),
+            },
+        ];
+        assert_eq!(
+            checksum_url_for(&assets, &binary),
+            Some("checksum".to_string())
+        );
+        // The v4.0.0 Go-era aliases ship without a checksum of their own, and
+        // that has to be an answer, not a failure.
+        assert_eq!(
+            checksum_url_for(&assets, "PureLink-v9.9.9-windows-amd64.exe"),
+            None
+        );
+    }
+
+    #[test]
+    fn checksum_parsing_reads_a_sha256sum_line() {
+        let line =
+            "47A5E98DBA4DD3DF68E9D721714E94D81883ECC50845BD619007E0FF4E58AFBF  PureLink.exe\n";
+        assert_eq!(
+            parse_checksum(line).as_deref(),
+            Some("47a5e98dba4dd3df68e9d721714e94d81883ecc50845bd619007e0ff4e58afbf")
+        );
+        assert_eq!(parse_checksum("deadbeef  short.txt\n"), None);
+        assert_eq!(parse_checksum(""), None);
+    }
+
+    #[test]
+    fn a_download_has_to_be_an_executable() {
+        assert!(looks_like_executable(b"MZ\x90\x00"));
+        assert!(looks_like_executable(b"\x7fELF\x02\x01"));
+        assert!(looks_like_executable(&[0xcf, 0xfa, 0xed, 0xfe, 0x00, 0x00]));
+        assert!(!looks_like_executable(b"<!DOCTYPE html>"));
+        assert!(!looks_like_executable(b""));
+    }
+
+    #[test]
+    fn sha256_matches_the_known_vector() {
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
     }
 
     #[test]

@@ -1050,6 +1050,7 @@ dependencies = [
  "fs2",
  "png",
  "regex",
+ "ring",
  "rustls",
  "serde",
  "serde_json",

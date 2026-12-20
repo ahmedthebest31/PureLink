@@ -505,6 +505,7 @@ fn run_update(engine: &Engine, _options: &Options, action: &UpdateCommand) -> Re
             current,
             latest,
             asset,
+            checksum,
         } => {
             let asset = match asset {
                 Some(asset) => asset,
@@ -521,7 +522,7 @@ fn run_update(engine: &Engine, _options: &Options, action: &UpdateCommand) -> Re
                 return Ok(0);
             }
             let path = engine
-                .download_and_install(&asset.browser_download_url)
+                .download_and_install(&asset.browser_download_url, checksum.as_deref())
                 .map_err(|err| err.to_string())?;
             println!("installed {latest} at {}", path.display());
             println!("restart PureLink to run the new version");
@@ -1046,10 +1047,15 @@ fn spawn_update_check(engine: Arc<Engine>, sender: Sender<Notice>, silent: bool)
 }
 
 /// Spawn a worker that downloads and swaps in a release binary.
-fn spawn_install(engine: Arc<Engine>, sender: Sender<Notice>, url: String) {
+fn spawn_install(
+    engine: Arc<Engine>,
+    sender: Sender<Notice>,
+    url: String,
+    checksum: Option<String>,
+) {
     thread::spawn(move || {
         let result = engine
-            .download_and_install(&url)
+            .download_and_install(&url, checksum.as_deref())
             .map_err(|err| err.to_string());
         let _ = sender.send(Notice::Installed(result));
     });
@@ -1191,7 +1197,12 @@ fn show_notice(notice: Notice, engine: &Arc<Engine>, sender: &Sender<Notice>) ->
                         message("Update Error", &format!("Release {latest} was skipped."));
                     }
                 }
-                Ok(UpdateCheck::Available { latest, asset, .. }) => {
+                Ok(UpdateCheck::Available {
+                    latest,
+                    asset,
+                    checksum,
+                    ..
+                }) => {
                     let body = format!("Update {latest} is available.\nDo you want to download and install it now?");
                     if !confirm("Update Available", &body) {
                         let _ = engine.skip_version(&latest);
@@ -1202,6 +1213,7 @@ fn show_notice(notice: Notice, engine: &Arc<Engine>, sender: &Sender<Notice>) ->
                             Arc::clone(engine),
                             sender.clone(),
                             asset.browser_download_url,
+                            checksum,
                         ),
                         None => message(
                             "Update Error",
