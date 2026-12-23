@@ -1,11 +1,11 @@
 # PureLink 🚀
 
-[![Downloads](https://img.shields.io/github/downloads/ahmedthebest31/PureLink/total?style=flat-square&label=Downloads)](https://github.com/ahmedthebest31/PureLink/releases)
-[![GitHub stars](https://img.shields.io/github/stars/ahmedthebest31/PureLink?style=flat-square)](https://github.com/ahmedthebest31/PureLink/stargazers)
-[![License: GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-blue.svg)](LICENSE)
-![GitHub release (latest SemVer)](https://img.shields.io/github/v/release/ahmedthebest31/PureLink?label=Version&color=blue)
-![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-blue)
-![Rust](https://img.shields.io/badge/rust-2021%20edition-orange)
+[![Downloads: 2.2k](https://img.shields.io/github/downloads/ahmedthebest31/PureLink/total?style=flat-square&label=Downloads)](https://github.com/ahmedthebest31/PureLink/releases)
+[![stars: 9](https://img.shields.io/github/stars/ahmedthebest31/PureLink?style=flat-square)](https://github.com/ahmedthebest31/PureLink/stargazers)
+[![license: GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-blue.svg)](LICENSE)
+![Version: v4.0.0](https://img.shields.io/github/v/release/ahmedthebest31/PureLink?label=Version&color=blue)
+![platform: Windows | Linux | macOS](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-blue)
+![rust: 2021 edition](https://img.shields.io/badge/rust-2021%20edition-orange)
 
 The native privacy guard and clipboard cleaner for developers. A background daemon with a system tray interface on Windows, Linux and macOS, plus a library you can embed in your own tools.
 
