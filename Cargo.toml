@@ -1,6 +1,6 @@
 [package]
 name = "purelink"
-version = "4.0.1"
+version = "4.1.0"
 edition = "2021"
 rust-version = "1.92"
 authors = ["Ahmed <ahmedthebest31@users.noreply.github.com>"]
