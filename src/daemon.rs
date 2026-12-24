@@ -81,17 +81,32 @@ struct InstanceLock {
 
 /// What the copy holding the single-instance lock left behind for the next one.
 pub(crate) struct RunningCopy {
-    /// The executable the lock file names, when it names one.
-    pub(crate) exe: Option<PathBuf>,
+    /// The executable the owner file names, as far as it can be trusted.
+    pub(crate) owner: LockOwner,
     /// The settings folder both copies read.
     pub(crate) config_dir: PathBuf,
 }
 
+/// What the file beside the lock says about the copy that holds it.
+///
+/// Three states, because the message says something different for each and must
+/// never invent a path: nothing written at all, something written that cannot be
+/// believed, and a name.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum LockOwner {
+    /// No owner file: the running copy does not record itself.
+    NotRecorded,
+    /// The file is there but unreadable, empty, or not in the shape written here.
+    Unreadable,
+    /// The executable the owner named.
+    Named(PathBuf),
+}
+
 /// The copy that holds the lock, as the losing process can see it.
 ///
-/// Best effort by design: a copy that does not record itself - an older build,
-/// or a lock file someone emptied - still gives the settings folder back, and the
-/// caller says the path is unknown instead of inventing one.
+/// Best effort by design: a copy that does not record itself - an older build -
+/// still gives the settings folder back, and the caller says the path is unknown
+/// instead of inventing one.
 pub(crate) fn running_copy(options: &Options) -> Option<RunningCopy> {
     let engine = match &options.config_dir {
         Some(dir) => Engine::with_dir(dir.clone()),
@@ -99,37 +114,80 @@ pub(crate) fn running_copy(options: &Options) -> Option<RunningCopy> {
     }
     .ok()?;
     let config_dir = engine.config_path().parent()?.to_path_buf();
-    let exe = read_lock_owner(&config_dir.join(LOCK_FILE_NAME));
-    Some(RunningCopy { exe, config_dir })
+    let owner = read_lock_owner(&owner_path(&config_dir.join(LOCK_FILE_NAME)));
+    Some(RunningCopy { owner, config_dir })
 }
 
-/// The executable named in the lock file, if any.
-fn read_lock_owner(path: &Path) -> Option<PathBuf> {
-    let text = std::fs::read_to_string(path).ok()?;
-    text.lines()
-        .find_map(|line| line.strip_prefix("exe="))
-        .map(PathBuf::from)
+/// The file that names the copy holding the lock.
+///
+/// It sits beside the lock and is deliberately not the lock itself. The lock is
+/// held with `LockFileEx`, and Windows enforces a byte-range lock on reads, so the
+/// file the owner has locked cannot be read by the process that wants to name it -
+/// which is exactly the process that needs to. One file, one job.
+fn owner_path(lock: &Path) -> PathBuf {
+    let mut name = lock.as_os_str().to_os_string();
+    name.push(".owner");
+    PathBuf::from(name)
+}
+
+/// Read the owner file, and say what can be believed of it.
+fn read_lock_owner(path: &Path) -> LockOwner {
+    match std::fs::read_to_string(path) {
+        Ok(text) => parse_owner(&text),
+        // Nothing written: a copy that does not record itself.
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => LockOwner::NotRecorded,
+        // There but unreadable - another program holding it, a permission that
+        // changed under it - which is not the same as nothing written.
+        Err(_) => LockOwner::Unreadable,
+    }
+}
+
+/// Parse the owner file.
+///
+/// The shape is fixed and checked rather than searched: a `pid=` line holding
+/// digits, then an `exe=` line holding an absolute path. Anything else is
+/// [`LockOwner::Unreadable`] - a half-written file, a file another program owns, a
+/// file someone edited - because this name is shown to a person as the copy that
+/// is running, and a wrong path is worse than no path. Lines after the two are
+/// ignored, so a field can be added later without making every older file
+/// nonsense.
+pub(crate) fn parse_owner(text: &str) -> LockOwner {
+    let mut lines = text.lines();
+    let Some(pid) = lines.next().and_then(|line| line.strip_prefix("pid=")) else {
+        return LockOwner::Unreadable;
+    };
+    if pid.is_empty() || !pid.bytes().all(|byte| byte.is_ascii_digit()) {
+        return LockOwner::Unreadable;
+    }
+    let Some(exe) = lines.next().and_then(|line| line.strip_prefix("exe=")) else {
+        return LockOwner::Unreadable;
+    };
+    let path = PathBuf::from(exe);
+    if exe.is_empty() || !path.is_absolute() {
+        return LockOwner::Unreadable;
+    }
+    LockOwner::Named(path)
 }
 
 /// Record who holds the lock, so the next copy can name it.
 ///
-/// The file is open and locked before this runs, and writing through the handle
-/// that holds the lock is what its owner may do. Every failure is ignored: a copy
-/// that cannot say who it is still holds the lock, and the next one then reports
-/// the path as unknown rather than losing the rest of the message.
-fn record_lock_owner(file: &std::fs::File) {
-    use std::io::{Seek, SeekFrom, Write};
-    let mut handle = file;
+/// Written to the file beside the lock, which nobody locks, and truncated every
+/// time: a process that died must not leave a name behind that the next copy would
+/// believe. Every failure is ignored - a copy that cannot say who it is still holds
+/// the lock, and the next one then reports the path as unknown.
+fn record_lock_owner(lock_path: &Path) {
     let mut text = format!("pid={}\n", std::process::id());
     if let Ok(exe) = std::env::current_exe() {
         text.push_str("exe=");
         text.push_str(&exe.display().to_string());
         text.push('\n');
     }
-    let _ = handle.set_len(0);
-    let _ = handle.seek(SeekFrom::Start(0));
-    let _ = handle.write_all(text.as_bytes());
-    let _ = handle.flush();
+    let path = owner_path(lock_path);
+    if std::fs::write(&path, text).is_err() {
+        // A file left from the previous owner would name the wrong copy, so a
+        // write that failed takes it away rather than leaving it standing.
+        let _ = std::fs::remove_file(&path);
+    }
 }
 
 fn acquire_lock(engine: &Engine) -> Result<InstanceLock, String> {
@@ -148,7 +206,7 @@ fn acquire_lock(engine: &Engine) -> Result<InstanceLock, String> {
     let already_running = || ALREADY_RUNNING.to_string();
     if std::env::var_os(RESTART_ENV).is_none() {
         file.try_lock_exclusive().map_err(|_| already_running())?;
-        record_lock_owner(&file);
+        record_lock_owner(&path);
         return Ok(InstanceLock { file });
     }
 
@@ -158,7 +216,7 @@ fn acquire_lock(engine: &Engine) -> Result<InstanceLock, String> {
     loop {
         match file.try_lock_exclusive() {
             Ok(()) => {
-                record_lock_owner(&file);
+                record_lock_owner(&path);
                 return Ok(InstanceLock { file });
             }
             Err(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(100)),
@@ -2014,5 +2072,84 @@ mod tests {
         assert!(!is_wsl_path("/mnt/1/x"));
         assert!(!is_wsl_path("/media/c"));
         assert!(!is_wsl_path("C:/Users/ahmed"));
+    }
+
+    /// The owner file names a path to a person, so only the shape that is written
+    /// is believed: anything else has to come back as unreadable rather than as a
+    /// path the dialog would present as the copy that is running.
+    #[test]
+    fn the_owner_file_is_only_believed_in_the_shape_it_is_written() {
+        // Absolute on every host the tests run on, Windows included.
+        let exe = std::env::temp_dir().join("purelink.exe");
+        let exe = exe.display().to_string();
+
+        assert_eq!(
+            parse_owner(&format!("pid=4321\nexe={exe}\n")),
+            LockOwner::Named(PathBuf::from(&exe))
+        );
+        // A field added later is not a reason to stop believing the two here.
+        assert_eq!(
+            parse_owner(&format!("pid=4321\nexe={exe}\nsomething=else\n")),
+            LockOwner::Named(PathBuf::from(&exe))
+        );
+
+        // Every shape below is something the file could hold and must not turn
+        // into a path: empty, a stranger's text, no pid, no exe, a pid that is not
+        // a number, an empty path, a relative path, and the lines in the wrong
+        // order.
+        for nonsense in [
+            "".to_string(),
+            "hello\n".to_string(),
+            "pid=4321\n".to_string(),
+            format!("exe={exe}\n"),
+            format!("pid=abc\nexe={exe}\n"),
+            "pid=4321\nexe=\n".to_string(),
+            "pid=4321\nexe=relative/purelink.exe\n".to_string(),
+            format!("exe={exe}\npid=4321\n"),
+        ] {
+            assert_eq!(
+                parse_owner(&nonsense),
+                LockOwner::Unreadable,
+                "this should not have been believed: {nonsense:?}"
+            );
+        }
+    }
+
+    /// The pair round-trips, and the lock file itself is never written to.
+    #[test]
+    fn the_owner_file_is_written_beside_the_lock_and_read_back() {
+        let dir = std::env::temp_dir().join(format!("purelink-owner-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let lock = dir.join(LOCK_FILE_NAME);
+        // The lock is a file this test does not have to hold: only its name is
+        // used to place the owner file beside it.
+        let _ = std::fs::write(&lock, b"");
+
+        record_lock_owner(&lock);
+
+        assert_eq!(std::fs::read(&lock).expect("the lock file"), b"");
+        let owner = read_lock_owner(&owner_path(&lock));
+        assert_eq!(
+            owner,
+            LockOwner::Named(std::env::current_exe().expect("the test binary"))
+        );
+        // A second owner overwrites the first rather than leaving it behind.
+        record_lock_owner(&lock);
+        assert!(matches!(
+            read_lock_owner(&owner_path(&lock)),
+            LockOwner::Named(_)
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Nothing written and something unreadable are different answers.
+    #[test]
+    fn a_missing_owner_file_is_not_an_unreadable_one() {
+        let dir = std::env::temp_dir().join(format!("purelink-owner-none-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let missing = dir.join("purelink.lock.owner");
+        assert_eq!(read_lock_owner(&missing), LockOwner::NotRecorded);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

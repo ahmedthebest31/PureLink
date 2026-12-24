@@ -487,63 +487,93 @@ pub(crate) fn spawn_detached(command: &mut ProcessCommand) -> bool {
 }
 
 /// Open a file or URL with the platform handler.
+///
+/// The helper is spawned and forgotten, so a helper that could not be started
+/// used to fail in silence: "Open Config File", "Open Project Page" and "View
+/// Release Notes" then looked like a dead click, with nothing on screen to say
+/// why. The failure is reported the way every other tray tool reports one.
 pub(crate) fn open_target(target: &str) {
     #[cfg(target_os = "windows")]
-    {
-        spawn_detached(quiet_command("cmd").args(["/c", "start", "", target]));
-    }
+    let started = spawn_detached(quiet_command("cmd").args(["/c", "start", "", target]));
     #[cfg(target_os = "macos")]
-    {
-        spawn_detached(quiet_command("open").arg(target));
-    }
+    let started = spawn_detached(quiet_command("open").arg(target));
     #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        spawn_detached(quiet_command("xdg-open").arg(target));
+    let started = spawn_detached(quiet_command("xdg-open").arg(target));
+
+    if !started {
+        message_error(
+            "PureLink",
+            &format!(
+                "Could not open {target}.\n\nThe helper that opens links and files could not be started, so open it by hand."
+            ),
+        );
     }
 }
 
-/// Modal information dialog.
+/// Modal information dialog, shown without holding the caller's thread.
 pub(crate) fn message(title: &str, body: &str) {
     #[cfg(target_os = "windows")]
-    {
-        show_windows_message(title, body, Dialog::Info);
-    }
+    show_on_a_thread(title, body, Dialog::Info);
     #[cfg(not(target_os = "windows"))]
-    {
-        // The dialog helper below blocks until the box is dismissed, and the
-        // daemon calls this from the loop that watches the clipboard and pumps
-        // the menu: an open notice used to stop cleaning and queue every menu
-        // click behind it. It runs on a thread of its own instead.
-        //
-        // Windows stays synchronous: MessageBoxW pumps this thread's messages
-        // itself, so the tray keeps working while the box is up.
-        // A zenity that hangs on a broken display would otherwise leave a thread
-        // behind for every notice, for the life of the process. Four boxes at once
-        // is more than a person can read; beyond that the console gets the message.
-        static OPEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        if OPEN.load(Ordering::Relaxed) >= 4 {
-            // A tray app started at login has no console to read, and the case the
-            // cap exists for - a dialog helper hanging on a broken display - is
-            // exactly when nobody is looking at stderr. The overflow goes to the
-            // notification daemon instead.
-            notify_quietly(title, body);
-            return;
-        }
-        OPEN.fetch_add(1, Ordering::Relaxed);
-        let title = title.to_string();
-        let body = body.to_string();
-        thread::spawn(move || {
-            /// Gives the slot back however the dialog ends.
-            struct Slot;
-            impl Drop for Slot {
-                fn drop(&mut self) {
-                    OPEN.fetch_sub(1, Ordering::Relaxed);
-                }
-            }
-            let _slot = Slot;
-            show_unix_message(&title, &body);
-        });
+    unix_message(title, body);
+}
+
+/// Show a Windows box on a thread of its own.
+///
+/// MessageBoxW pumps this thread's messages, so the tray kept answering while a
+/// box was open - but the thread that pumps it is also the thread that reads the
+/// clipboard, so every copy made with a box on screen went uncleaned until
+/// somebody dismissed it, and a box left open overnight stopped cleaning for the
+/// night. A notice is not worth that: the box moves to a thread of its own and
+/// the watcher keeps watching.
+///
+/// The box still belongs to the tray window, so Windows disables that window
+/// while the box is open - which is what happened before too, except that the
+/// window was not pumping at all while the loop sat inside the dialog.
+#[cfg(target_os = "windows")]
+fn show_on_a_thread(title: &str, body: &str, kind: Dialog) {
+    let title = title.to_string();
+    let body = body.to_string();
+    thread::spawn(move || {
+        show_windows_message(&title, &body, kind);
+    });
+}
+
+/// The Unix half of [`message`]: a helper process, on a thread of its own.
+#[cfg(not(target_os = "windows"))]
+fn unix_message(title: &str, body: &str) {
+    // The dialog helper below blocks until the box is dismissed, and the daemon
+    // calls this from the loop that watches the clipboard and pumps the menu: an
+    // open notice used to stop cleaning and queue every menu click behind it. It
+    // runs on a thread of its own instead.
+    //
+    // A zenity that hangs on a broken display would otherwise leave a thread
+    // behind for every notice, for the life of the process. Four boxes at once is
+    // more than a person can read; beyond that the notification daemon gets the
+    // message.
+    static OPEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    if OPEN.load(Ordering::Relaxed) >= 4 {
+        // A tray app started at login has no console to read, and the case the cap
+        // exists for - a dialog helper hanging on a broken display - is exactly
+        // when nobody is looking at stderr. The overflow goes to the notification
+        // daemon instead.
+        notify_quietly(title, body);
+        return;
     }
+    OPEN.fetch_add(1, Ordering::Relaxed);
+    let title = title.to_string();
+    let body = body.to_string();
+    thread::spawn(move || {
+        /// Gives the slot back however the dialog ends.
+        struct Slot;
+        impl Drop for Slot {
+            fn drop(&mut self) {
+                OPEN.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+        let _slot = Slot;
+        show_unix_message(&title, &body);
+    });
 }
 
 /// Say something as a desktop notification, without a dialog and without a thread
@@ -608,14 +638,12 @@ fn show_unix_message(title: &str, body: &str) {
 /// Modal error dialog: the same box with the error icon.
 pub(crate) fn message_error(title: &str, body: &str) {
     #[cfg(target_os = "windows")]
-    {
-        show_windows_message(title, body, Dialog::Error);
-    }
+    show_on_a_thread(title, body, Dialog::Error);
     #[cfg(not(target_os = "windows"))]
     {
         // The other platforms pick their icon from the call itself, so the same
         // dialog carries the error text.
-        message(title, body);
+        unix_message(title, body);
     }
 }
 
@@ -817,5 +845,17 @@ mod tests {
         assert!(!handle_survives(&arboard::Error::Unknown {
             description: "X11 server connection timed out because it was unreachable".to_string(),
         }));
+    }
+
+    /// A helper that cannot be started is reported.
+    ///
+    /// `open_target` is the caller that matters: a click on "Open Config File",
+    /// "Open Project Page" or "View Release Notes" did nothing at all when its
+    /// helper was missing, because the result of the spawn was thrown away.
+    #[test]
+    fn a_helper_that_cannot_start_is_reported() {
+        assert!(!spawn_detached(&mut quiet_command(
+            "/nonexistent/purelink-helper"
+        )));
     }
 }
