@@ -118,6 +118,12 @@ Linux needs no GTK or appindicator packages: the tray talks to the StatusNotifie
 winget install AhmedSamy.PureLink
 ```
 
+### Homebrew
+
+```sh
+brew install ahmedthebest31/tap/purelink
+```
+
 ---
 
 ## Usage
