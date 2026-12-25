@@ -1,0 +1,23 @@
+name: Install commands
+
+# Keeps the install commands in this README in step with the release that is
+# actually out and with the package managers that actually publish the project:
+# a new Homebrew formula or winget package shows up here on its own, and a
+# version written into a command follows the release. The work is done by the
+# shared workflow in ahmedthebest31/.github; this file only calls it. It opens a
+# pull request and never pushes to main, so nothing changes without a review.
+
+on:
+  release:
+    types: [published]
+  schedule:
+    - cron: "43 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  install-commands:
+    uses: ahmedthebest31/.github/.github/workflows/update-install-commands.yml@main
