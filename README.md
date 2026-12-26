@@ -13,6 +13,22 @@ PureLink watches the clipboard, strips tracking parameters from links, rewrites 
 
 ---
 
+## 📥 Download & install
+
+Windows:
+
+```powershell
+winget install AhmedSamy.PureLink
+```
+
+On macOS, Intel / Apple Silicon:
+
+```sh
+brew install ahmedthebest31/tap/purelink
+```
+
+---
+
 ## Why Rust
 
 PureLink started as a Go program with the logic wired into the desktop app. Every feature then had to be written twice: once here and once in the Kotlin Android app. The core lives in `src/lib.rs` as a Rust library now, and the desktop binary is one consumer of it.
@@ -86,15 +102,6 @@ The Go implementation is not lost: it is preserved on the `legacy-go` branch and
 
 ## Installation
 
-### From source
-
-```sh
-cargo build --release      # target/release/purelink
-cargo install --path .     # or install it on your PATH
-```
-
-### Pre-built binaries
-
 Every release ships one binary per platform plus a `.sha256` checksum:
 
 | Platform | Asset |
@@ -104,24 +111,43 @@ Every release ships one binary per platform plus a `.sha256` checksum:
 | macOS Intel | `PureLink-<version>-x86_64-apple-darwin` |
 | macOS Apple Silicon | `PureLink-<version>-aarch64-apple-darwin` |
 
-Download from the [releases page](https://github.com/ahmedthebest31/PureLink/releases), verify the checksum, make it executable on Linux/macOS (`chmod +x`) and run it.
+### Windows
+
+Windows installs it through winget:
+
+```powershell
+winget install AhmedSamy.PureLink
+```
+
+Or download `PureLink-<version>-x86_64-pc-windows-msvc.exe` from the [releases page](https://github.com/ahmedthebest31/PureLink/releases), check it against its `.sha256` and run it.
+
+### macOS
+
+macOS installs it through Homebrew:
+
+```sh
+brew install ahmedthebest31/tap/purelink
+```
+
+One command covers both architectures: Homebrew picks the Apple Silicon or the Intel build for the Mac it runs on, and `brew upgrade purelink` updates it afterwards.
+
+Or download the binary for your Mac from the releases page, check it against its `.sha256`, make it executable (`chmod +x`) and run it.
 
 macOS refuses an unsigned binary on the first launch, and the old workaround no longer works: macOS 15 (Sequoia) removed the right-click **Open** shortcut. Double-click the file, let macOS block it, then open **System Settings → Privacy & Security**, scroll to the Security section and press **Open Anyway**, and confirm. From a terminal, `xattr -d com.apple.quarantine ./purelink` still clears the flag.
 
 These builds are not signed and not notarised, which needs a paid Apple Developer account; until then every macOS user goes through that dialog once per download.
 
+### Linux
+
+Linux is by hand: download `PureLink-<version>-x86_64-unknown-linux-gnu` from the releases page, check it against its `.sha256`, make it executable (`chmod +x`) and run it. There is no package entry and no AppImage; it is one file.
+
 Linux needs no GTK or appindicator packages: the tray talks to the StatusNotifierItem D-Bus interface directly.
 
-### Windows Package Manager
+### From source
 
 ```sh
-winget install AhmedSamy.PureLink
-```
-
-### Homebrew
-
-```sh
-brew install ahmedthebest31/tap/purelink
+cargo build --release      # target/release/purelink
+cargo install --path .     # or install it on your PATH
 ```
 
 ---
