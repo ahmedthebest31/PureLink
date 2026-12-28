@@ -1,9 +1,9 @@
 # PureLink 🚀
 
-[![Downloads: 2.2k](https://img.shields.io/github/downloads/ahmedthebest31/PureLink/total?style=flat-square&label=Downloads)](https://github.com/ahmedthebest31/PureLink/releases)
+[![Downloads: 2.5k](https://img.shields.io/github/downloads/ahmedthebest31/PureLink/total?style=flat-square&label=Downloads)](https://github.com/ahmedthebest31/PureLink/releases)
 [![stars: 9](https://img.shields.io/github/stars/ahmedthebest31/PureLink?style=flat-square)](https://github.com/ahmedthebest31/PureLink/stargazers)
 [![license: GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-blue.svg)](LICENSE)
-![Version: v4.0.0](https://img.shields.io/github/v/release/ahmedthebest31/PureLink?label=Version&color=blue)
+![Version: v4.1.0](https://img.shields.io/github/v/release/ahmedthebest31/PureLink?label=Version&color=blue)
 ![platform: Windows | Linux | macOS](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-blue)
 ![rust: 2021 edition](https://img.shields.io/badge/rust-2021%20edition-orange)
 
