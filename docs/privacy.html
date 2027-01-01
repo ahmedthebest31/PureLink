@@ -1,0 +1,155 @@
+<!DOCTYPE html>
+<html lang="en" dir="ltr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PureLink privacy policy</title>
+<meta name="description" content="What PureLink stores on your computer, the five requests it can make, and how to remove it. No account, no analytics, no telemetry.">
+<link rel="icon" href="icon.png">
+<link rel="stylesheet" href="style.css?v=20270101">
+</head>
+<body>
+
+<a class="skip" href="#main">Skip to content</a>
+
+<header class="top">
+  <div class="wrap top-inner">
+    <a class="wordmark" href="index.html">
+      <img src="icon.png" alt="" width="30" height="30">
+      <span class="name">PureLink</span>
+    </a>
+    <nav class="top-nav" aria-label="Sections">
+      <a href="index.html">The program</a>
+      <a href="https://github.com/ahmedthebest31/PureLink">GitHub</a>
+    </nav>
+  </div>
+</header>
+
+<main id="main">
+  <div class="wrap policy">
+
+    <h1>PureLink privacy policy</h1>
+
+    <p class="lede">PureLink is a tray program that cleans links on your clipboard. It has no account, no
+      sign-in, no analytics and no server of its own. This page lists what it keeps on your computer and
+      every request it can make over the internet, so you can check it against the source.</p>
+
+    <p class="updated">Last updated: 1 January 2027</p>
+
+    <section aria-labelledby="leaves">
+      <h2 id="leaves">What leaves your computer</h2>
+      <p>Five things, and only these:</p>
+      <ul>
+        <li><strong>The short link itself, to the shortener's own host.</strong> Only when Unshorten Links
+          is switched on: a link on <code>bit.ly</code>, <code>t.co</code>, <code>tinyurl.com</code> or one
+          of the other known shorteners has to be sent there to be resolved. PureLink takes one redirect
+          hop and does not download the page behind it. An ordinary link is never fetched.</li>
+        <li><strong>The rules file</strong>, from <code>raw.githubusercontent.com</code>, every seven days,
+          and once at startup when that deadline has already passed. It is the list of tracking parameter
+          names. Nothing about you is sent with it.</li>
+        <li><strong>One request to <code>api.github.com</code></strong> at startup, asking for the latest
+          release, so the tray can tell you when a newer version exists.</li>
+        <li><strong>That release's checksum file</strong>, and</li>
+        <li><strong>the new binary</strong>, both fetched from the address the release request returned,
+          and only when you accept the update it offers.</li>
+      </ul>
+      <p>Nothing else is sent anywhere. The links being cleaned, the history, the ignore list and your
+        settings never leave the machine. There is no analytics, no crash reporting, no advertising and no
+        account.</p>
+    </section>
+
+    <section aria-labelledby="stored">
+      <h2 id="stored">What is stored on your computer</h2>
+      <p>Everything lives in one folder: <code>%APPDATA%\PureLink</code> on Windows,
+        <code>~/Library/Application Support/PureLink</code> on macOS, and
+        <code>~/.config/PureLink</code> on Linux (or under <code>$XDG_CONFIG_HOME</code> when that is set).
+        You can point it somewhere else with <code>--config-dir</code>.</p>
+      <ul>
+        <li><strong><code>purelink_config.json</code></strong> holds your settings (unshortening, WSL path
+          mode, cloud links, YouTube Shorts, the sound, clipboard commands), a lifetime counter of how many
+          links have been cleaned, the last five cleaned links so you can put one back on the clipboard, your
+          ignore list, any extra parameters you added, and which release you have already seen or skipped.</li>
+        <li><strong><code>rules.json</code></strong> is the tracking-parameter list the program downloaded,
+          so the rules survive without the internet.</li>
+        <li><strong><code>purelink.lock</code></strong> is a lock file that stops a second copy running.</li>
+      </ul>
+      <p>If you turn on Run on Startup, one entry is added outside that folder: a value under
+        <code>HKCU\Software\Microsoft\Windows\CurrentVersion\Run</code> on Windows, a launchd agent in
+        <code>~/Library/LaunchAgents</code> on macOS, or a desktop entry in <code>~/.config/autostart</code>
+        on Linux. Turning it off again removes it.</p>
+      <p>An update leaves a temporary copy of the new binary beside the old one while it is being checked,
+        and keeps the previous binary as <code>.old</code> until the next start, when it is deleted.</p>
+    </section>
+
+    <section aria-labelledby="clipboard">
+      <h2 id="clipboard">The clipboard</h2>
+      <p>PureLink reads the clipboard every half second and acts only when the text has changed since the
+        last time it looked. Text it can clean is rewritten and the clean version is put back on the
+        clipboard; anything else is left exactly as it is, and text that has not changed is never touched
+        again.</p>
+      <p>The last five cleaned links are kept in the config file so the menu can offer them. Clear Data and
+        History in the tray empties the counter and the history. Pause Protection stops the clipboard
+        reading entirely until you turn it back on.</p>
+      <p>The Android app is a separate program with its own policy: it keeps its own short history on the
+        phone and downloads the same rules list, and that is all.</p>
+    </section>
+
+    <section aria-labelledby="permissions">
+      <h2 id="permissions">Permissions</h2>
+      <ul>
+        <li><strong>No administrator rights</strong> are needed on any platform, and the winget install does
+          not ask for elevation.</li>
+        <li><strong>macOS</strong> stops an unnotarized binary the first time it runs. You allow it once in
+          System Settings, Privacy &amp; Security, with Open Anyway. PureLink asks for no other macOS
+          permission.</li>
+        <li><strong>Linux</strong> needs no special group and no udev rule. The tray speaks to the desktop
+          over D-Bus.</li>
+      </ul>
+    </section>
+
+    <section aria-labelledby="remove">
+      <h2 id="remove">Removing it</h2>
+      <ul>
+        <li><strong>Any platform:</strong> quit PureLink from the tray menu, switch Run on Startup off
+          first, then delete the program file and the config folder named above. That removes the settings,
+          the history, the counter and the downloaded rules.</li>
+        <li><strong>Windows with winget:</strong> <code>winget uninstall AhmedSamy.PureLink</code> removes
+          the program; delete <code>%APPDATA%\PureLink</code> afterwards.</li>
+        <li><strong>macOS with Homebrew:</strong> <code>brew uninstall purelink</code> removes the binary,
+          and the config folder and the launchd agent go with the steps above.</li>
+      </ul>
+    </section>
+
+    <section aria-labelledby="code">
+      <h2 id="code">Reading the code</h2>
+      <p>PureLink is open source under GPL-3.0, so everything on this page can be checked in the source:
+        <code>src/config.rs</code> for what is saved and where, <code>src/updater.rs</code> for the release
+        request, <code>src/rules.rs</code> for the rules download, <code>src/autostart.rs</code> for the
+        startup entry, and <code>src/engine.rs</code> for the cleaning itself.</p>
+      <p><a href="https://github.com/ahmedthebest31/PureLink">github.com/ahmedthebest31/PureLink</a></p>
+      <p>Questions: open an issue at
+        <a href="https://github.com/ahmedthebest31/PureLink/issues">github.com/ahmedthebest31/PureLink/issues</a>.</p>
+    </section>
+
+    <p class="back"><a href="index.html">Back to the PureLink page</a></p>
+
+  </div>
+</main>
+
+<footer class="bottom">
+  <div class="wrap bottom-inner">
+    <p class="credit">PureLink 4.1.0, created by Ahmed Samy (@ahmedthebest31).</p>
+    <p class="credit">GNU General Public License v3.0.
+      <a href="https://github.com/ahmedthebest31/PureLink/blob/main/LICENSE">Read the licence</a>.</p>
+    <p class="credit">
+      <a href="privacy.html">Privacy policy</a>
+      <span aria-hidden="true">·</span>
+      <a href="https://github.com/ahmedthebest31/PureLink">Source on GitHub</a>
+      <span aria-hidden="true">·</span>
+      <a href="https://github.com/ahmedthebest31/PureLink/issues">Report a problem</a>
+    </p>
+  </div>
+</footer>
+
+</body>
+</html>

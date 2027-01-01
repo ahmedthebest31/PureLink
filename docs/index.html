@@ -1,0 +1,275 @@
+<!DOCTYPE html>
+<html lang="en" dir="ltr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PureLink 4.1.0: cleans the links you copy</title>
+<meta name="description" content="PureLink watches the clipboard and strips the tracking out of every link you copy, on Windows, macOS and Linux. Free, open source, GPL-3.0. Also on Android.">
+<link rel="icon" href="icon.png">
+<link rel="stylesheet" href="style.css?v=20270101">
+</head>
+<body>
+
+<a class="skip" href="#main">Skip to content</a>
+
+<header class="top">
+  <div class="wrap top-inner">
+    <a class="wordmark" href="index.html">
+      <img src="icon.png" alt="" width="30" height="30">
+      <span class="name">PureLink</span>
+    </a>
+    <nav class="top-nav" aria-label="Sections">
+      <a href="#get">Download</a>
+      <a href="#android">Android</a>
+      <a href="https://github.com/ahmedthebest31/PureLink">GitHub</a>
+    </nav>
+  </div>
+</header>
+
+<main id="main">
+  <div class="wrap">
+
+    <section class="hero" aria-labelledby="title">
+      <img class="hero-icon" src="icon.png" alt="" width="96" height="96">
+      <p class="kicker">PureLink 4.1.0 for Windows, macOS and Linux</p>
+      <h1 id="title">Every link you copy, cleaned before you paste it.</h1>
+      <p class="lede">PureLink sits in the tray and watches the clipboard. The moment you copy a link, it
+        takes out the tracking code that follows you around, straightens out wrapped and shortened links,
+        and puts the clean address back on your clipboard. Nothing to click, and nothing to remember.</p>
+
+      <p class="actions">
+        <a class="btn btn-primary" href="https://github.com/ahmedthebest31/PureLink/releases/download/v4.1.0/PureLink-v4.1.0-x86_64-pc-windows-msvc.exe">Download for Windows (exe, 2.4 MB)</a>
+        <a class="btn btn-ghost" href="#android">Get it for Android</a>
+      </p>
+
+      <p class="cmd-line">Or install it from the command line:
+        <code>winget install AhmedSamy.PureLink</code></p>
+
+      <ul class="facts">
+        <li><span class="num">66</span><span class="label">tracking parameters removed, plus every
+          <code>utm_</code> and <code>hsa_</code> name</span></li>
+        <li><span class="num">0</span><span class="label">accounts, analytics or telemetry</span></li>
+        <li id="downloads-fact" hidden><span class="num" id="downloads-num"></span><span class="label">downloads
+          so far</span></li>
+      </ul>
+    </section>
+
+    <section class="demo" aria-labelledby="demo-title">
+      <h2 id="demo-title">What happens when you copy a link</h2>
+
+      <div class="demo-row">
+        <p class="demo-label">You copy</p>
+        <p class="demo-url">https://example.com/article?id=42<s>&amp;utm_source=newsletter&amp;utm_medium=email&amp;fbclid=IwAR9x</s></p>
+      </div>
+
+      <div class="demo-row demo-after">
+        <p class="demo-label">You paste</p>
+        <p class="demo-url">https://example.com/article?id=42</p>
+      </div>
+
+      <p class="demo-note">The struck-out part is tracking code. It tells the site where you came from, and
+        it follows the link into whatever you paste it into. PureLink removes it before you ever see it,
+        and the address that matters stays exactly as it was.</p>
+    </section>
+
+    <section id="get" aria-labelledby="get-title">
+      <h2 id="get-title">Download and install</h2>
+
+      <div class="platforms">
+
+        <article class="platform" aria-labelledby="win">
+          <h3 id="win">Windows</h3>
+          <p class="req">Windows 10 or 11, 64-bit. One file, no installer.</p>
+          <p class="cmd"><code>winget install AhmedSamy.PureLink</code></p>
+          <p>Or download
+            <a href="https://github.com/ahmedthebest31/PureLink/releases/download/v4.1.0/PureLink-v4.1.0-x86_64-pc-windows-msvc.exe">PureLink-v4.1.0-x86_64-pc-windows-msvc.exe</a>
+            (2.4 MB), check it against the
+            <a href="https://github.com/ahmedthebest31/PureLink/releases/download/v4.1.0/PureLink-v4.1.0-x86_64-pc-windows-msvc.exe.sha256">published
+            checksum</a> if you like, and run it. It starts in the tray, and it can start with Windows if
+            you switch that on in the menu.</p>
+        </article>
+
+        <article class="platform" aria-labelledby="mac">
+          <h3 id="mac">macOS</h3>
+          <p class="req">macOS on Intel or Apple Silicon.</p>
+          <p class="cmd"><code>brew install ahmedthebest31/tap/purelink</code></p>
+          <p>One command covers both kinds of Mac, and <code>brew upgrade purelink</code> updates it later.
+            Without Homebrew, download the
+            <a href="https://github.com/ahmedthebest31/PureLink/releases/latest">binary for your Mac</a>,
+            make it executable with <code>chmod +x</code> and run it. The builds are not notarized, so the
+            first launch is stopped once: open System Settings, Privacy &amp; Security, and press
+            <strong>Open Anyway</strong>.</p>
+        </article>
+
+        <article class="platform" aria-labelledby="linux">
+          <h3 id="linux">Linux</h3>
+          <p class="req">A 64-bit binary, nothing else.</p>
+          <p class="cmd"><code>chmod +x PureLink-v4.1.0-x86_64-unknown-linux-gnu</code></p>
+          <p>Download
+            <a href="https://github.com/ahmedthebest31/PureLink/releases/download/v4.1.0/PureLink-v4.1.0-x86_64-unknown-linux-gnu">PureLink-v4.1.0-x86_64-unknown-linux-gnu</a>,
+            make it executable and run it. There is no package entry and no AppImage, and the tray talks to
+            the desktop over D-Bus, so it needs no GTK or appindicator packages.</p>
+        </article>
+
+      </div>
+
+      <p class="note">Every build and its checksum is on the
+        <a href="https://github.com/ahmedthebest31/PureLink/releases/latest">releases page</a>, and the
+        source is at <a href="https://github.com/ahmedthebest31/PureLink">github.com/ahmedthebest31/PureLink</a>.</p>
+    </section>
+
+    <section id="android" class="android" aria-labelledby="android-title">
+      <div class="android-text">
+        <h2 id="android-title">PureLink for Android</h2>
+        <p>The same cleaning on your phone. Share a link to PureLink and it comes back clean, or let it
+          clean what you copy, turn it on from the Quick Settings tile, or select text in any app and use
+          the action menu. It works with TalkBack, it keeps its own short history on the phone, and it
+          collects nothing.</p>
+        <p class="android-actions">
+          <a class="btn btn-primary" href="https://play.google.com/store/apps/details?id=com.ahmedsamy.purelink">Get it on Google Play</a>
+          <a class="btn btn-ghost" href="https://apt.izzysoft.de/fdroid/index/apk/com.ahmedsamy.purelink">Get it from IzzyOnDroid</a>
+        </p>
+        <p class="note">The Android app is free and open source too:
+          <a href="https://github.com/ahmedthebest31/PureLink-Android">github.com/ahmedthebest31/PureLink-Android</a>.</p>
+      </div>
+      <img class="android-icon" src="icon.png" alt="" width="120" height="120">
+    </section>
+
+    <section aria-labelledby="cleans">
+      <h2 id="cleans">What it cleans</h2>
+      <ul class="features">
+        <li><h3>Tracking parameters</h3><p>The names in its rules file, 66 of them, plus every parameter
+          that starts with <code>utm_</code> or <code>hsa_</code>: <code>fbclid</code>, <code>gclid</code>,
+          <code>msclkid</code>, <code>igshid</code>, <code>srsltid</code> and the rest. Matching ignores
+          case, so <code>UTM_Source</code> goes too.</p></li>
+        <li><h3>Redirect wrappers</h3><p>A <code>google.com/url?q=</code>, <code>l.facebook.com/l.php?u=</code>,
+          <code>out.reddit.com</code>, <code>youtube.com/redirect</code> or <code>l.instagram.com</code>
+          link becomes the address it was hiding, cleaned.</p></li>
+        <li><h3>Shortened links</h3><p>One hop for the known shorteners, <code>bit.ly</code>,
+          <code>t.co</code>, <code>tinyurl.com</code> and 25 more, without downloading the page behind
+          them. Off unless you switch it on.</p></li>
+        <li><h3>Cloud share links</h3><p>A Dropbox share link becomes a direct download with
+          <code>?dl=1</code>, and a Google Drive <code>view</code> link becomes
+          <code>uc?export=download</code>.</p></li>
+        <li><h3>YouTube Shorts</h3><p><code>/shorts/&lt;id&gt;</code> becomes a normal
+          <code>/watch?v=&lt;id&gt;</code> link.</p></li>
+        <li><h3>Fragments and paths</h3><p>Tracking pairs after the <code>#</code>, and Amazon-style
+          <code>/ref=</code> path segments, are removed as well.</p></li>
+        <li><h3>Windows paths for WSL</h3><p>Copy <code>C:\Projects</code> and paste
+          <code>/mnt/c/Projects</code>. On all the time, or just for one copy from the menu.</p></li>
+        <li><h3>Your own rules</h3><p>Add parameters of your own with <code>purelink config set
+          extra_blocklist</code>, and they survive every rules update.</p></li>
+      </ul>
+    </section>
+
+    <section aria-labelledby="tools">
+      <h2 id="tools">Developer tools, from the tray</h2>
+      <p>Small jobs you would otherwise open a website for, all done on your own machine.</p>
+      <ul class="tools">
+        <li>Base64 encode and decode</li>
+        <li>A v4 UUID, copied straight away</li>
+        <li>URL encode and decode</li>
+        <li>Format JSON, keys sorted</li>
+        <li>A Unix timestamp</li>
+        <li>Decode a JWT payload</li>
+        <li>Convert a number to a WhatsApp link</li>
+        <li>Convert a username to a Telegram link</li>
+      </ul>
+
+      <h3 class="sub">Smart commands</h3>
+      <p>Type one of these on the clipboard and PureLink rewrites it in place. They work on the clipboard,
+        through <code>purelink clean</code>, or with <code>purelink command</code>.</p>
+      <table class="keys">
+        <caption class="sr-only">PureLink clipboard commands</caption>
+        <thead>
+          <tr><th scope="col">Type this</th><th scope="col">You get</th></tr>
+        </thead>
+        <tbody>
+          <tr><th scope="row"><code>!wa +1 555 010 9999</code></th><td>A WhatsApp link for that number</td></tr>
+          <tr><th scope="row"><code>!tg @name</code></th><td>A Telegram link</td></tr>
+          <tr><th scope="row"><code>!b64e hello</code></th><td>Base64 encoded text</td></tr>
+          <tr><th scope="row"><code>!b64d aGVsbG8=</code></th><td>Base64 decoded text</td></tr>
+          <tr><th scope="row"><code>!uuid</code></th><td>A new v4 UUID</td></tr>
+          <tr><th scope="row"><code>!upper</code>, <code>!lower</code>, <code>!capitalize</code></th><td>The same text, recased</td></tr>
+          <tr><th scope="row"><code>!reverse</code>, <code>!trim</code></th><td>The text reversed, or its spacing collapsed</td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section aria-labelledby="faq">
+      <h2 id="faq">Questions</h2>
+
+      <details>
+        <summary>What does PureLink send over the internet?</summary>
+        <p>Very little, and only these: the shortener's own host when you turn unshortening on, because the
+          link has to be sent there to be resolved; the rules file from GitHub every seven days; a request
+          to GitHub for the latest release when the program starts; and, only if you accept an update, that
+          release's checksum file and its binary. The links you clean, your history and your ignore list
+          never leave your computer. The <a href="privacy.html">privacy page</a> has the exact list.</p>
+      </details>
+
+      <details>
+        <summary>Does it read everything I copy?</summary>
+        <p>It looks at the clipboard every half second, and it acts only when the text has changed since
+          the last time it looked. Only a link it can clean is rewritten; anything else is left exactly as
+          it is. Text that never changes is never touched twice.</p>
+      </details>
+
+      <details>
+        <summary>Where does my history go?</summary>
+        <p>The last five cleaned links stay in a file on your own computer, so you can put one back on the
+          clipboard from the menu. Clear Data and History in the tray empties it.</p>
+      </details>
+
+      <details>
+        <summary>A link broke after cleaning. What now?</summary>
+        <p>That is what the ignore list is for: add the site's host to <code>ignore_list</code> in the
+          config file, and links from it are returned completely untouched. Pause Protection in the tray
+          stops the cleaning entirely until you turn it back on.</p>
+      </details>
+
+      <details>
+        <summary>Does it need administrator rights?</summary>
+        <p>No. It runs as your user, it lives in the tray, and the Windows install through winget needs no
+          elevation.</p>
+      </details>
+
+      <details>
+        <summary>Does this page track me?</summary>
+        <p>No analytics, no cookies, no third-party request. The page fetches one small file from its own
+          address to show the download count, and that is all.</p>
+      </details>
+    </section>
+
+  </div>
+</main>
+
+<footer class="bottom">
+  <div class="wrap bottom-inner">
+    <p class="credit">PureLink 4.1.0, created by Ahmed Samy (@ahmedthebest31).</p>
+    <p class="credit">GNU General Public License v3.0.
+      <a href="https://github.com/ahmedthebest31/PureLink/blob/main/LICENSE">Read the licence</a>.</p>
+    <p class="credit">
+      <a href="privacy.html">Privacy policy</a>
+      <span aria-hidden="true">·</span>
+      <a href="https://github.com/ahmedthebest31/PureLink">Source on GitHub</a>
+      <span aria-hidden="true">·</span>
+      <a href="https://github.com/ahmedthebest31/PureLink/issues">Report a problem</a>
+    </p>
+  </div>
+</footer>
+
+<script>
+// The download count is a file this repository's own workflow refreshes from the
+// GitHub API. With no releases, or no file, the line stays hidden.
+fetch('downloads.json', { cache: 'no-store' })
+  .then(function (r) { return r.ok ? r.json() : null; })
+  .then(function (d) {
+    if (!d || !d.total) return;
+    document.getElementById('downloads-num').textContent = Number(d.total).toLocaleString('en-US');
+    document.getElementById('downloads-fact').hidden = false;
+  })
+  .catch(function () {});
+</script>
+</body>
+</html>

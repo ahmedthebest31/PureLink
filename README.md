@@ -11,6 +11,9 @@ The native privacy guard and clipboard cleaner for developers. A background daem
 
 PureLink watches the clipboard, strips tracking parameters from links, rewrites cloud share links, fixes YouTube Shorts URLs, converts Windows paths for WSL, and answers small developer commands such as `!b64e` and `!uuid` in place.
 
+The project page, with the downloads, the Android links and the privacy policy, is at
+[ahmedthebest31.github.io/PureLink](https://ahmedthebest31.github.io/PureLink/).
+
 ---
 
 ## 📥 Download & install
